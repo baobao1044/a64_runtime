@@ -1,0 +1,11 @@
+Lcom/example/resourceui/MainActivity;-><init>()V  (regs=1, ins=1, outs=1, units=4)
+  0000: 1070 0000 0000 invoke-direct {v0}, Landroid/app/Activity;-><init>()V
+  0003: 000e           return-void
+Lcom/example/resourceui/MainActivity;->onCreate(Landroid/os/Bundle;)V  (regs=3, ins=2, outs=2, units=18)
+  0000: 206f 0001 0021 invoke-super {v1, v2}, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0222 0005      new-instance v2, Landroid/widget/TextView;
+  0005: 2070 0002 0012 invoke-direct {v2, v1}, Landroid/widget/TextView;-><init>(Landroid/content/Context;)V
+  0008: 0014 0001 7f01 const v0, 0x7f010001
+  000b: 206e 0003 0002 invoke-virtual {v2, v0}, Landroid/widget/TextView;->setText(I)V
+  000e: 206e 0006 0021 invoke-virtual {v1, v2}, Lcom/example/resourceui/MainActivity;->setContentView(Landroid/view/View;)V
+  0011: 000e           return-void

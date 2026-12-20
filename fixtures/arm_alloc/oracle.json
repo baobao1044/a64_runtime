@@ -1,0 +1,167 @@
+{
+  "native_c": "bytes=16 stored=42 loaded=42 freed=1",
+  "marker_traces": [
+    {
+      "consumer_bias": "0x40000000",
+      "provider_bias": "0x40100000",
+      "interpreted": 22,
+      "marker_entries": [
+        "0x40110218",
+        "0x4011021c"
+      ],
+      "retired_marker_instructions": 0,
+      "allocator_events": [
+        "malloc(16)",
+        "free(live allocation)"
+      ],
+      "returned_w0": 42,
+      "retired_pcs": [
+        "0x40010288",
+        "0x4001028c",
+        "0x40010290",
+        "0x40010294",
+        "0x400102e0",
+        "0x400102e4",
+        "0x400102e8",
+        "0x400102ec",
+        "0x40010298",
+        "0x4001029c",
+        "0x400102a0",
+        "0x400102a4",
+        "0x400102a8",
+        "0x400102ac",
+        "0x400102f0",
+        "0x400102f4",
+        "0x400102f8",
+        "0x400102fc",
+        "0x400102b0",
+        "0x400102b4",
+        "0x400102b8",
+        "0x400102bc"
+      ],
+      "memory": [
+        [
+          "write",
+          "0x60000ff8",
+          8
+        ],
+        [
+          "read",
+          "0x400203d8",
+          8
+        ],
+        [
+          "write",
+          "0x163000000",
+          4
+        ],
+        [
+          "read",
+          "0x163000000",
+          4
+        ],
+        [
+          "write",
+          "0x60000ff0",
+          4
+        ],
+        [
+          "read",
+          "0x400203e0",
+          8
+        ],
+        [
+          "read",
+          "0x60000ff0",
+          4
+        ],
+        [
+          "read",
+          "0x60000ff8",
+          8
+        ]
+      ]
+    },
+    {
+      "consumer_bias": "0x40300000",
+      "provider_bias": "0x40200000",
+      "interpreted": 22,
+      "marker_entries": [
+        "0x40210218",
+        "0x4021021c"
+      ],
+      "retired_marker_instructions": 0,
+      "allocator_events": [
+        "malloc(16)",
+        "free(live allocation)"
+      ],
+      "returned_w0": 42,
+      "retired_pcs": [
+        "0x40310288",
+        "0x4031028c",
+        "0x40310290",
+        "0x40310294",
+        "0x403102e0",
+        "0x403102e4",
+        "0x403102e8",
+        "0x403102ec",
+        "0x40310298",
+        "0x4031029c",
+        "0x403102a0",
+        "0x403102a4",
+        "0x403102a8",
+        "0x403102ac",
+        "0x403102f0",
+        "0x403102f4",
+        "0x403102f8",
+        "0x403102fc",
+        "0x403102b0",
+        "0x403102b4",
+        "0x403102b8",
+        "0x403102bc"
+      ],
+      "memory": [
+        [
+          "write",
+          "0x60000ff8",
+          8
+        ],
+        [
+          "read",
+          "0x403203d8",
+          8
+        ],
+        [
+          "write",
+          "0x163000000",
+          4
+        ],
+        [
+          "read",
+          "0x163000000",
+          4
+        ],
+        [
+          "write",
+          "0x60000ff0",
+          4
+        ],
+        [
+          "read",
+          "0x403203e0",
+          8
+        ],
+        [
+          "read",
+          "0x60000ff0",
+          4
+        ],
+        [
+          "read",
+          "0x60000ff8",
+          8
+        ]
+      ]
+    }
+  ]
+}

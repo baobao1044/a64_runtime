@@ -1,0 +1,9 @@
+
+fixtures/relative_exec/librelative42.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000010254 <read_relocated_u32>:
+   10254: f9400001     	ldr	x1, [x0]
+   10258: b9400020     	ldr	w0, [x1]
+   1025c: d65f03c0     	ret

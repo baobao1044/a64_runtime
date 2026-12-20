@@ -1,0 +1,12 @@
+Lcom/example/privateservice/EchoService;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0001 0000 invoke-direct {v0}, Landroid/app/Service;-><init>()V
+  0003: 000e       return-void
+Lcom/example/privateservice/MainActivity;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000 invoke-direct {v0}, Landroid/app/Activity;-><init>()V
+  0003: 000e       return-void
+Lcom/example/privateservice/EchoService;->mix(I)I (flags=0x9, registers=1, ins=1, outs=0)
+  0000: 00d8 0700  add-int/lit8 v0, v0, #+7
+  0002: 000f       return v0
+Lcom/example/privateservice/EchoService;->onBind(Landroid/content/Intent;)Landroid/os/IBinder; (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 0112       const/4 v1, #0
+  0001: 0111       return-object v1

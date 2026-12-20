@@ -1,0 +1,4 @@
+OpenJDK test-only Android stubs (not an Android OS)
+taps: same attached Button labels 0, 1, 2, 2; foreign/null View ignored
+no-listener: attached Button remains at label 0
+detached: no attached view

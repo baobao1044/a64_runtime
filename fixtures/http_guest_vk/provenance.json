@@ -1,0 +1,43 @@
+{
+  "scope": "compile-and-sign owned HTTP DEX only; neither guest nor socket executed",
+  "package": "com.example.httpfixture",
+  "versionCode": 42,
+  "d8": "8.3.37",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "apksig": "8.3.2",
+  "apksig_checked_api": [
+    24,
+    27
+  ],
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "source_sha256": "9845d2c223caeb491115fa7b3f33512a0500339839f8e91edd40fee87b64c6e5",
+  "dex_sha256": "9a7b939df90b91133d26a19d3dff26703d9e003949235cbb76cc79ce294e01d8",
+  "archives": {
+    "http-permitted.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "736cb8df17798895853cf0ce64c62a7b4e4ebb50030d12beb3914c8e79515324",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "72c8fbede651d7982cfbac5da6f4941b8e3fa43d388c97caa70a0e9d6fb3d1d2",
+      "bytes": 8336,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=736cb8df17798895853cf0ce64c62a7b4e4ebb50030d12beb3914c8e79515324 warnings=0",
+      "payload_sha256": {
+        "AndroidManifest.xml": "9c408971145013cbab1d2ae388bd4b623f47ce2abbc5bc21f002ed58351e521b",
+        "classes.dex": "9a7b939df90b91133d26a19d3dff26703d9e003949235cbb76cc79ce294e01d8"
+      },
+      "declared_internet": true
+    },
+    "http-no-permission.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "736cb8df17798895853cf0ce64c62a7b4e4ebb50030d12beb3914c8e79515324",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "bc07675c4e02bc815b894032bcfbdfeeb94e7f1bf12e25eec280c7163685eff3",
+      "bytes": 8336,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=736cb8df17798895853cf0ce64c62a7b4e4ebb50030d12beb3914c8e79515324 warnings=0",
+      "payload_sha256": {
+        "AndroidManifest.xml": "31fb418376101cd0d3f46849c1190f5d8a92d89c0052c00a647639dab907d1b7",
+        "classes.dex": "9a7b939df90b91133d26a19d3dff26703d9e003949235cbb76cc79ce294e01d8"
+      },
+      "declared_internet": false
+    }
+  }
+}

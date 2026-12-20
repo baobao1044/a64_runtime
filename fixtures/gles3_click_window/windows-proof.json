@@ -1,0 +1,207 @@
+{
+  "apk_input": true,
+  "apk_sha256": "8e9c96470a905499553e3f3604d29a57cda50b85a01f2df52d438862c766acd8",
+  "persistent_rust_child_count": 1,
+  "input": "synthetic WM_APP messages only on the fixture HWND",
+  "window_surface": true,
+  "window_visible": false,
+  "surface_extent": [
+    32,
+    32
+  ],
+  "pbuffer_fallback": false,
+  "dwm_presentation_verified": false,
+  "own_events": 6,
+  "window_swap_successes": 3,
+  "egl": [
+    1,
+    5
+  ],
+  "trace": [
+    {
+      "event": "initial",
+      "label": 0,
+      "outcome": "initial"
+    },
+    {
+      "event": "other",
+      "label": 0,
+      "outcome": "wrong_view"
+    },
+    {
+      "event": "click",
+      "label": 1,
+      "outcome": "published"
+    },
+    {
+      "event": "pause",
+      "label": 1,
+      "outcome": "paused"
+    },
+    {
+      "event": "click",
+      "label": 1,
+      "outcome": "dropped_paused"
+    },
+    {
+      "event": "resume",
+      "label": 1,
+      "outcome": "resumed"
+    },
+    {
+      "event": "click",
+      "label": 2,
+      "outcome": "published"
+    }
+  ],
+  "frames": [
+    {
+      "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_vendor": "Google Inc. (Intel)",
+      "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+      "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_numeric_version": [
+        3,
+        0
+      ],
+      "frame_word": 0,
+      "vertical_cut_px": 16,
+      "clear_rgba": [
+        255,
+        0,
+        255,
+        255
+      ],
+      "verified_pixels": 1024,
+      "rgba_sha256": "f244dc2a7a61960cbad1f603961e4f324ec4f444367ca589744b3e60531f22e9",
+      "quadrants_bottom_left_then_row_major": [
+        [
+          255,
+          0,
+          0,
+          255
+        ],
+        [
+          0,
+          255,
+          0,
+          255
+        ],
+        [
+          0,
+          0,
+          255,
+          255
+        ],
+        [
+          255,
+          255,
+          0,
+          255
+        ]
+      ],
+      "shader_is_host_owned": true,
+      "apk_label": 0
+    },
+    {
+      "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_vendor": "Google Inc. (Intel)",
+      "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+      "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_numeric_version": [
+        3,
+        0
+      ],
+      "frame_word": 1,
+      "vertical_cut_px": 16,
+      "clear_rgba": [
+        255,
+        0,
+        255,
+        255
+      ],
+      "verified_pixels": 1024,
+      "rgba_sha256": "8d51ceabf2cf428cd958f414ef3235a2b05dddf6d550c2c2013b022592f6c977",
+      "quadrants_bottom_left_then_row_major": [
+        [
+          0,
+          0,
+          255,
+          255
+        ],
+        [
+          0,
+          255,
+          0,
+          255
+        ],
+        [
+          255,
+          0,
+          0,
+          255
+        ],
+        [
+          0,
+          255,
+          255,
+          255
+        ]
+      ],
+      "shader_is_host_owned": true,
+      "apk_label": 1
+    },
+    {
+      "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_vendor": "Google Inc. (Intel)",
+      "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+      "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_numeric_version": [
+        3,
+        0
+      ],
+      "frame_word": 2,
+      "vertical_cut_px": 8,
+      "clear_rgba": [
+        255,
+        0,
+        255,
+        255
+      ],
+      "verified_pixels": 1024,
+      "rgba_sha256": "bb4aae182294aefdad7380228da2ce1b2a408a00890f2b57e10b9a0e61c6dd3f",
+      "quadrants_bottom_left_then_row_major": [
+        [
+          255,
+          0,
+          0,
+          255
+        ],
+        [
+          0,
+          255,
+          0,
+          255
+        ],
+        [
+          0,
+          0,
+          255,
+          255
+        ],
+        [
+          255,
+          255,
+          0,
+          255
+        ]
+      ],
+      "shader_is_host_owned": true,
+      "apk_label": 2
+    }
+  ],
+  "angle_sha256": {
+    "libEGL.dll": "6f97ae71033b17e8a8c93d5981bb44d69b441250fdf08320516e2197eee3694b",
+    "libGLESv2.dll": "4a25ec1cdc5d99965e6db125c5f7d047c1ebc484c754a2d022c5249ea5efb9e9"
+  }
+}

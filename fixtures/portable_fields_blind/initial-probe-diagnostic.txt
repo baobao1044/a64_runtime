@@ -1,0 +1,4 @@
+Initial probe matched the precommitted APK, manifest, and full JVM numeric result, then failed at len(virtual_rows)==2.
+The frozen runtime trace records the modeled invoke-super Activity.onCreate edge as kind=virtual, making 3 total virtual edges.
+Corrected validator now asserts that additional modeled-super edge exactly and compares both report() virtual callsites separately.
+No fixture bytes, launcher, guest expected values, runtime code, or Rust harness were changed.

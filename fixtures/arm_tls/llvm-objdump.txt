@@ -1,0 +1,9 @@
+
+fixtures/arm_tls/tls-read.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000420000 <.text>:
+  420000: d53bd040     	mrs	x0, TPIDR_EL0
+  420004: b9400000     	ldr	w0, [x0]
+  420008: d65f03c0     	ret

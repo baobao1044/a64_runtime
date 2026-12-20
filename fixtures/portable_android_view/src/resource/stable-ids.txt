@@ -1,0 +1,2 @@
+com.example.portableviewresource:string/app_title = 0x7f010000
+com.example.portableviewresource:string/guest_caption = 0x7f010001

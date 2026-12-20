@@ -1,0 +1,769 @@
+{
+  "scope": "Owned APK guest TextView content to strict host SVG and optional Windows offscreen glyph rendering. Not Android layout/compositor or vendor app support.",
+  "completed_utc": "2026-12-19T02:44:39.312809+00:00",
+  "command": "apk-portable-text-verified",
+  "windows_release_sha256": "682bcea79be9e56e77e295741271487359ee1d1593f63520a97454370487f23c",
+  "apk_signing_provenance": {
+    "literal": {
+      "guest_text": "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\"",
+      "apk_sha256": {
+        "portable-view-literal.apk": "2ebabb706f59227518050aaebd60a6ea66666da312a9f7e4fdb038db9042b9ec",
+        "portable-view-literal-v2.apk": "93addd2d7ed4c99ca40ccb43710fac521df95ecae9c889fd1724726c997546ab"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9e528d1c8870530fc3fdec0ae93b3e40af84e728a6b87c2d609bc91cd3dea176",
+        "classes.dex": "c97adfc1c4e67c0d01555f40776ab7025435714a79b9e5fcaada6ee67036ea8f",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ed3321f4af2e5b420ddb2c84fc34ce2a92cfd87f8e88c6b9ad2d3ecd3228b8ae warnings=0"
+    },
+    "resource-a": {
+      "guest_text": "Caf\u00e9 58 \u2600 <a>& A",
+      "apk_sha256": {
+        "portable-view-resource-a.apk": "4d44be16216ae1579e29e078fe9ae5bf856228a6ad2d41bf211e7fe5a7a35d9e",
+        "portable-view-resource-a-v2.apk": "a371b1654ef8b6372f1a71aa4c119e9ca2196cf89973066d1c17e386a83db31f"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "458bfaa4bb475b1d1cef15fb6dfe3452fc640c7358734dc0995089c156e3f17b"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ed3321f4af2e5b420ddb2c84fc34ce2a92cfd87f8e88c6b9ad2d3ecd3228b8ae warnings=0"
+    },
+    "resource-b": {
+      "guest_text": "Ch\u00e0o 73 \u2602 <b>& B",
+      "apk_sha256": {
+        "portable-view-resource-b.apk": "6c89ef9ddf524d20ec3f62c3e84dc9658c6b73db386f793d2a006c10413b76b3",
+        "portable-view-resource-b-v2.apk": "b10638d9675cd2286d8c6bafc0ca3503e054256962b2bf5e9add5052347c43d3"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "8065eb7caaaafbfb0b0c6570dfdfe9181a8bca40a3eaba3fdde042f865e2ae0e"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ed3321f4af2e5b420ddb2c84fc34ce2a92cfd87f8e88c6b9ad2d3ecd3228b8ae warnings=0"
+    },
+    "wrong-resource": {
+      "guest_text": null,
+      "apk_sha256": {
+        "portable-view-wrong-resource.apk": "9ffecde81ec0f1647a76f6f19b5d733fff07949ee9592d957770e77c7c00befa",
+        "portable-view-wrong-resource-v2.apk": "56ef14b7f67d755e4bf8a392505a248935c1bc797e2eec6e036691607ec72d26"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "fa841b75f3e65c2282d55b807c4e1ca1d66ec1af8a13e08b4c9b33fa060f492e"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ed3321f4af2e5b420ddb2c84fc34ce2a92cfd87f8e88c6b9ad2d3ecd3228b8ae warnings=0"
+    },
+    "nonattached": {
+      "guest_text": null,
+      "apk_sha256": {
+        "portable-view-nonattached.apk": "0c2a9bf628b09063efe0e37e147e2547c54f28e15898b4ab015a9f4b2e6abb86",
+        "portable-view-nonattached-v2.apk": "e8cb4b892cf8116286ba7ba076cc1858227e479fcc97459c30ab502124874b59"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9e528d1c8870530fc3fdec0ae93b3e40af84e728a6b87c2d609bc91cd3dea176",
+        "classes.dex": "937854b435df2365248fed161c019c4fc20356b7ce7ec289cc08f15667423f24",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ed3321f4af2e5b420ddb2c84fc34ce2a92cfd87f8e88c6b9ad2d3ecd3228b8ae warnings=0"
+    }
+  },
+  "fixture_byte_pins": {
+    "literal": "93addd2d7ed4c99ca40ccb43710fac521df95ecae9c889fd1724726c997546ab",
+    "resource-a": "a371b1654ef8b6372f1a71aa4c119e9ca2196cf89973066d1c17e386a83db31f",
+    "resource-b": "b10638d9675cd2286d8c6bafc0ca3503e054256962b2bf5e9add5052347c43d3",
+    "wrong-resource": "56ef14b7f67d755e4bf8a392505a248935c1bc797e2eec6e036691607ec72d26",
+    "nonattached": "e8cb4b892cf8116286ba7ba076cc1858227e479fcc97459c30ab502124874b59"
+  },
+  "fixture_tool_versions": {
+    "javac": "javac 25.0.5",
+    "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+    "aapt2": "Android Asset Packaging Tool (aapt) 2.19-10880808"
+  },
+  "fixture_tool_sha256": {
+    "d8": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+    "aapt2": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+    "android_jar": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+    "apksig": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c"
+  },
+  "host_python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+  "immutable_artifacts": {
+    "literal": {
+      "descriptor": "Lcom/example/portableviewliteral/UnicodeScreen;",
+      "guest_code": {
+        "Lcom/example/portableviewliteral/UnicodeScreen;-><init>()V": [
+          {
+            "pc": 0,
+            "opcode": "0x70",
+            "local_method_id": 0,
+            "target": "Landroid/app/Activity;-><init>()V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x0e"
+          }
+        ],
+        "Lcom/example/portableviewliteral/UnicodeScreen;->onCreate(Landroid/os/Bundle;)V": [
+          {
+            "pc": 0,
+            "opcode": "0x6f",
+            "local_method_id": 1,
+            "target": "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x22"
+          },
+          {
+            "pc": 5,
+            "opcode": "0x70",
+            "local_method_id": 2,
+            "target": "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V"
+          },
+          {
+            "pc": 8,
+            "opcode": "0x1a",
+            "local_string_id": 1,
+            "text": "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\""
+          },
+          {
+            "pc": 10,
+            "opcode": "0x6e",
+            "local_method_id": 3,
+            "target": "Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V"
+          },
+          {
+            "pc": 13,
+            "opcode": "0x6e",
+            "local_method_id": 6,
+            "target": "Lcom/example/portableviewliteral/UnicodeScreen;->setContentView(Landroid/view/View;)V"
+          },
+          {
+            "pc": 16,
+            "opcode": "0x0e"
+          }
+        ]
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9e528d1c8870530fc3fdec0ae93b3e40af84e728a6b87c2d609bc91cd3dea176",
+        "classes.dex": "c97adfc1c4e67c0d01555f40776ab7025435714a79b9e5fcaada6ee67036ea8f",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "independent_aapt": {
+        "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.portableviewliteral\" (Raw: \"com.example.portableviewliteral\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=\"Literal manifest decoy\" (Raw: \"Literal manifest decoy\")\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".UnicodeScreen\" (Raw: \".UnicodeScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")",
+        "resources_dump": "Binary APK"
+      }
+    },
+    "resource-a": {
+      "descriptor": "Lcom/example/portableviewresource/ResourceScreen;",
+      "guest_code": {
+        "Lcom/example/portableviewresource/ResourceScreen;-><init>()V": [
+          {
+            "pc": 0,
+            "opcode": "0x70",
+            "local_method_id": 0,
+            "target": "Landroid/app/Activity;-><init>()V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x0e"
+          }
+        ],
+        "Lcom/example/portableviewresource/ResourceScreen;->onCreate(Landroid/os/Bundle;)V": [
+          {
+            "pc": 0,
+            "opcode": "0x6f",
+            "local_method_id": 1,
+            "target": "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x22"
+          },
+          {
+            "pc": 5,
+            "opcode": "0x70",
+            "local_method_id": 2,
+            "target": "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V"
+          },
+          {
+            "pc": 8,
+            "opcode": "0x14",
+            "constant": 2130771969
+          },
+          {
+            "pc": 11,
+            "opcode": "0x6e",
+            "local_method_id": 5,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->getString(I)Ljava/lang/String;"
+          },
+          {
+            "pc": 14,
+            "opcode": "0x0c"
+          },
+          {
+            "pc": 15,
+            "opcode": "0x6e",
+            "local_method_id": 3,
+            "target": "Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V"
+          },
+          {
+            "pc": 18,
+            "opcode": "0x6e",
+            "local_method_id": 7,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->setContentView(Landroid/view/View;)V"
+          },
+          {
+            "pc": 21,
+            "opcode": "0x0e"
+          }
+        ]
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "458bfaa4bb475b1d1cef15fb6dfe3452fc640c7358734dc0995089c156e3f17b"
+      },
+      "independent_aapt": {
+        "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.portableviewresource\" (Raw: \"com.example.portableviewresource\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=@0x7f010000\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".ResourceScreen\" (Raw: \".ResourceScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")",
+        "resources_dump": "Binary APK\r\nPackage name=com.example.portableviewresource id=7f\r\n  type string id=01 entryCount=2\r\n    resource 0x7f010000 string/app_title\r\n      () \"Resource manifest decoy\"\r\n    resource 0x7f010001 string/guest_caption\r\n      () \"Caf\u00e9 58 \u2600 <a>& A\""
+      }
+    },
+    "resource-b": {
+      "descriptor": "Lcom/example/portableviewresource/ResourceScreen;",
+      "guest_code": {
+        "Lcom/example/portableviewresource/ResourceScreen;-><init>()V": [
+          {
+            "pc": 0,
+            "opcode": "0x70",
+            "local_method_id": 0,
+            "target": "Landroid/app/Activity;-><init>()V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x0e"
+          }
+        ],
+        "Lcom/example/portableviewresource/ResourceScreen;->onCreate(Landroid/os/Bundle;)V": [
+          {
+            "pc": 0,
+            "opcode": "0x6f",
+            "local_method_id": 1,
+            "target": "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x22"
+          },
+          {
+            "pc": 5,
+            "opcode": "0x70",
+            "local_method_id": 2,
+            "target": "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V"
+          },
+          {
+            "pc": 8,
+            "opcode": "0x14",
+            "constant": 2130771969
+          },
+          {
+            "pc": 11,
+            "opcode": "0x6e",
+            "local_method_id": 5,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->getString(I)Ljava/lang/String;"
+          },
+          {
+            "pc": 14,
+            "opcode": "0x0c"
+          },
+          {
+            "pc": 15,
+            "opcode": "0x6e",
+            "local_method_id": 3,
+            "target": "Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V"
+          },
+          {
+            "pc": 18,
+            "opcode": "0x6e",
+            "local_method_id": 7,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->setContentView(Landroid/view/View;)V"
+          },
+          {
+            "pc": 21,
+            "opcode": "0x0e"
+          }
+        ]
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "8065eb7caaaafbfb0b0c6570dfdfe9181a8bca40a3eaba3fdde042f865e2ae0e"
+      },
+      "independent_aapt": {
+        "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.portableviewresource\" (Raw: \"com.example.portableviewresource\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=@0x7f010000\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".ResourceScreen\" (Raw: \".ResourceScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")",
+        "resources_dump": "Binary APK\r\nPackage name=com.example.portableviewresource id=7f\r\n  type string id=01 entryCount=2\r\n    resource 0x7f010000 string/app_title\r\n      () \"Resource manifest decoy\"\r\n    resource 0x7f010001 string/guest_caption\r\n      () \"Ch\u00e0o 73 \u2602 <b>& B\""
+      }
+    },
+    "wrong-resource": {
+      "descriptor": "Lcom/example/portableviewresource/ResourceScreen;",
+      "guest_code": {
+        "Lcom/example/portableviewresource/ResourceScreen;-><init>()V": [
+          {
+            "pc": 0,
+            "opcode": "0x70",
+            "local_method_id": 0,
+            "target": "Landroid/app/Activity;-><init>()V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x0e"
+          }
+        ],
+        "Lcom/example/portableviewresource/ResourceScreen;->onCreate(Landroid/os/Bundle;)V": [
+          {
+            "pc": 0,
+            "opcode": "0x6f",
+            "local_method_id": 1,
+            "target": "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x22"
+          },
+          {
+            "pc": 5,
+            "opcode": "0x70",
+            "local_method_id": 2,
+            "target": "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V"
+          },
+          {
+            "pc": 8,
+            "opcode": "0x14",
+            "constant": 2130771969
+          },
+          {
+            "pc": 11,
+            "opcode": "0x6e",
+            "local_method_id": 5,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->getString(I)Ljava/lang/String;"
+          },
+          {
+            "pc": 14,
+            "opcode": "0x0c"
+          },
+          {
+            "pc": 15,
+            "opcode": "0x6e",
+            "local_method_id": 3,
+            "target": "Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V"
+          },
+          {
+            "pc": 18,
+            "opcode": "0x6e",
+            "local_method_id": 7,
+            "target": "Lcom/example/portableviewresource/ResourceScreen;->setContentView(Landroid/view/View;)V"
+          },
+          {
+            "pc": 21,
+            "opcode": "0x0e"
+          }
+        ]
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "fa841b75f3e65c2282d55b807c4e1ca1d66ec1af8a13e08b4c9b33fa060f492e"
+      },
+      "independent_aapt": {
+        "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.portableviewresource\" (Raw: \"com.example.portableviewresource\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=@0x7f010000\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".ResourceScreen\" (Raw: \".ResourceScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")",
+        "resources_dump": "Binary APK\r\nPackage name=com.example.portableviewresource id=7f\r\n  type string id=01 entryCount=1\r\n    resource 0x7f010000 string/app_title\r\n      () \"Resource manifest decoy\""
+      }
+    },
+    "nonattached": {
+      "descriptor": "Lcom/example/portableviewliteral/UnicodeScreen;",
+      "guest_code": {
+        "Lcom/example/portableviewliteral/UnicodeScreen;-><init>()V": [
+          {
+            "pc": 0,
+            "opcode": "0x70",
+            "local_method_id": 0,
+            "target": "Landroid/app/Activity;-><init>()V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x0e"
+          }
+        ],
+        "Lcom/example/portableviewliteral/UnicodeScreen;->onCreate(Landroid/os/Bundle;)V": [
+          {
+            "pc": 0,
+            "opcode": "0x6f",
+            "local_method_id": 1,
+            "target": "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V"
+          },
+          {
+            "pc": 3,
+            "opcode": "0x22"
+          },
+          {
+            "pc": 5,
+            "opcode": "0x70",
+            "local_method_id": 2,
+            "target": "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V"
+          },
+          {
+            "pc": 8,
+            "opcode": "0x1a",
+            "local_string_id": 1,
+            "text": "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\""
+          },
+          {
+            "pc": 10,
+            "opcode": "0x6e",
+            "local_method_id": 3,
+            "target": "Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V"
+          },
+          {
+            "pc": 13,
+            "opcode": "0x0e"
+          }
+        ]
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9e528d1c8870530fc3fdec0ae93b3e40af84e728a6b87c2d609bc91cd3dea176",
+        "classes.dex": "937854b435df2365248fed161c019c4fc20356b7ce7ec289cc08f15667423f24",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "independent_aapt": {
+        "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.portableviewliteral\" (Raw: \"com.example.portableviewliteral\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=\"Literal manifest decoy\" (Raw: \"Literal manifest decoy\")\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".UnicodeScreen\" (Raw: \".UnicodeScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")",
+        "resources_dump": "Binary APK"
+      }
+    }
+  },
+  "positive": {
+    "literal": {
+      "actual_rows": [
+        "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\""
+      ],
+      "reference_rows": [
+        "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\""
+      ],
+      "source_svg_sha256": "01940848b5552c75ba8e0e828514179e51c0d7cb2dffa9cd45b14622f8f22222",
+      "receipt": {
+        "steps": 9,
+        "launcher_unit": 1,
+        "dex_units": 1
+      },
+      "receipt_text": "portable-text steps=9 launcher_unit=1 dex_units=1"
+    },
+    "resource-a": {
+      "actual_rows": [
+        "Caf\u00e9 58 \u2600 <a>& A"
+      ],
+      "reference_rows": [
+        "Caf\u00e9 58 \u2600 <a>& A"
+      ],
+      "source_svg_sha256": "06d49d82fda390d0f3e214a722ee8f87e9f37123af1e7ff2fb085c17c96768c0",
+      "receipt": {
+        "steps": 11,
+        "launcher_unit": 1,
+        "dex_units": 1
+      },
+      "receipt_text": "portable-text steps=11 launcher_unit=1 dex_units=1"
+    },
+    "resource-b": {
+      "actual_rows": [
+        "Ch\u00e0o 73 \u2602 <b>& B"
+      ],
+      "reference_rows": [
+        "Ch\u00e0o 73 \u2602 <b>& B"
+      ],
+      "source_svg_sha256": "c58bf0dc9b1ceca3f6368e8e45118cb37273f38dcd1f7b1b8635cd66914faa45",
+      "receipt": {
+        "steps": 11,
+        "launcher_unit": 1,
+        "dex_units": 1
+      },
+      "receipt_text": "portable-text steps=11 launcher_unit=1 dex_units=1"
+    }
+  },
+  "secondary_dex_additional": {
+    "resource-a": {
+      "immutable_layout": {
+        "apk_sha256": "d18ba71e57b798683d41af56aef8ceaa09cdf5882f7a558a62964656c8528828",
+        "manifest_sha256": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "resource_sha256": "458bfaa4bb475b1d1cef15fb6dfe3452fc640c7358734dc0995089c156e3f17b",
+        "classes_dex_sha256": "8bd58531d2653c973ec7a2c190db267fbe74e767eb2d983be4ca75fbfebf0fee",
+        "classes_dex_owners": [
+          "Lcom/example/portableviewresource/ArchiveMarker;"
+        ],
+        "classes2_dex_sha256": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "classes2_dex_launcher": "Lcom/example/portableviewresource/ResourceScreen;"
+      },
+      "positive": {
+        "actual_rows": [
+          "Caf\u00e9 58 \u2600 <a>& A"
+        ],
+        "reference_rows": [
+          "Caf\u00e9 58 \u2600 <a>& A"
+        ],
+        "source_svg_sha256": "06d49d82fda390d0f3e214a722ee8f87e9f37123af1e7ff2fb085c17c96768c0",
+        "receipt": {
+          "steps": 11,
+          "launcher_unit": 2,
+          "dex_units": 2
+        },
+        "receipt_text": "portable-text steps=11 launcher_unit=2 dex_units=2"
+      }
+    },
+    "resource-b": {
+      "immutable_layout": {
+        "apk_sha256": "f435a33e94c72a1b4cc27b5ec20a905bf8d58b36ae1b1552a7c389a144eea7ca",
+        "manifest_sha256": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "resource_sha256": "8065eb7caaaafbfb0b0c6570dfdfe9181a8bca40a3eaba3fdde042f865e2ae0e",
+        "classes_dex_sha256": "8bd58531d2653c973ec7a2c190db267fbe74e767eb2d983be4ca75fbfebf0fee",
+        "classes_dex_owners": [
+          "Lcom/example/portableviewresource/ArchiveMarker;"
+        ],
+        "classes2_dex_sha256": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "classes2_dex_launcher": "Lcom/example/portableviewresource/ResourceScreen;"
+      },
+      "positive": {
+        "actual_rows": [
+          "Ch\u00e0o 73 \u2602 <b>& B"
+        ],
+        "reference_rows": [
+          "Ch\u00e0o 73 \u2602 <b>& B"
+        ],
+        "source_svg_sha256": "c58bf0dc9b1ceca3f6368e8e45118cb37273f38dcd1f7b1b8635cd66914faa45",
+        "receipt": {
+          "steps": 11,
+          "launcher_unit": 2,
+          "dex_units": 2
+        },
+        "receipt_text": "portable-text steps=11 launcher_unit=2 dex_units=2"
+      }
+    }
+  },
+  "negative_controls": [
+    {
+      "case": "literal one step short",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Fuel { method: MethodName { class: \\\"Lcom/example/portableviewliteral/UnicodeScreen;\\\", method: \\\"onCreate\\\", params: 1, returns_int: false }, pc: 16 }\""
+    },
+    {
+      "case": "literal unsigned",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "case": "resource-a one step short",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Fuel { method: MethodName { class: \\\"Lcom/example/portableviewresource/ResourceScreen;\\\", method: \\\"onCreate\\\", params: 1, returns_int: false }, pc: 21 }\""
+    },
+    {
+      "case": "resource-a unsigned",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "case": "resource-b one step short",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Fuel { method: MethodName { class: \\\"Lcom/example/portableviewresource/ResourceScreen;\\\", method: \\\"onCreate\\\", params: 1, returns_int: false }, pc: 21 }\""
+    },
+    {
+      "case": "resource-b unsigned",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "case": "resource-a secondary DEX one step short",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Fuel { method: MethodName { class: \\\"Lcom/example/portableviewresource/ResourceScreen;\\\", method: \\\"onCreate\\\", params: 1, returns_int: false }, pc: 21 }\""
+    },
+    {
+      "case": "resource-b secondary DEX one step short",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Fuel { method: MethodName { class: \\\"Lcom/example/portableviewresource/ResourceScreen;\\\", method: \\\"onCreate\\\", params: 1, returns_int: false }, pc: 21 }\""
+    },
+    {
+      "case": "wrong pin",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text package does not match the authorized byte pin\""
+    },
+    {
+      "case": "signed missing resource",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Text(InvalidResource(2130771969))\""
+    },
+    {
+      "case": "signed TextView never attached",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable text execution: Text(MissingAttachment)\""
+    },
+    {
+      "case": "invalid fuel zero",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"fuel must be canonical 1..=4096\""
+    },
+    {
+      "case": "fuel above cap",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"fuel must be canonical 1..=4096\""
+    },
+    {
+      "case": "non-hex byte pin",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"authorized SHA-256 pin must be exactly 64 hexadecimal digits\""
+    },
+    {
+      "case": "one-byte changed signed literal DEX",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: DigestMismatch { index: 0 }\"",
+      "changed_byte_offset": 2000,
+      "changed_apk_sha256": "fab2531c58e1764b6038315dc23114407ef8aa9fa981032c614fc60c0f4b3098"
+    }
+  ],
+  "offscreen_windows_gles": {
+    "scope": "Actual SVG-derived guest label through Windows font and hardware GLES; not native Android TextView layout",
+    "visible_window": false,
+    "renderer": {
+      "egl": [
+        1,
+        5
+      ],
+      "gles": [
+        3,
+        0
+      ],
+      "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+      "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+      "extent": [
+        512,
+        512
+      ]
+    },
+    "font_sha256": "a4a35dcc62cd30e1a6c97b695ecef83e59d2b149e3af834f6a49f11851d56b37",
+    "font": "seguisym.ttf",
+    "angle_sha256": {
+      "libEGL.dll": "6f97ae71033b17e8a8c93d5981bb44d69b441250fdf08320516e2197eee3694b",
+      "libGLESv2.dll": "4a25ec1cdc5d99965e6db125c5f7d047c1ebc484c754a2d022c5249ea5efb9e9"
+    },
+    "pillow": "12.3.0",
+    "freetype": "2.14.3",
+    "host_shader_sha256": {
+      "vertex": "daacf6b74a30d71077e46c24d32f73e1705b3ddac74f97e35016b84ba71d15be",
+      "fragment": "699d7811905136807de8d5ee34012fe9e03bb473ac8fc203325a34b93582feb6"
+    },
+    "frames": {
+      "literal": {
+        "source_svg_sha256": "01940848b5552c75ba8e0e828514179e51c0d7cb2dffa9cd45b14622f8f22222",
+        "rows": [
+          "Ch\u00e0o th\u1ebf gi\u1edbi \u2600 <tag>& \"7R\""
+        ],
+        "verified_pixels": 262144,
+        "verified_rgba_bytes": 1048576,
+        "readback_rgba_sha256": "4daabb9e30adfb01842973d5f5ae4c307e26aae715614da08d3b95e2b78fac07",
+        "mask_sha256": "c2a0cb54f3c93e651c32f5a5a0f74f509406218d5b972da30f5caa1b1620f908"
+      },
+      "resource-a": {
+        "source_svg_sha256": "06d49d82fda390d0f3e214a722ee8f87e9f37123af1e7ff2fb085c17c96768c0",
+        "rows": [
+          "Caf\u00e9 58 \u2600 <a>& A"
+        ],
+        "verified_pixels": 262144,
+        "verified_rgba_bytes": 1048576,
+        "readback_rgba_sha256": "b565e3b0304a40a18e47ab2e9fa640ae76a5ef2b4ab7fab35137fc04036ae2e7",
+        "mask_sha256": "59214f74723a1e4fcbd8f7ab815875085e92da0de45ea0099826731b55096fbd"
+      },
+      "resource-b": {
+        "source_svg_sha256": "c58bf0dc9b1ceca3f6368e8e45118cb37273f38dcd1f7b1b8635cd66914faa45",
+        "rows": [
+          "Ch\u00e0o 73 \u2602 <b>& B"
+        ],
+        "verified_pixels": 262144,
+        "verified_rgba_bytes": 1048576,
+        "readback_rgba_sha256": "c88f11a4d9a903d87a39317486742e98680025ac756fca3694d66a63b263115b",
+        "mask_sha256": "32dbb894048222bf56e32d2737dc32be298755ada033b1962e747e50320fa1d6"
+      }
+    },
+    "different_label_controls": [
+      {
+        "frame": "literal",
+        "replacement": "resource-a"
+      },
+      {
+        "frame": "literal",
+        "replacement": "resource-b"
+      },
+      {
+        "frame": "literal",
+        "replacement": "blank"
+      },
+      {
+        "frame": "resource-a",
+        "replacement": "literal"
+      },
+      {
+        "frame": "resource-a",
+        "replacement": "resource-b"
+      },
+      {
+        "frame": "resource-a",
+        "replacement": "blank"
+      },
+      {
+        "frame": "resource-b",
+        "replacement": "literal"
+      },
+      {
+        "frame": "resource-b",
+        "replacement": "resource-a"
+      },
+      {
+        "frame": "resource-b",
+        "replacement": "blank"
+      }
+    ]
+  },
+  "android_reference": "NOT RUN; no authorized booted device and no adb/install/settings changes",
+  "all_children_completed_synchronously": true
+}

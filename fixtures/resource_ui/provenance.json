@@ -1,0 +1,92 @@
+{
+  "scope": "owned offline build; no Android installation, UI launch or runtime claim",
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "aapt2": "Android Asset Packaging Tool (aapt) 2.19-10880808",
+  "aapt2_sha256": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+  "android_jar_sha256": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+  "unsigned_archives": {
+    "resource-ui-A.apk": {
+      "apk_sha256": "5b85b848d41be053026b5411ce39631c5e356c31df8f9ba6e60f1ee973153fb8",
+      "bytes": 3726,
+      "payload_sha256": {
+        "AndroidManifest.xml": "1a1e9dc3b9c914a09209b554e93484c6be5fe62fd967654310a3f1751af29d63",
+        "classes.dex": "26e5a31a6495db845e27f5ddc34e50151381fba8c9abdafcf5dbb4096f5563d1",
+        "resources.arsc": "ea5669f6e7d36955cd89ad6bd287e9047191b891bce19a2bb51f92e54c2741bc"
+      },
+      "guest_resource_id": "0x7f010001",
+      "manifest_label_id": "0x7f010000",
+      "expected_text": "Caf\u00e9 42 \u2600",
+      "expected_utf8_hex": "436166c3a920343220e29880",
+      "table": {
+        "top_level_chunks": [
+          "0x0001",
+          "0x0200"
+        ],
+        "types": [
+          {
+            "id": 1,
+            "flags": 0,
+            "entry_count": 2,
+            "entries_start": 92,
+            "header_bytes": 84,
+            "config_bytes": 64,
+            "config_payload_all_zero": true
+          }
+        ],
+        "package_header_bytes": 288,
+        "package_id": 127
+      }
+    },
+    "resource-ui-B.apk": {
+      "apk_sha256": "f43c255d1195702e613fb92e065bac6041b3b997bb46dda99beb0fad73b020d6",
+      "bytes": 3726,
+      "payload_sha256": {
+        "AndroidManifest.xml": "1a1e9dc3b9c914a09209b554e93484c6be5fe62fd967654310a3f1751af29d63",
+        "classes.dex": "26e5a31a6495db845e27f5ddc34e50151381fba8c9abdafcf5dbb4096f5563d1",
+        "resources.arsc": "728822cf03d26fa324c6ac5d71ff954a8bf8fc1e1d29a74a994e617bc4cffe53"
+      },
+      "guest_resource_id": "0x7f010001",
+      "manifest_label_id": "0x7f010000",
+      "expected_text": "Ch\u00e0o 99 \u2602",
+      "expected_utf8_hex": "4368c3a06f20393920e29882",
+      "table": {
+        "top_level_chunks": [
+          "0x0001",
+          "0x0200"
+        ],
+        "types": [
+          {
+            "id": 1,
+            "flags": 0,
+            "entry_count": 2,
+            "entries_start": 92,
+            "header_bytes": 84,
+            "config_bytes": 64,
+            "config_payload_all_zero": true
+          }
+        ],
+        "package_header_bytes": 288,
+        "package_id": 127
+      }
+    }
+  },
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "signed_archives": {
+    "resource-ui-A-v2.apk": {
+      "apk_sha256": "368422654007726ba5e0e1c5308ae4ab73f4e4f54e291bb104f81ba3f1bcab12",
+      "bytes": 8410,
+      "unsigned_payload_basis": "resource-ui-A.apk",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=d0350f07b26d0a39a80348197e636732885eaa870bd9a1fc57d35b84fc10cdf6 warnings=0",
+      "signer_cert_sha256": "d0350f07b26d0a39a80348197e636732885eaa870bd9a1fc57d35b84fc10cdf6"
+    },
+    "resource-ui-B-v2.apk": {
+      "apk_sha256": "521832307ed03106508e3da5467a1812bdf3fdb6572fbc0bd2090faf76a92946",
+      "bytes": 8410,
+      "unsigned_payload_basis": "resource-ui-B.apk",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=d0350f07b26d0a39a80348197e636732885eaa870bd9a1fc57d35b84fc10cdf6 warnings=0",
+      "signer_cert_sha256": "d0350f07b26d0a39a80348197e636732885eaa870bd9a1fc57d35b84fc10cdf6"
+    }
+  }
+}

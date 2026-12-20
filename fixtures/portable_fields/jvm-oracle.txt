@@ -1,0 +1,9 @@
+OpenJDK pure Java: input alpha
+-2147483648 -2147483642
+-5 -119
+0 6
+2 56
+3 81
+5 131
+2147483647 2147483629
+OpenJDK test-only stubs (not Android): before=0 after=21 repeated=21 untouched=0

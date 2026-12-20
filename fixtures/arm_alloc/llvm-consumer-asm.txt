@@ -1,0 +1,44 @@
+
+fixtures/arm_alloc/libconsumer.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000010288 <call_owned_alloc>:
+   10288: d10043ff     	sub	sp, sp, #0x10
+   1028c: f90007fe     	str	x30, [sp, #0x8]
+   10290: d2800200     	mov	x0, #0x10               // =16
+   10294: 94000013     	bl	0x102e0 <malloc@plt>
+   10298: 52800549     	mov	w9, #0x2a               // =42
+   1029c: b9000009     	str	w9, [x0]
+   102a0: b9400009     	ldr	w9, [x0]
+   102a4: b90003e9     	str	w9, [sp]
+   102a8: 52800009     	mov	w9, #0x0                // =0
+   102ac: 94000011     	bl	0x102f0 <free@plt>
+   102b0: b94003e0     	ldr	w0, [sp]
+   102b4: f94007fe     	ldr	x30, [sp, #0x8]
+   102b8: 910043ff     	add	sp, sp, #0x10
+   102bc: d65f03c0     	ret
+
+Disassembly of section .plt:
+
+00000000000102c0 <.plt>:
+   102c0: a9bf7bf0     	stp	x16, x30, [sp, #-0x10]!
+   102c4: 90000090     	adrp	x16, 0x20000 <free@plt+0xfd10>
+   102c8: f941ea11     	ldr	x17, [x16, #0x3d0]
+   102cc: 910f4210     	add	x16, x16, #0x3d0
+   102d0: d61f0220     	br	x17
+   102d4: d503201f     	nop
+   102d8: d503201f     	nop
+   102dc: d503201f     	nop
+
+00000000000102e0 <malloc@plt>:
+   102e0: 90000090     	adrp	x16, 0x20000 <free@plt+0xfd10>
+   102e4: f941ee11     	ldr	x17, [x16, #0x3d8]
+   102e8: 910f6210     	add	x16, x16, #0x3d8
+   102ec: d61f0220     	br	x17
+
+00000000000102f0 <free@plt>:
+   102f0: 90000090     	adrp	x16, 0x20000 <free@plt+0xfd10>
+   102f4: f941f211     	ldr	x17, [x16, #0x3e0]
+   102f8: 910f8210     	add	x16, x16, #0x3e0
+   102fc: d61f0220     	br	x17

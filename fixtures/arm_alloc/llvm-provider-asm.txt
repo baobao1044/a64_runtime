@@ -1,0 +1,10 @@
+
+fixtures/arm_alloc/libowned_alloc.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000010218 <malloc>:
+   10218: d420e220     	brk	#0x711
+
+000000000001021c <free>:
+   1021c: d420e240     	brk	#0x712

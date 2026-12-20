@@ -1,0 +1,171 @@
+{
+  "scope": "owned same-D8 signature fixtures, no DEX or Android app execution",
+  "source_apk_sha256": "064cc1dcb44570f4a331ec2587cf0fe46491332031be2b159cccdfb058ff6d52",
+  "apksig": "8.3.2",
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "rotation_configured": false,
+  "archives": {
+    "v3-only.apk": {
+      "apk_sha256": "7cd55665855ff6f6a7b5baa635c6699aa2bd4c4766e7cbbbfec90467a6eea5eb",
+      "bytes": 8336,
+      "signing_block_ids": [
+        "0xf05368c0",
+        "0x42726577"
+      ],
+      "v3": {
+        "signed_sdk": [
+          24,
+          2147483647
+        ],
+        "outer_sdk": [
+          24,
+          2147483647
+        ],
+        "digest_algorithm_id": "0x0103",
+        "signature_algorithm_id": "0x0103",
+        "content_digest_hex": "a879f231df11b4616019acc94e6cdb35fed0239a0f1d5fe839d771d70bf69b1e",
+        "signature_bytes": 256,
+        "signed_attributes": [],
+        "signed_data_empty_length_prefixed_tail": false,
+        "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+        "public_key_spki_sha256": "a9b2c3564accb18622fa0a4866d0dcca78dc0501109a233fea2fc6eeeedde0b6"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "784c4dd0317b993c39af5db9ec8b0ca4578006241e270f8285fc5b7933308b45",
+        "classes.dex": "9a3393500644fdf53c1bce31c98254aae46718b7921b0fdbb574ba92e1169c56"
+      },
+      "reference_apksig": [
+        {
+          "sdk_range": [
+            28,
+            34
+          ],
+          "valid": true,
+          "v1": false,
+          "v2": false,
+          "v3": true,
+          "v31": false,
+          "v4": false,
+          "signers": 1,
+          "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+          "warnings": 0,
+          "errors": 0
+        },
+        {
+          "sdk_range": [
+            24,
+            27
+          ],
+          "valid": true,
+          "v1": false,
+          "v2": false,
+          "v3": true,
+          "v31": false,
+          "v4": false,
+          "signers": 1,
+          "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+          "warnings": 0,
+          "errors": 0
+        }
+      ]
+    },
+    "v2-v3.apk": {
+      "apk_sha256": "0682ff47804136e6ced430f111dff45aa51624a643bf61070fb953eb9acec6b3",
+      "bytes": 8336,
+      "signing_block_ids": [
+        "0x7109871a",
+        "0xf05368c0",
+        "0x42726577"
+      ],
+      "v3": {
+        "signed_sdk": [
+          24,
+          2147483647
+        ],
+        "outer_sdk": [
+          24,
+          2147483647
+        ],
+        "digest_algorithm_id": "0x0103",
+        "signature_algorithm_id": "0x0103",
+        "content_digest_hex": "a879f231df11b4616019acc94e6cdb35fed0239a0f1d5fe839d771d70bf69b1e",
+        "signature_bytes": 256,
+        "signed_attributes": [],
+        "signed_data_empty_length_prefixed_tail": false,
+        "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+        "public_key_spki_sha256": "a9b2c3564accb18622fa0a4866d0dcca78dc0501109a233fea2fc6eeeedde0b6"
+      },
+      "v2": {
+        "signed_sdk": null,
+        "outer_sdk": null,
+        "digest_algorithm_id": "0x0103",
+        "signature_algorithm_id": "0x0103",
+        "content_digest_hex": "a879f231df11b4616019acc94e6cdb35fed0239a0f1d5fe839d771d70bf69b1e",
+        "signature_bytes": 256,
+        "signed_attributes": [
+          {
+            "id": "0xbeeff00d",
+            "value_hex": "03000000"
+          }
+        ],
+        "signed_data_empty_length_prefixed_tail": true,
+        "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+        "public_key_spki_sha256": "a9b2c3564accb18622fa0a4866d0dcca78dc0501109a233fea2fc6eeeedde0b6"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "784c4dd0317b993c39af5db9ec8b0ca4578006241e270f8285fc5b7933308b45",
+        "classes.dex": "9a3393500644fdf53c1bce31c98254aae46718b7921b0fdbb574ba92e1169c56"
+      },
+      "reference_apksig": [
+        {
+          "sdk_range": [
+            24,
+            34
+          ],
+          "valid": true,
+          "v1": false,
+          "v2": true,
+          "v3": true,
+          "v31": false,
+          "v4": false,
+          "signers": 1,
+          "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+          "warnings": 0,
+          "errors": 0
+        },
+        {
+          "sdk_range": [
+            24,
+            27
+          ],
+          "valid": true,
+          "v1": false,
+          "v2": true,
+          "v3": true,
+          "v31": false,
+          "v4": false,
+          "signers": 1,
+          "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+          "warnings": 0,
+          "errors": 0
+        },
+        {
+          "sdk_range": [
+            28,
+            34
+          ],
+          "valid": true,
+          "v1": false,
+          "v2": false,
+          "v3": true,
+          "v31": false,
+          "v4": false,
+          "signers": 1,
+          "signer_cert_der_sha256": "c5228523c8d3a8541f986c5da3dbbc7f7e09e15938f158530a322042aaecc71e",
+          "warnings": 0,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

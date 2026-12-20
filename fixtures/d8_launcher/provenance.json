@@ -1,0 +1,23 @@
+{
+  "package": "com.example.d8launcher",
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "d8_url": "https://storage.googleapis.com/r8-releases/raw/8.3.37/r8lib.jar",
+  "archives": {
+    "d8-launcher.apk": {
+      "apk_sha256": "ab8113003d292e81829fa8737a0701763843829b64b78b317ed5ef2bc52193f5",
+      "dex_sha256": "264f5a6bcfb2e63631d96408bf4d07ce273b91ce9f2f90ef28c0498118e69f10",
+      "class_sha256": "95209e9986f1ac86c5883a916ff3db134bd101e97418bece4d78996958d06c38",
+      "bytes": 2246,
+      "jvm_oracle": "Hello from D8"
+    },
+    "d8-launcher-control.apk": {
+      "apk_sha256": "b1a7e3f7a49783bba14d6c1ec02301c7b474e402cae6761b99d8275b97c98afd",
+      "dex_sha256": "fcfc8f019cbf86ae6e824c4b8747f1327b29c788f08bbdc361a9cdc1d02ec62c",
+      "class_sha256": "483b1a0278f42d1fcc1ede5fc4bb2ef81821ceaad4ddc6a7e89773988e0b0252",
+      "bytes": 2258,
+      "jvm_oracle": "D8 control text differs"
+    }
+  }
+}

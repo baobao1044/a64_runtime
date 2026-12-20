@@ -1,0 +1,18 @@
+
+fixtures/arm_pt_tls/tls42.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000430000 <read_tls_u32>:
+  430000: d53bd048     	mrs	x8, TPIDR_EL0
+  430004: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+  430008: 91008108     	add	x8, x8, #0x20
+  43000c: b9400100     	ldr	w0, [x8]
+  430010: d65f03c0     	ret
+
+0000000000430014 <read_tls_zero>:
+  430014: d53bd048     	mrs	x8, TPIDR_EL0
+  430018: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+  43001c: 9100c108     	add	x8, x8, #0x30
+  430020: b9400100     	ldr	w0, [x8]
+  430024: d65f03c0     	ret

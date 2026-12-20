@@ -1,0 +1,401 @@
+{
+  "A": {
+    "methods": {
+      "<init>": {
+        "id": 5,
+        "offset": 472,
+        "flags": 65537,
+        "prototype": "()V",
+        "registers": 1,
+        "inputs": 1,
+        "outs": 1,
+        "units": 4,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 3,
+            "op": "invoke-direct",
+            "operands": "v0, Landroid/app/Activity;-><init>()V",
+            "bytes_le": "701000000000"
+          },
+          {
+            "pc": 3,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      },
+      "onClick": {
+        "id": 6,
+        "offset": 496,
+        "flags": 1,
+        "prototype": "(Landroid/view/View;)V",
+        "registers": 3,
+        "inputs": 2,
+        "outs": 2,
+        "units": 19,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 2,
+            "op": "iget-object",
+            "operands": "v0, v1, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+            "bytes_le": "54100000"
+          },
+          {
+            "pc": 2,
+            "width": 2,
+            "op": "if-eq",
+            "operands": "v2, v0, +3",
+            "bytes_le": "32020300"
+          },
+          {
+            "pc": 4,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          },
+          {
+            "pc": 5,
+            "width": 2,
+            "op": "iget",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->count I",
+            "bytes_le": "52120100"
+          },
+          {
+            "pc": 7,
+            "width": 2,
+            "op": "add-int/lit8",
+            "operands": "v2, v2, 1",
+            "bytes_le": "d8020201"
+          },
+          {
+            "pc": 9,
+            "width": 2,
+            "op": "iput",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->count I",
+            "bytes_le": "59120100"
+          },
+          {
+            "pc": 11,
+            "width": 3,
+            "op": "invoke-static",
+            "operands": "v2, Ljava/lang/Integer;->toString(I)Ljava/lang/String;",
+            "bytes_le": "711009000200"
+          },
+          {
+            "pc": 14,
+            "width": 1,
+            "op": "move-result-object",
+            "operands": "v2",
+            "bytes_le": "0c02"
+          },
+          {
+            "pc": 15,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v0, v2, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+            "bytes_le": "6e2004002000"
+          },
+          {
+            "pc": 18,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      },
+      "onCreate": {
+        "id": 7,
+        "offset": 552,
+        "flags": 1,
+        "prototype": "(Landroid/os/Bundle;)V",
+        "registers": 3,
+        "inputs": 2,
+        "outs": 2,
+        "units": 22,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 3,
+            "op": "invoke-super",
+            "operands": "v1, v2, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V",
+            "bytes_le": "6f2001002100"
+          },
+          {
+            "pc": 3,
+            "width": 2,
+            "op": "new-instance",
+            "operands": "v2, Landroid/widget/Button;",
+            "bytes_le": "22020600"
+          },
+          {
+            "pc": 5,
+            "width": 3,
+            "op": "invoke-direct",
+            "operands": "v2, v1, Landroid/widget/Button;-><init>(Landroid/content/Context;)V",
+            "bytes_le": "702002001200"
+          },
+          {
+            "pc": 8,
+            "width": 2,
+            "op": "iput-object",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+            "bytes_le": "5b120000"
+          },
+          {
+            "pc": 10,
+            "width": 2,
+            "op": "const-string",
+            "operands": "v0, '0'",
+            "bytes_le": "1a000000"
+          },
+          {
+            "pc": 12,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v2, v0, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+            "bytes_le": "6e2004000200"
+          },
+          {
+            "pc": 15,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v2, v1, Landroid/widget/Button;->setOnClickListener(Landroid/view/View$OnClickListener;)V",
+            "bytes_le": "6e2003001200"
+          },
+          {
+            "pc": 18,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v1, v2, Lcom/example/clickfixture/MainActivity;->setContentView(Landroid/view/View;)V",
+            "bytes_le": "6e2008002100"
+          },
+          {
+            "pc": 21,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      }
+    },
+    "matched_click_pc": [
+      0,
+      2,
+      5,
+      7,
+      9,
+      11,
+      14,
+      15,
+      18
+    ],
+    "wrong_click_pc": [
+      0,
+      2,
+      4
+    ]
+  },
+  "B": {
+    "methods": {
+      "<init>": {
+        "id": 5,
+        "offset": 472,
+        "flags": 65537,
+        "prototype": "()V",
+        "registers": 1,
+        "inputs": 1,
+        "outs": 1,
+        "units": 4,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 3,
+            "op": "invoke-direct",
+            "operands": "v0, Landroid/app/Activity;-><init>()V",
+            "bytes_le": "701000000000"
+          },
+          {
+            "pc": 3,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      },
+      "onClick": {
+        "id": 6,
+        "offset": 496,
+        "flags": 1,
+        "prototype": "(Landroid/view/View;)V",
+        "registers": 3,
+        "inputs": 2,
+        "outs": 2,
+        "units": 18,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 2,
+            "op": "iget-object",
+            "operands": "v0, v1, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+            "bytes_le": "54100000"
+          },
+          {
+            "pc": 2,
+            "width": 2,
+            "op": "if-ne",
+            "operands": "v2, v0, +f",
+            "bytes_le": "33020f00"
+          },
+          {
+            "pc": 4,
+            "width": 2,
+            "op": "iget",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->count I",
+            "bytes_le": "52120100"
+          },
+          {
+            "pc": 6,
+            "width": 2,
+            "op": "add-int/lit8",
+            "operands": "v2, v2, 1",
+            "bytes_le": "d8020201"
+          },
+          {
+            "pc": 8,
+            "width": 2,
+            "op": "iput",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->count I",
+            "bytes_le": "59120100"
+          },
+          {
+            "pc": 10,
+            "width": 3,
+            "op": "invoke-static",
+            "operands": "v2, Ljava/lang/Integer;->toString(I)Ljava/lang/String;",
+            "bytes_le": "711009000200"
+          },
+          {
+            "pc": 13,
+            "width": 1,
+            "op": "move-result-object",
+            "operands": "v2",
+            "bytes_le": "0c02"
+          },
+          {
+            "pc": 14,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v0, v2, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+            "bytes_le": "6e2004002000"
+          },
+          {
+            "pc": 17,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      },
+      "onCreate": {
+        "id": 7,
+        "offset": 548,
+        "flags": 1,
+        "prototype": "(Landroid/os/Bundle;)V",
+        "registers": 3,
+        "inputs": 2,
+        "outs": 2,
+        "units": 22,
+        "rows": [
+          {
+            "pc": 0,
+            "width": 3,
+            "op": "invoke-super",
+            "operands": "v1, v2, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V",
+            "bytes_le": "6f2001002100"
+          },
+          {
+            "pc": 3,
+            "width": 2,
+            "op": "new-instance",
+            "operands": "v2, Landroid/widget/Button;",
+            "bytes_le": "22020600"
+          },
+          {
+            "pc": 5,
+            "width": 3,
+            "op": "invoke-direct",
+            "operands": "v2, v1, Landroid/widget/Button;-><init>(Landroid/content/Context;)V",
+            "bytes_le": "702002001200"
+          },
+          {
+            "pc": 8,
+            "width": 2,
+            "op": "iput-object",
+            "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+            "bytes_le": "5b120000"
+          },
+          {
+            "pc": 10,
+            "width": 2,
+            "op": "const-string",
+            "operands": "v0, '0'",
+            "bytes_le": "1a000000"
+          },
+          {
+            "pc": 12,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v2, v0, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+            "bytes_le": "6e2004000200"
+          },
+          {
+            "pc": 15,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v2, v1, Landroid/widget/Button;->setOnClickListener(Landroid/view/View$OnClickListener;)V",
+            "bytes_le": "6e2003001200"
+          },
+          {
+            "pc": 18,
+            "width": 3,
+            "op": "invoke-virtual",
+            "operands": "v1, v2, Lcom/example/clickfixture/MainActivity;->setContentView(Landroid/view/View;)V",
+            "bytes_le": "6e2008002100"
+          },
+          {
+            "pc": 21,
+            "width": 1,
+            "op": "return-void",
+            "operands": "",
+            "bytes_le": "0e00"
+          }
+        ]
+      }
+    },
+    "matched_click_pc": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      13,
+      14,
+      17
+    ],
+    "wrong_click_pc": [
+      0,
+      2,
+      17
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+class Lcom/example/portableviewliteral/UnicodeScreen; extends Landroid/app/Activity;
+method@4 Lcom/example/portableviewliteral/UnicodeScreen;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+  bounds: code_units=4 dalvik_instructions=2
+method@5 Lcom/example/portableviewliteral/UnicodeScreen;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=3, ins=2, outs=2)
+  0000: 206f 0001 0021     invoke-super {v1,v2}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0222 0004          new-instance v2, type@4 Landroid/widget/TextView;
+  0005: 2070 0002 0012     invoke-direct {v2,v1}, method@2 Landroid/widget/TextView;-><init>(Landroid/content/Context;)V
+  0008: 001a 0001          const-string v0, string@1 "Chào thế giới ☀ <tag>& \"7R\""
+  000a: 206e 0003 0002     invoke-virtual {v2,v0}, method@3 Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V
+  000d: 206e 0006 0021     invoke-virtual {v1,v2}, method@6 Lcom/example/portableviewliteral/UnicodeScreen;->setContentView(Landroid/view/View;)V
+  0010: 000e               return-void
+  bounds: code_units=17 dalvik_instructions=7

@@ -1,0 +1,14 @@
+
+fixtures/arm_memcpy/libowned_memcpy_support.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+00000000000101fc <memcpy>:
+   101fc: aa1f03e8     	mov	x8, xzr
+   10200: eb08005f     	cmp	x2, x8
+   10204: 540000a0     	b.eq	0x10218 <memcpy+0x1c>
+   10208: 38686829     	ldrb	w9, [x1, x8]
+   1020c: 38286809     	strb	w9, [x0, x8]
+   10210: 91000508     	add	x8, x8, #0x1
+   10214: 17fffffb     	b	0x10200 <memcpy+0x4>
+   10218: d65f03c0     	ret

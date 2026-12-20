@@ -1,0 +1,199 @@
+{
+  "onClick": {
+    "id": 6,
+    "code_off": 612,
+    "registers": 4,
+    "inputs": 2,
+    "outs": 2,
+    "units": 26,
+    "disassembly": [
+      {
+        "pc": 0,
+        "op": "iget-object",
+        "operands": "v0, v2, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+        "bytes_le": "54200000"
+      },
+      {
+        "pc": 2,
+        "op": "if-eq",
+        "operands": "v3, v0, +3",
+        "bytes_le": "32030300"
+      },
+      {
+        "pc": 4,
+        "op": "return-void",
+        "operands": "",
+        "bytes_le": "0e00"
+      },
+      {
+        "pc": 5,
+        "op": "iget",
+        "operands": "v3, v2, Lcom/example/clickfixture/MainActivity;->count I",
+        "bytes_le": "52230100"
+      },
+      {
+        "pc": 7,
+        "op": "add-int/lit8",
+        "operands": "v3, v3, 1",
+        "bytes_le": "d8030301"
+      },
+      {
+        "pc": 9,
+        "op": "iput",
+        "operands": "v3, v2, Lcom/example/clickfixture/MainActivity;->count I",
+        "bytes_le": "59230100"
+      },
+      {
+        "pc": 11,
+        "op": "invoke-static",
+        "operands": "Lcom/example/nativefixture/Smoke;->answer()I",
+        "bytes_le": "71000a000000"
+      },
+      {
+        "pc": 14,
+        "op": "move-result",
+        "operands": "v3",
+        "bytes_le": "0a03"
+      },
+      {
+        "pc": 15,
+        "op": "iget",
+        "operands": "v1, v2, Lcom/example/clickfixture/MainActivity;->count I",
+        "bytes_le": "52210100"
+      },
+      {
+        "pc": 17,
+        "op": "add-int/2addr",
+        "operands": "v3, v1",
+        "bytes_le": "b013"
+      },
+      {
+        "pc": 18,
+        "op": "invoke-static",
+        "operands": "v3, Ljava/lang/Integer;->toString(I)Ljava/lang/String;",
+        "bytes_le": "71100c000300"
+      },
+      {
+        "pc": 21,
+        "op": "move-result-object",
+        "operands": "v3",
+        "bytes_le": "0c03"
+      },
+      {
+        "pc": 22,
+        "op": "invoke-virtual",
+        "operands": "v0, v3, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+        "bytes_le": "6e2004003000"
+      },
+      {
+        "pc": 25,
+        "op": "return-void",
+        "operands": "",
+        "bytes_le": "0e00"
+      }
+    ]
+  },
+  "onCreate": {
+    "id": 7,
+    "code_off": 680,
+    "registers": 3,
+    "inputs": 2,
+    "outs": 2,
+    "units": 22,
+    "disassembly": [
+      {
+        "pc": 0,
+        "op": "invoke-super",
+        "operands": "v1, v2, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V",
+        "bytes_le": "6f2001002100"
+      },
+      {
+        "pc": 3,
+        "op": "new-instance",
+        "operands": "v2, Landroid/widget/Button;",
+        "bytes_le": "22020600"
+      },
+      {
+        "pc": 5,
+        "op": "invoke-direct",
+        "operands": "v2, v1, Landroid/widget/Button;-><init>(Landroid/content/Context;)V",
+        "bytes_le": "702002001200"
+      },
+      {
+        "pc": 8,
+        "op": "iput-object",
+        "operands": "v2, v1, Lcom/example/clickfixture/MainActivity;->button Landroid/widget/Button;",
+        "bytes_le": "5b120000"
+      },
+      {
+        "pc": 10,
+        "op": "const-string",
+        "operands": "v0, '0'",
+        "bytes_le": "1a000000"
+      },
+      {
+        "pc": 12,
+        "op": "invoke-virtual",
+        "operands": "v2, v0, Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V",
+        "bytes_le": "6e2004000200"
+      },
+      {
+        "pc": 15,
+        "op": "invoke-virtual",
+        "operands": "v2, v1, Landroid/widget/Button;->setOnClickListener(Landroid/view/View$OnClickListener;)V",
+        "bytes_le": "6e2003001200"
+      },
+      {
+        "pc": 18,
+        "op": "invoke-virtual",
+        "operands": "v1, v2, Lcom/example/clickfixture/MainActivity;->setContentView(Landroid/view/View;)V",
+        "bytes_le": "6e2008002100"
+      },
+      {
+        "pc": 21,
+        "op": "return-void",
+        "operands": "",
+        "bytes_le": "0e00"
+      }
+    ]
+  },
+  "Smoke.answer": {
+    "id": 10,
+    "code_off": 740,
+    "registers": 1,
+    "inputs": 0,
+    "outs": 1,
+    "units": 7,
+    "disassembly": [
+      {
+        "pc": 0,
+        "op": "const/16",
+        "operands": "v0, 37",
+        "bytes_le": "13002500"
+      },
+      {
+        "pc": 2,
+        "op": "invoke-static",
+        "operands": "v0, Lcom/example/nativefixture/Smoke;->nativeAnswer(I)I",
+        "bytes_le": "71100b000000"
+      },
+      {
+        "pc": 5,
+        "op": "move-result",
+        "operands": "v0",
+        "bytes_le": "0a00"
+      },
+      {
+        "pc": 6,
+        "op": "return",
+        "operands": "v0",
+        "bytes_le": "0f00"
+      }
+    ]
+  },
+  "Smoke.nativeAnswer": {
+    "id": 11,
+    "flags": 266,
+    "code_off": 0
+  }
+}

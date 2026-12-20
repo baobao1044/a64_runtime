@@ -1,0 +1,129 @@
+{
+  "unicorn": "2.1.4",
+  "cases": [
+    {
+      "bias": "0x40000000",
+      "variant": 42,
+      "patched": true,
+      "trace": [
+        "0x40010254",
+        "0x40010258",
+        "0x4001025c"
+      ],
+      "pc": "0x70000000",
+      "x0": 42,
+      "x1": "0x40000250",
+      "fault": null
+    },
+    {
+      "bias": "0x40000000",
+      "variant": 42,
+      "patched": false,
+      "trace": [
+        "0x40010254",
+        "0x40010258"
+      ],
+      "pc": "0x40010258",
+      "x0": 1073873504,
+      "x1": "0x0",
+      "fault": {
+        "kind": "READ_UNMAPPED",
+        "addr": 0,
+        "width": 4
+      }
+    },
+    {
+      "bias": "0x40100000",
+      "variant": 42,
+      "patched": true,
+      "trace": [
+        "0x40110254",
+        "0x40110258",
+        "0x4011025c"
+      ],
+      "pc": "0x70000000",
+      "x0": 42,
+      "x1": "0x40100250",
+      "fault": null
+    },
+    {
+      "bias": "0x40100000",
+      "variant": 42,
+      "patched": false,
+      "trace": [
+        "0x40110254",
+        "0x40110258"
+      ],
+      "pc": "0x40110258",
+      "x0": 1074922080,
+      "x1": "0x0",
+      "fault": {
+        "kind": "READ_UNMAPPED",
+        "addr": 0,
+        "width": 4
+      }
+    },
+    {
+      "bias": "0x40000000",
+      "variant": 99,
+      "patched": true,
+      "trace": [
+        "0x40010254",
+        "0x40010258",
+        "0x4001025c"
+      ],
+      "pc": "0x70000000",
+      "x0": 99,
+      "x1": "0x40000250",
+      "fault": null
+    },
+    {
+      "bias": "0x40000000",
+      "variant": 99,
+      "patched": false,
+      "trace": [
+        "0x40010254",
+        "0x40010258"
+      ],
+      "pc": "0x40010258",
+      "x0": 1073873504,
+      "x1": "0x0",
+      "fault": {
+        "kind": "READ_UNMAPPED",
+        "addr": 0,
+        "width": 4
+      }
+    },
+    {
+      "bias": "0x40100000",
+      "variant": 99,
+      "patched": true,
+      "trace": [
+        "0x40110254",
+        "0x40110258",
+        "0x4011025c"
+      ],
+      "pc": "0x70000000",
+      "x0": 99,
+      "x1": "0x40100250",
+      "fault": null
+    },
+    {
+      "bias": "0x40100000",
+      "variant": 99,
+      "patched": false,
+      "trace": [
+        "0x40110254",
+        "0x40110258"
+      ],
+      "pc": "0x40110258",
+      "x0": 1074922080,
+      "x1": "0x0",
+      "fault": {
+        "kind": "READ_UNMAPPED",
+        "addr": 0,
+        "width": 4
+      }
+    }
+  ]
+}

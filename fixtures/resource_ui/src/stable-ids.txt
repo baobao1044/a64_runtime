@@ -1,0 +1,2 @@
+com.example.resourceui:string/a_decoy = 0x7f010000
+com.example.resourceui:string/title = 0x7f010001

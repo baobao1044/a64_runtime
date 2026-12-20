@@ -1,0 +1,46 @@
+{
+  "scope": "AAPT2/D8, apksig and independent JVM oracle (test-only stubs for the Activity); no Android installation or APK execution",
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "aapt2": "Android Asset Packaging Tool (aapt) 2.19-10880808",
+  "tool_sha256": {
+    "d8": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+    "aapt2": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+    "android_jar": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+    "apksig": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c"
+  },
+  "variants": {
+    "alpha": {
+      "apk_sha256": {
+        "portable-fields-alpha.apk": "49f5fac264f4c8e9a7eae5d0bfc44d5f0c88ad9f4a2423bfddeb35df88a94380",
+        "portable-fields-alpha-v2.apk": "e412bb30e08d207284074c985d2d39ec48b4e3e1da5f38e3bed235b4e1f9e646"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "ec7e4e477a6a3f4d3f5716eeffdc9ade011f179fbcc36c2cea1e089dce6b0fd9",
+        "classes.dex": "2762cd1c68b130b0a5c0853fc1cdefba4e0b74da13ef07a80274df5806d6fbd8",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "verified_api_first_last": [
+        24,
+        27
+      ],
+      "apksig": "v2-only rsa2048 cert_sha256=e339da09f54b9c092f78ad1e96d7fd716c5a19ea3421466104cd2a38434c625d warnings=0"
+    },
+    "activity": {
+      "apk_sha256": {
+        "portable-fields-activity.apk": "cad092a1c6b04fe29bb7a08e302e0019f6f247546baeb52c0b54b2416795a0b0",
+        "portable-fields-activity-v2.apk": "48a60c07e9f9eea35118a279e82afb2350bc2a460f7576e935feabd48c297ac4"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "c5e049b70c6ec1f5924eb6229607fd4bbc2a681ad0397583c4bce2f8a894e8d7",
+        "classes.dex": "3c1b898592a6dcdff4292663df36a2e8b6676c4ec5b50a49e9914d9ec4936787",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "verified_api_first_last": [
+        24,
+        27
+      ],
+      "apksig": "v2-only rsa2048 cert_sha256=e339da09f54b9c092f78ad1e96d7fd716c5a19ea3421466104cd2a38434c625d warnings=0"
+    }
+  }
+}

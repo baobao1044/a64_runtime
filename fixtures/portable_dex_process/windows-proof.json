@@ -1,0 +1,2120 @@
+{
+  "scope": "Two different project-owned signed APKs on the Windows typed guest DEX interpreter, one DEX unit per APK. No Android OS/UI, third-party apps, cross-DEX execution, Chrome or Roblox tested.",
+  "completed_utc": "2026-12-19T02:10:58.778581+00:00",
+  "release_sha256": "77227b71f5ecdd20459a491dbf40779a9d607d7e6176f0b8b0b9aff6c4e70454",
+  "normal_command": "apk-run-dex-portable-verified",
+  "negative_command": "apk-portable-unsupported-verified",
+  "fixed_inputs_sha256": {
+    "portable-alpha.apk": "8d293f61989abf0ef5cca5c5a9d2808dba0beb9209ee7165833a5b33d25d1d10",
+    "portable-alpha-v2.apk": "190408adfd5258575a1143c65bedb1c8a4ad4ea60937eb1f7d00d2cad2e25129",
+    "portable-beta.apk": "251a58d8ac7fe5b98132469186a4add50d2937e015416caf5ebb5d5227c43678",
+    "portable-beta-v2.apk": "72950307b053471e4d56a1cd3a73fc2e7a016616f4c0a3e40c2e1e4401de2a05",
+    "alpha-classes-dex.txt": "75b4755cdf221b4195fef210bd28e4c31cf780f91e24da339c8206608beeab4d",
+    "beta-classes-dex.txt": "a1a9b6ede8ba02777d9bd2604e3f8069474828e6feaebb125308ad382fa7b0e5"
+  },
+  "classes_dex_sha256": {
+    "alpha": "fb83c60837e5a7a3409cc9bf4eafaccd485d417257cb0e3e3c99a1528af23d98",
+    "beta": "fba248b03a2a58a5f35ba640c97c5c7b3133fea875fba4c22141f301b60e2492"
+  },
+  "jvm": {
+    "java_version": "openjdk version \"25.0.5\" 2026-10-20 LTS\r\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\r\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)",
+    "javac_version": "javac 25.0.5",
+    "java_mode": "-Xint",
+    "verified_jdk_sha256": {
+      "bin/java.exe": "f961fb8db73c7c546821bc6d30fdaa8ce2458da460a5e75e2c39189cd107e6ba",
+      "bin/javac.exe": "02160baa324a6a778e01962f14c748155c3172c37821df201bb201df110985c0",
+      "bin/server/jvm.dll": "3db3f5cf8ea1a5798783731fb9ad36d8b425b9d69d676ef07d0b40d709cbde1c"
+    },
+    "recompiled_source_sha256": {
+      "alpha/src/Entry.java": "05ca15d6719dafb0792527f5194f0b1abac5704b962d97231121ec0d537616bf",
+      "beta/src/Launch.java": "a6cb07b5c93fef64569d05230b34008ff316d0552ce37e642448cc421aac5167"
+    },
+    "oracle_harness_sha256": "2c278df7e6c4546092be7af90d98ce2e42564a117f7b16d8cae8134c09893f2c"
+  },
+  "java_reference_results": {
+    "-2147483648": {
+      "alpha": -2147483648,
+      "beta": 11,
+      "external_math_abs": -2147483648
+    },
+    "-2147483647": {
+      "alpha": -2147483645,
+      "beta": 9,
+      "external_math_abs": 2147483647
+    },
+    "-1073741825": {
+      "alpha": 1073741821,
+      "beta": -2147483635,
+      "external_math_abs": 1073741825
+    },
+    "-715827883": {
+      "alpha": 2147483647,
+      "beta": 1431655777,
+      "external_math_abs": 715827883
+    },
+    "-715827882": {
+      "alpha": -2147483646,
+      "beta": 1431655775,
+      "external_math_abs": 715827882
+    },
+    "-5": {
+      "alpha": -15,
+      "beta": 21,
+      "external_math_abs": 5
+    },
+    "-1": {
+      "alpha": -3,
+      "beta": 13,
+      "external_math_abs": 1
+    },
+    "0": {
+      "alpha": 7,
+      "beta": 11,
+      "external_math_abs": 0
+    },
+    "1": {
+      "alpha": 8,
+      "beta": 9,
+      "external_math_abs": 1
+    },
+    "2": {
+      "alpha": 9,
+      "beta": 7,
+      "external_math_abs": 2
+    },
+    "3": {
+      "alpha": 10,
+      "beta": 17,
+      "external_math_abs": 3
+    },
+    "5": {
+      "alpha": 12,
+      "beta": 21,
+      "external_math_abs": 5
+    },
+    "1073741823": {
+      "alpha": 1073741830,
+      "beta": -2147483639,
+      "external_math_abs": 1073741823
+    },
+    "1073741824": {
+      "alpha": 1073741831,
+      "beta": -2147483637,
+      "external_math_abs": 1073741824
+    },
+    "2147483640": {
+      "alpha": 2147483647,
+      "beta": -5,
+      "external_math_abs": 2147483640
+    },
+    "2147483641": {
+      "alpha": -2147483648,
+      "beta": -3,
+      "external_math_abs": 2147483641
+    },
+    "2147483647": {
+      "alpha": -2147483642,
+      "beta": 9,
+      "external_math_abs": 2147483647
+    }
+  },
+  "packages": {
+    "alpha": {
+      "apk_sha256": "190408adfd5258575a1143c65bedb1c8a4ad4ea60937eb1f7d00d2cad2e25129",
+      "entry": "Lcom/example/portablealpha/Entry;->run(I)I",
+      "reference_class_hierarchy": {
+        "Lcom/example/portablealpha/Entry;": "Ljava/lang/Object;",
+        "Lcom/example/portablealpha/Transform;": "Ljava/lang/Object;",
+        "Lcom/example/portablealpha/Plus;": "Lcom/example/portablealpha/Transform;",
+        "Lcom/example/portablealpha/Times;": "Lcom/example/portablealpha/Transform;"
+      },
+      "matches": {
+        "-2147483648": {
+          "value": -2147483648,
+          "java_value": -2147483648,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-2147483647": {
+          "value": -2147483645,
+          "java_value": -2147483645,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-1073741825": {
+          "value": 1073741821,
+          "java_value": 1073741821,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-715827883": {
+          "value": 2147483647,
+          "java_value": 2147483647,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-715827882": {
+          "value": -2147483646,
+          "java_value": -2147483646,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-5": {
+          "value": -15,
+          "java_value": -15,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-1": {
+          "value": -3,
+          "java_value": -3,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "0": {
+          "value": 7,
+          "java_value": 7,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "1": {
+          "value": 8,
+          "java_value": 8,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "2": {
+          "value": 9,
+          "java_value": 9,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "3": {
+          "value": 10,
+          "java_value": 10,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "5": {
+          "value": 12,
+          "java_value": 12,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "1073741823": {
+          "value": 1073741830,
+          "java_value": 1073741830,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "1073741824": {
+          "value": 1073741831,
+          "java_value": 1073741831,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "2147483640": {
+          "value": 2147483647,
+          "java_value": 2147483647,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "2147483641": {
+          "value": -2147483648,
+          "java_value": -2147483648,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        },
+        "2147483647": {
+          "value": -2147483642,
+          "java_value": -2147483642,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        }
+      },
+      "exact_fuel_controls": {
+        "-5": {
+          "value": -15,
+          "java_value": -15,
+          "steps": 16,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Times;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Times;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablealpha/Times;::apply/1->int",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "selected": "Lcom/example/portablealpha/Times;::scale/1->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "5": {
+          "value": 12,
+          "java_value": 12,
+          "steps": 12,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 10,
+              "declared": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Plus;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "selected": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablealpha/Transform;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablealpha/Entry;::run/1->int",
+              "pc": 13,
+              "declared": "Lcom/example/portablealpha/Transform;::apply/1->int",
+              "selected": "Lcom/example/portablealpha/Plus;::apply/1->int",
+              "receiver": "Lcom/example/portablealpha/Plus;"
+            }
+          ]
+        }
+      }
+    },
+    "beta": {
+      "apk_sha256": "72950307b053471e4d56a1cd3a73fc2e7a016616f4c0a3e40c2e1e4401de2a05",
+      "entry": "Lcom/example/portablebeta/Launch;->evaluate(I)I",
+      "reference_class_hierarchy": {
+        "Lcom/example/portablebeta/Arithmetic;": "Ljava/lang/Object;",
+        "Lcom/example/portablebeta/Launch;": "Ljava/lang/Object;",
+        "Lcom/example/portablebeta/Root;": "Ljava/lang/Object;",
+        "Lcom/example/portablebeta/Middle;": "Lcom/example/portablebeta/Root;",
+        "Lcom/example/portablebeta/Tip;": "Lcom/example/portablebeta/Middle;"
+      },
+      "matches": {
+        "-2147483648": {
+          "value": 11,
+          "java_value": 11,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-2147483647": {
+          "value": 9,
+          "java_value": 9,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-1073741825": {
+          "value": -2147483635,
+          "java_value": -2147483635,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-715827883": {
+          "value": 1431655777,
+          "java_value": 1431655777,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-715827882": {
+          "value": 1431655775,
+          "java_value": 1431655775,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-5": {
+          "value": 21,
+          "java_value": 21,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "-1": {
+          "value": 13,
+          "java_value": 13,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "0": {
+          "value": 11,
+          "java_value": 11,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "1": {
+          "value": 9,
+          "java_value": 9,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "2": {
+          "value": 7,
+          "java_value": 7,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "3": {
+          "value": 17,
+          "java_value": 17,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "5": {
+          "value": 21,
+          "java_value": 21,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "1073741823": {
+          "value": -2147483639,
+          "java_value": -2147483639,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "1073741824": {
+          "value": -2147483637,
+          "java_value": -2147483637,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "2147483640": {
+          "value": -5,
+          "java_value": -5,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "2147483641": {
+          "value": -3,
+          "java_value": -3,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "2147483647": {
+          "value": 9,
+          "java_value": 9,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        }
+      },
+      "exact_fuel_controls": {
+        "-5": {
+          "value": 21,
+          "java_value": 21,
+          "steps": 21,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        },
+        "5": {
+          "value": 21,
+          "java_value": 21,
+          "steps": 20,
+          "dispatch": [
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 2,
+              "declared": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Tip;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Middle;::<init>/0->void",
+              "pc": 0,
+              "declared": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "selected": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "constructor",
+              "caller": "Lcom/example/portablebeta/Root;::<init>/0->void",
+              "pc": 0,
+              "declared": "Ljava/lang/Object;::<init>/0->void",
+              "selected": "Ljava/lang/Object;::<init>/0->void",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "virtual",
+              "caller": "Lcom/example/portablebeta/Launch;::evaluate/1->int",
+              "pc": 5,
+              "declared": "Lcom/example/portablebeta/Root;::score/1->int",
+              "selected": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "receiver": "Lcom/example/portablebeta/Tip;"
+            },
+            {
+              "kind": "static",
+              "caller": "Lcom/example/portablebeta/Middle;::score/1->int",
+              "pc": 4,
+              "declared": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "selected": "Lcom/example/portablebeta/Arithmetic;::combine/2->int",
+              "receiver": "-"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "verified_primary_input_pairs": 34,
+  "rejections": [
+    {
+      "test": "alpha fuel 15 for input -5",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablealpha/Entry;\\\", method: \\\"run\\\", params: 1, returns_int: true }, pc: 17 }\""
+    },
+    {
+      "test": "alpha fuel 11 for input 5",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablealpha/Entry;\\\", method: \\\"run\\\", params: 1, returns_int: true }, pc: 17 }\""
+    },
+    {
+      "test": "alpha one fuel",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablealpha/Entry;\\\", method: \\\"run\\\", params: 1, returns_int: true }, pc: 8 }\""
+    },
+    {
+      "test": "alpha unsigned",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "test": "alpha one-byte tamper",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: DigestMismatch { index: 0 }\"",
+      "byte_offset": 1784,
+      "sha256": "4f32a54f4d07861a8e6701c09dd505cc566ebc4fae23dedabeaf5d2e3949a01b"
+    },
+    {
+      "test": "beta fuel 20 for input -5",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablebeta/Launch;\\\", method: \\\"evaluate\\\", params: 1, returns_int: true }, pc: 9 }\""
+    },
+    {
+      "test": "beta fuel 19 for input 5",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablebeta/Launch;\\\", method: \\\"evaluate\\\", params: 1, returns_int: true }, pc: 9 }\""
+    },
+    {
+      "test": "beta one fuel",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/portablebeta/Launch;\\\", method: \\\"evaluate\\\", params: 1, returns_int: true }, pc: 2 }\""
+    },
+    {
+      "test": "beta unsigned",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "test": "beta one-byte tamper",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: DigestMismatch { index: 0 }\"",
+      "byte_offset": 1856,
+      "sha256": "2b9dfdb13e3121e73e13e0bc7a1d4df7e70229914509ed5472a6b271bf824fc8"
+    },
+    {
+      "test": "external Math.abs(-5)",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Unsupported(UnsupportedOp { method: MethodName { class: \\\"Lcom/example/portablealpha/Entry;\\\", method: \\\"unsupported\\\", params: 1, returns_int: true }, pc: 0, opcode: 113, reason: ExternalMethod(MethodName { class: \\\"Ljava/lang/Math;\\\", method: \\\"abs\\\", params: 1, returns_int: true }) })\"",
+      "standard_jvm_would_return": 5
+    },
+    {
+      "test": "external Math.abs(-2147483648)",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime: Unsupported(UnsupportedOp { method: MethodName { class: \\\"Lcom/example/portablealpha/Entry;\\\", method: \\\"unsupported\\\", params: 1, returns_int: true }, pc: 0, opcode: 113, reason: ExternalMethod(MethodName { class: \\\"Ljava/lang/Math;\\\", method: \\\"abs\\\", params: 1, returns_int: true }) })\"",
+      "standard_jvm_would_return": -2147483648
+    },
+    {
+      "test": "beta has no authorized external fixture entry",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime CLI only accepts the unchanged owned APK for the selected test\""
+    },
+    {
+      "test": "unrelated signed 7N fixture",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable runtime CLI only accepts the unchanged owned APK for the selected test\""
+    },
+    {
+      "test": "i32 overflow on wire",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: ParseIntError { kind: PosOverflow }"
+    },
+    {
+      "test": "non-integer input on wire",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: ParseIntError { kind: InvalidDigit }"
+    },
+    {
+      "test": "out-of-policy fuel",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"fuel must be canonical 1..=4096\""
+    },
+    {
+      "test": "host cannot supply another method",
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "Error: \"too many arguments\""
+    }
+  ],
+  "all_subprocesses_completed_synchronously": true
+}

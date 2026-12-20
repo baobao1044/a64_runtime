@@ -1,0 +1,40 @@
+{
+  "scope": "Artifact and signature checks, no Android execution",
+  "classes.dex": "8bd58531d2653c973ec7a2c190db267fbe74e767eb2d983be4ca75fbfebf0fee",
+  "variants": {
+    "resource-a": {
+      "apk_sha256": {
+        "portable-view-resource-a-multidex.apk": "32905353b771b4250bf87d97f908fa6bebb213f9b34e18290873c525f2d67ee9",
+        "portable-view-resource-a-multidex-v2.apk": "d18ba71e57b798683d41af56aef8ceaa09cdf5882f7a558a62964656c8528828"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "8bd58531d2653c973ec7a2c190db267fbe74e767eb2d983be4ca75fbfebf0fee",
+        "classes2.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "458bfaa4bb475b1d1cef15fb6dfe3452fc640c7358734dc0995089c156e3f17b"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=eaccf47156f7b431038c40aed752f80f37cb00ef852f3c14c8c0ce1c6e3977e2 warnings=0"
+    },
+    "resource-b": {
+      "apk_sha256": {
+        "portable-view-resource-b-multidex.apk": "0cf4cec58ecac2d37358dfc4f163ea09e7a988fe545d71876f6381fe7570cbf1",
+        "portable-view-resource-b-multidex-v2.apk": "f435a33e94c72a1b4cc27b5ec20a905bf8d58b36ae1b1552a7c389a144eea7ca"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "9f18a84b678e35d78bd72f78fe35ca4cc2425a01c7fdf35dc954c7f85624a166",
+        "classes.dex": "8bd58531d2653c973ec7a2c190db267fbe74e767eb2d983be4ca75fbfebf0fee",
+        "classes2.dex": "648fa8c21cb7f76d1dc2265921be10a1ddfea91e88ea5c46b95bbb3df78c6095",
+        "resources.arsc": "8065eb7caaaafbfb0b0c6570dfdfe9181a8bca40a3eaba3fdde042f865e2ae0e"
+      },
+      "reference_apksig_checked_api": [
+        24,
+        27
+      ],
+      "reference_apksig": "v2-only rsa2048 cert_sha256=eaccf47156f7b431038c40aed752f80f37cb00ef852f3c14c8c0ce1c6e3977e2 warnings=0"
+    }
+  }
+}

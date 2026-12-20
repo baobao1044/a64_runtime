@@ -1,0 +1,34 @@
+{
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "primary_sha256": "452e826629cad7cda156e9e232b1423452e147720aa94445c2709dc1aa32dc32",
+  "secondary_sha256": {
+    "42": "e758f548f368a7f6d0fb41f4ae8bb1dbb5a2a35f74d514e30fffdddb3548ae18",
+    "99": "ea388b8b8e050cff646d8182d49e373f13c56a379027bcdfd38f3e7692300974"
+  },
+  "jvm_oracles": {
+    "42": 42,
+    "99": 99
+  },
+  "archives": {
+    "cross-42.apk": {
+      "sha256": "a27fa3de04cc0e8f7224937f4b3d9db61cff28809f08c249812113952ecd9b23",
+      "bytes": 1838,
+      "jvm_expected": 42,
+      "reverse_zip": false
+    },
+    "cross-99.apk": {
+      "sha256": "c0214116d4b0d9e1990fdff317b99c551e656a46288f56e2dea3d7f0be4a74fb",
+      "bytes": 1838,
+      "jvm_expected": 99,
+      "reverse_zip": false
+    },
+    "cross-reverse.apk": {
+      "sha256": "5f4fa15676eb53129e9daac228bad4a919ebdf36a530745f2adc000ddc3a46b7",
+      "bytes": 1838,
+      "jvm_expected": 42,
+      "reverse_zip": true
+    }
+  }
+}

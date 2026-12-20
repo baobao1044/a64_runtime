@@ -1,0 +1,16 @@
+{
+  "scope": "owned unsigned static integer DEX branch/loop fixture",
+  "package": "com.example.dexshared",
+  "class": "Lcom/example/dexshared/Branches;",
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "jvm_oracle": {
+    "countUp": 42,
+    "countDown": 42,
+    "control": -17
+  },
+  "dex_sha256": "a93d6ca914bba55da18c582eee7c5b3102015db75d727715a832c5f4c3184f09",
+  "apk_sha256": "726ba8089ebb3213796239f1d26bc27093e6e613d247734fa4c25d05414eaf98",
+  "apk_bytes": 1270
+}

@@ -1,0 +1,33 @@
+{
+  "scope": "owned Button lifecycle/click fixture, no Android device installation",
+  "package": "com.example.clickfixture",
+  "versionCode": 42,
+  "apksig": "8.3.2",
+  "apksig_checked_api": [
+    24,
+    27
+  ],
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "jvm_event_oracle": [
+    "initial=0",
+    "wrong1=0",
+    "click1=1",
+    "wrong2=1",
+    "click2=2"
+  ],
+  "archives": {
+    "signed-click.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "ce7aecdf30c08db66fe9a0931c5be1cbe211aa251de764d1cf6da77fab95a8d2",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "8e9c96470a905499553e3f3604d29a57cda50b85a01f2df52d438862c766acd8",
+      "bytes": 8336,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=ce7aecdf30c08db66fe9a0931c5be1cbe211aa251de764d1cf6da77fab95a8d2 warnings=0",
+      "payload_sha256": {
+        "AndroidManifest.xml": "a3445f518bf550ae51efe52ab1d103f8ad98b65ee14d64ea0feac02d770346b6",
+        "classes.dex": "5ee1097539d555a57605409f9a126437e72a25819b35e0ec3ae81739cbdf3c09"
+      }
+    }
+  }
+}

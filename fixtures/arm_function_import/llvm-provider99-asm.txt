@@ -1,0 +1,8 @@
+
+fixtures/arm_function_import/libprovider99.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+00000000000101fc <guest_imported_u32>:
+   101fc: 52800c60     	mov	w0, #0x63               // =99
+   10200: d65f03c0     	ret

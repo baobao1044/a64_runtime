@@ -1,0 +1,97 @@
+{
+  "scope": "Verified archive/DEX and stub-only OpenJDK lifecycle, no Android install/execution",
+  "java": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "aapt2": "Android Asset Packaging Tool (aapt) 2.19-10880808",
+  "tool_sha256": {
+    "d8": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+    "aapt2": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+    "android_jar": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+    "apksig": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c"
+  },
+  "compiled_units": {
+    "activity": {
+      "sha256": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+      "defines": [
+        "Lcom/example/fieldmultidex/ReportScreen;",
+        "Lcom/example/fieldmultidex/TripleBranch;"
+      ]
+    },
+    "model": {
+      "sha256": "bc602aa99d592d6bbd5707fbee08f95f8f510ccb730171caf46a4e2d7bbe104b",
+      "defines": [
+        "Lcom/example/fieldmultidex/Branch;",
+        "Lcom/example/fieldmultidex/CounterBook;",
+        "Lcom/example/fieldmultidex/RoutingMath;"
+      ]
+    }
+  },
+  "variants": {
+    "primary": {
+      "layout": {
+        "classes.dex": "activity",
+        "classes2.dex": "model"
+      },
+      "intentional_duplicate_control": false,
+      "apk_sha256": {
+        "portable-multidex-primary.apk": "65a1046ae7532eecc0f9d33a661f5914bd8e09f0b86773647f5afd5e1f36be43",
+        "portable-multidex-primary-v2.apk": "3477f38c631216ef29ec5dd7de7050b94de4461dfaff6b6ba8f7bfc246a90562"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "af5d0c4e4ffad01a0fe872b2fa9febc45eb1ace78917787b814d08d25e8bca07",
+        "classes.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+        "classes2.dex": "bc602aa99d592d6bbd5707fbee08f95f8f510ccb730171caf46a4e2d7bbe104b",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "verified_api_first_last": [
+        24,
+        27
+      ],
+      "apksig": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0"
+    },
+    "secondary": {
+      "layout": {
+        "classes.dex": "model",
+        "classes2.dex": "activity"
+      },
+      "intentional_duplicate_control": false,
+      "apk_sha256": {
+        "portable-multidex-secondary.apk": "adb77b90ffc1c7e4f6ef2bfa0b466d9c880d570c29ea2d90be58ed807f30593c",
+        "portable-multidex-secondary-v2.apk": "9918df8487d1304ecc3229a07db22a6de4b9b03fc7086f6280e5be8b05112136"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "af5d0c4e4ffad01a0fe872b2fa9febc45eb1ace78917787b814d08d25e8bca07",
+        "classes.dex": "bc602aa99d592d6bbd5707fbee08f95f8f510ccb730171caf46a4e2d7bbe104b",
+        "classes2.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "verified_api_first_last": [
+        24,
+        27
+      ],
+      "apksig": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0"
+    },
+    "duplicate": {
+      "layout": {
+        "classes.dex": "activity",
+        "classes2.dex": "activity"
+      },
+      "intentional_duplicate_control": true,
+      "apk_sha256": {
+        "portable-multidex-duplicate.apk": "a7ecd3f994539d2edb60967016f979b2c542a96d0f51ef7a41b3dd6d5e312c89",
+        "portable-multidex-duplicate-v2.apk": "7948083242d2c694cc31ec919858e9502cd6126fcaa46a5b3735b5ce13619761"
+      },
+      "payload_sha256": {
+        "AndroidManifest.xml": "af5d0c4e4ffad01a0fe872b2fa9febc45eb1ace78917787b814d08d25e8bca07",
+        "classes.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+        "classes2.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+        "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+      },
+      "verified_api_first_last": [
+        24,
+        27
+      ],
+      "apksig": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0"
+    }
+  }
+}

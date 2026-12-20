@@ -1,0 +1,30 @@
+
+fixtures/arm_function_import/libconsumer.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000010258 <call_imported_u32>:
+   10258: d10043ff     	sub	sp, sp, #0x10
+   1025c: f90007fe     	str	x30, [sp, #0x8]
+   10260: 9400000c     	bl	0x10290 <guest_imported_u32@plt>
+   10264: f94007fe     	ldr	x30, [sp, #0x8]
+   10268: 910043ff     	add	sp, sp, #0x10
+   1026c: d65f03c0     	ret
+
+Disassembly of section .plt:
+
+0000000000010270 <.plt>:
+   10270: a9bf7bf0     	stp	x16, x30, [sp, #-0x10]!
+   10274: 90000090     	adrp	x16, 0x20000 <guest_imported_u32@plt+0xfd70>
+   10278: f941ba11     	ldr	x17, [x16, #0x370]
+   1027c: 910dc210     	add	x16, x16, #0x370
+   10280: d61f0220     	br	x17
+   10284: d503201f     	nop
+   10288: d503201f     	nop
+   1028c: d503201f     	nop
+
+0000000000010290 <guest_imported_u32@plt>:
+   10290: 90000090     	adrp	x16, 0x20000 <guest_imported_u32@plt+0xfd70>
+   10294: f941be11     	ldr	x17, [x16, #0x378]
+   10298: 910de210     	add	x16, x16, #0x378
+   1029c: d61f0220     	br	x17

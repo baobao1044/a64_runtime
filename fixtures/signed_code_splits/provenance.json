@@ -1,0 +1,58 @@
+{
+  "scope": "owned synthetic signed code split fixtures, no Android install or guest GLES",
+  "package": "com.example.cross",
+  "versionCode": 42,
+  "apksig": "8.3.2",
+  "apksig_official_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "apksig_checked_platform_versions": [
+    24,
+    27
+  ],
+  "static_expected_sets": [
+    [
+      "base.apk",
+      "feature-42.apk",
+      42
+    ],
+    [
+      "base.apk",
+      "feature-99.apk",
+      99
+    ]
+  ],
+  "archives": {
+    "base.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "1cb0df27a0776a306a4c0f97b251c35897ed4ad64da15c1bc2edee54d7177c6a",
+      "bytes": 8336,
+      "manifest_sha256": "29800c1004389cdf51a6b7f3b0ec0818545906bc1fa6e8cb83be7963754ad62d",
+      "dex_sha256": "452e826629cad7cda156e9e232b1423452e147720aa94445c2709dc1aa32dc32",
+      "declared_split": null,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603 warnings=0"
+    },
+    "feature-42.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "4a7aa9872b4477d58b382c51d6491f1202eeb091f85339437ed313c951ffd793",
+      "bytes": 8336,
+      "manifest_sha256": "7982ffec68dc83b15420d4721d3aedee340a8688220bd214895544cda713be13",
+      "dex_sha256": "e758f548f368a7f6d0fb41f4ae8bb1dbb5a2a35f74d514e30fffdddb3548ae18",
+      "declared_split": "feature_extra",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603 warnings=0"
+    },
+    "feature-99.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "cfffdc1bc1b485ae32311713e82a3973e6923e223e0b5b776bb049a192fad823",
+      "bytes": 8336,
+      "manifest_sha256": "7982ffec68dc83b15420d4721d3aedee340a8688220bd214895544cda713be13",
+      "dex_sha256": "ea388b8b8e050cff646d8182d49e373f13c56a379027bcdfd38f3e7692300974",
+      "declared_split": "feature_extra",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=1c3017721d5fe5c68bf74d41162339c2cc31f2809a5c2c76a37441c155bf7603 warnings=0"
+    }
+  }
+}

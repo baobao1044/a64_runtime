@@ -1,0 +1,79 @@
+{
+  "scope": "Verified owned guest resource selection; Windows font rasterization / host GLES, no Android UI",
+  "visible_window": false,
+  "surface": "offscreen EGL pbuffer",
+  "hardware": {
+    "egl": [
+      1,
+      5
+    ],
+    "gles": [
+      3,
+      0
+    ],
+    "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+    "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+    "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+    "extent": [
+      128,
+      128
+    ]
+  },
+  "angle_sha256": {
+    "libEGL.dll": "6f97ae71033b17e8a8c93d5981bb44d69b441250fdf08320516e2197eee3694b",
+    "libGLESv2.dll": "4a25ec1cdc5d99965e6db125c5f7d047c1ebc484c754a2d022c5249ea5efb9e9"
+  },
+  "font": "seguisym.ttf",
+  "font_sha256": "a4a35dcc62cd30e1a6c97b695ecef83e59d2b149e3af834f6a49f11851d56b37",
+  "pillow": "12.3.0",
+  "freetype": "2.14.3",
+  "shader_sha256": {
+    "vertex": "daacf6b74a30d71077e46c24d32f73e1705b3ddac74f97e35016b84ba71d15be",
+    "fragment": "699d7811905136807de8d5ee34012fe9e03bb473ac8fc203325a34b93582feb6"
+  },
+  "outputs": {
+    "A": {
+      "apk_sha256": "368422654007726ba5e0e1c5308ae4ab73f4e4f54e291bb104f81ba3f1bcab12",
+      "svg_sha256": "9fd5ce0067ef677d26a7e75b5c1b81283ffd203cacbb624ade49be796fbe7be1",
+      "guest_text": "Caf\u00e9 42 \u2600",
+      "guest_utf8_hex": "436166c3a920343220e29880",
+      "mask_sha256": "58b1a00544959b44a6626787a87123136dded836242a5439ca45057f6fefbba7",
+      "nonzero_coverage_pixels": 614,
+      "glyph_bounds": [
+        7,
+        19,
+        104,
+        37
+      ],
+      "verified_pixels": 16384,
+      "top_down_rgba_sha256": "574020638f835205419fcb06f2ac715cffe8609a6314b8f0351b2fd62be99366"
+    },
+    "B": {
+      "apk_sha256": "521832307ed03106508e3da5467a1812bdf3fdb6572fbc0bd2090faf76a92946",
+      "svg_sha256": "9a1701ec75c37d107e623441ad0f7e5298b01a5034670cc4174cec5260b24079",
+      "guest_text": "Ch\u00e0o 99 \u2602",
+      "guest_utf8_hex": "4368c3a06f20393920e29882",
+      "mask_sha256": "a4ddbd0d84cd1c2a2cbaf5e6675250d42607798ae181e3eec95b0b2ba6935156",
+      "nonzero_coverage_pixels": 595,
+      "glyph_bounds": [
+        7,
+        19,
+        108,
+        37
+      ],
+      "verified_pixels": 16384,
+      "top_down_rgba_sha256": "58d947cd3c01a2f525eac9916f76c9b2442a599f2100d5057238e975ae127275"
+    }
+  },
+  "rejected_controls": [
+    "unsigned APK: Rust rejected before creating SVG",
+    "A: blank",
+    "A: swap A/B",
+    "A: remove accent",
+    "A: remove symbol",
+    "B: blank",
+    "B: swap A/B",
+    "B: remove accent",
+    "B: remove symbol"
+  ]
+}

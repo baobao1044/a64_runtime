@@ -1,0 +1,50 @@
+{
+  "source_sha256": "b2ca9eb1d940affa3c8986c191e3ab058f766650c80584c1a5266d3481548636",
+  "apk_sha256": "03b7d7776718908483055ff6fdb95fefe8fc53b122b711fbdf7788dbb9d95083",
+  "apk_bytes": 1179,
+  "entries": [
+    {
+      "name": "AndroidManifest.xml",
+      "timestamp": [
+        1980,
+        1,
+        1,
+        0,
+        0,
+        0
+      ],
+      "method": 8,
+      "raw_block_type_first": 2,
+      "bytes": 1044,
+      "packed": 464,
+      "crc32": "ebc27c1b",
+      "sha256_uncompressed": "1955bfc54ae6462cacab452186cc7bff9f3de693e447857d58895b3bbefd3395"
+    },
+    {
+      "name": "classes.dex",
+      "timestamp": [
+        1980,
+        1,
+        1,
+        0,
+        0,
+        0
+      ],
+      "method": 8,
+      "raw_block_type_first": 2,
+      "bytes": 856,
+      "packed": 481,
+      "crc32": "50003e58",
+      "sha256_uncompressed": "02f482e7a1e91cadec1496cfabffe5be8f3171185b7328d3db72862afa78dd8a"
+    }
+  ],
+  "vectors_btype": [
+    0,
+    1,
+    2
+  ],
+  "raw_zlib_and_zipfile_match": true,
+  "deterministic_rebuild_match": true,
+  "reference_python": "3.12.10",
+  "reference_zlib": "1.3.1"
+}

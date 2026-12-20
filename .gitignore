@@ -1,0 +1,27 @@
+/target/
+
+# Local captures, logs, and temporary outputs
+*.bmp
+*.ppm
+*.tmp
+*.log
+/log-lam-viec.txt
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Secrets and signing material (keep owned fixtures intact)
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+*.p12
+
+# Editor / OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

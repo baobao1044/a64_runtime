@@ -1,0 +1,41 @@
+{
+  "scope": "owned synthetic manifests only, not installable apps",
+  "apksig": "8.3.2",
+  "apksig_url": "https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/8.3.2/apksig-8.3.2.jar",
+  "official_sidecar_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "official_sidecar_sha1": "9125e1bb9607abb6d2d582f6b551360b0258658a",
+  "javac": "javac 25.0.5",
+  "apksig_checked_platform_versions": [
+    24,
+    27
+  ],
+  "archives": {
+    "base_A.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "bc91d5e7d8cedd53496ce894500e4bf684b1d3d3a79c6bcb76a89db3814476d3",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "10b0c929b677e3d95736fc44831882174113e431b2f0e39d774012ca2599d90f",
+      "bytes": 8279,
+      "payload_sha256": "ce750bfaeae4a510eefb6ab080d7345423593a63e21391485971d7d6b28b2829",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=bc91d5e7d8cedd53496ce894500e4bf684b1d3d3a79c6bcb76a89db3814476d3 warnings=0"
+    },
+    "split_A.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "bc91d5e7d8cedd53496ce894500e4bf684b1d3d3a79c6bcb76a89db3814476d3",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "70db679fefe1e3ef9e7b9f70a28fec4ebe689dca6616ce5525e8a045bf7e29b2",
+      "bytes": 8279,
+      "payload_sha256": "a03b59938b7b0b9b7672b912716b73b91d2aa89c2d6e0521bf04004f077eb1ed",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=bc91d5e7d8cedd53496ce894500e4bf684b1d3d3a79c6bcb76a89db3814476d3 warnings=0"
+    },
+    "split_B.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "3e4aa7624ec0203ba990555a310ee62eb10579cf1f9fae5fdfc11b52cc47e9f5",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "6517a439dfda2d68c028e0fc87dd6df85c72212bf602ffd12ef4cbd34312bc86",
+      "bytes": 8279,
+      "payload_sha256": "a03b59938b7b0b9b7672b912716b73b91d2aa89c2d6e0521bf04004f077eb1ed",
+      "reference_apksig": "v2-only rsa2048 cert_sha256=3e4aa7624ec0203ba990555a310ee62eb10579cf1f9fae5fdfc11b52cc47e9f5 warnings=0"
+    }
+  }
+}

@@ -1,0 +1,50 @@
+class Lcom/example/fieldlifecycle/Book; extends Ljava/lang/Object;
+field@0 Lcom/example/fieldlifecycle/Book;->operation:Lcom/example/fieldlifecycle/Factor; (flags=0x0)
+field@1 Lcom/example/fieldlifecycle/Book;->quantity:I (flags=0x0)
+method@2 Lcom/example/fieldlifecycle/Book;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 000a 0000     invoke-direct {v0}, method@10 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+
+class Lcom/example/fieldlifecycle/Factor; extends Ljava/lang/Object;
+method@5 Lcom/example/fieldlifecycle/Factor;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 000a 0000     invoke-direct {v0}, method@10 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@6 Lcom/example/fieldlifecycle/Factor;->calculate(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 010f               return v1
+
+class Lcom/example/fieldlifecycle/LedgerScreen; extends Landroid/app/Activity;
+field@2 Lcom/example/fieldlifecycle/LedgerScreen;->output:I (flags=0x2)
+method@7 Lcom/example/fieldlifecycle/LedgerScreen;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+method@8 Lcom/example/fieldlifecycle/LedgerScreen;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=3, ins=2, outs=2)
+  0000: 206f 0001 0021     invoke-super {v1,v2}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0222 0003          new-instance v2, type@3 Lcom/example/fieldlifecycle/Book;
+  0005: 1070 0002 0002     invoke-direct {v2}, method@2 Lcom/example/fieldlifecycle/Book;-><init>()V
+  0008: 0022 0004          new-instance v0, type@4 Lcom/example/fieldlifecycle/Boost;
+  000a: 1070 0003 0000     invoke-direct {v0}, method@3 Lcom/example/fieldlifecycle/Boost;-><init>()V
+  000d: 205b 0000          iput-object v0, v2, field@0 Lcom/example/fieldlifecycle/Book;->operation:Lcom/example/fieldlifecycle/Factor;
+  000f: 2052 0001          iget v0, v2, field@1 Lcom/example/fieldlifecycle/Book;->quantity:I
+  0011: 0039 0005          if-nez v0, 0016
+  0013: 0013 0009          const/16 v0, #9
+  0015: 0228               goto 0017
+  0016: e012               const/4 v0, #-2
+  0017: 2059 0001          iput v0, v2, field@1 Lcom/example/fieldlifecycle/Book;->quantity:I
+  0019: 2054 0000          iget-object v0, v2, field@0 Lcom/example/fieldlifecycle/Book;->operation:Lcom/example/fieldlifecycle/Factor;
+  001b: 2252 0001          iget v2, v2, field@1 Lcom/example/fieldlifecycle/Book;->quantity:I
+  001d: 206e 0006 0020     invoke-virtual {v0,v2}, method@6 Lcom/example/fieldlifecycle/Factor;->calculate(I)I
+  0020: 020a               move-result v2
+  0021: 1259 0002          iput v2, v1, field@2 Lcom/example/fieldlifecycle/LedgerScreen;->output:I
+  0023: 000e               return-void
+method@9 Lcom/example/fieldlifecycle/LedgerScreen;->report()I (flags=0x1, registers=2, ins=1, outs=0)
+  0000: 1052 0002          iget v0, v1, field@2 Lcom/example/fieldlifecycle/LedgerScreen;->output:I
+  0002: 000f               return v0
+
+class Lcom/example/fieldlifecycle/Boost; extends Lcom/example/fieldlifecycle/Factor;
+method@3 Lcom/example/fieldlifecycle/Boost;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0005 0000     invoke-direct {v0}, method@5 Lcom/example/fieldlifecycle/Factor;-><init>()V
+  0003: 000e               return-void
+method@4 Lcom/example/fieldlifecycle/Boost;->calculate(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 01da 0201          mul-int/lit8 v1, v1, #2
+  0002: 01d8 0301          add-int/lit8 v1, v1, #3
+  0004: 010f               return v1

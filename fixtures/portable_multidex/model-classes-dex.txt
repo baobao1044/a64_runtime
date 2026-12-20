@@ -1,0 +1,22 @@
+class Lcom/example/fieldmultidex/Branch; extends Ljava/lang/Object;
+method@0 Lcom/example/fieldmultidex/Branch;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0005 0000     invoke-direct {v0}, method@5 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@1 Lcom/example/fieldmultidex/Branch;->score(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 01d8 fb01          add-int/lit8 v1, v1, #-5
+  0002: 010f               return v1
+
+class Lcom/example/fieldmultidex/CounterBook; extends Ljava/lang/Object;
+field@0 Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch; (flags=0x0)
+field@1 Lcom/example/fieldmultidex/CounterBook;->count:I (flags=0x0)
+method@2 Lcom/example/fieldmultidex/CounterBook;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0005 0000     invoke-direct {v0}, method@5 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+
+class Lcom/example/fieldmultidex/RoutingMath; extends Ljava/lang/Object;
+method@3 Lcom/example/fieldmultidex/RoutingMath;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0005 0000     invoke-direct {v0}, method@5 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@4 Lcom/example/fieldmultidex/RoutingMath;->adjust(I)I (flags=0x8, registers=1, ins=1, outs=0)
+  0000: 00d8 0800          add-int/lit8 v0, v0, #8
+  0002: 000f               return v0

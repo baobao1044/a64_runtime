@@ -1,0 +1,49 @@
+{
+  "package": "com.example.glesfixture",
+  "method": "Lcom/example/glesfixture/Control;->frameWord()I",
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "archives": {
+    "frame-0.apk": {
+      "role": "baseline",
+      "jvm_word": 0,
+      "apk_sha256": "b863c4977f3dc0d22524a44cad3bf589a1c3d570ae41d1760cf8d778da3a6358",
+      "dex_sha256": "6bdf75264bd2d03536fc496206d655e1d661706190d2dd464f898c0ff28eaabd",
+      "bytes": 1094,
+      "rust_cli": "DEX member ordinal=1 method=Lcom/example/glesfixture/Control;->frameWord()I result=0"
+    },
+    "frame-1.apk": {
+      "role": "palette",
+      "jvm_word": 1,
+      "apk_sha256": "17592d3cf83a544544112dbcae866fd82e172a16ba22394b6ca0c943b2029d94",
+      "dex_sha256": "cf9ef0e438c21bec0a9960dd394efab6c5d9df7406168b6f98002c47f7c3d75f",
+      "bytes": 1094,
+      "rust_cli": "DEX member ordinal=1 method=Lcom/example/glesfixture/Control;->frameWord()I result=1"
+    },
+    "frame-2.apk": {
+      "role": "cut",
+      "jvm_word": 2,
+      "apk_sha256": "65ed1e03ddbe09efdd288f694b15e33cf3b0ca428280702e25874725045397aa",
+      "dex_sha256": "fba322a153d23abd75402d38208f24d7c215340f7d6688e9ac27e0932eaaa1aa",
+      "bytes": 1094,
+      "rust_cli": "DEX member ordinal=1 method=Lcom/example/glesfixture/Control;->frameWord()I result=2"
+    },
+    "frame-3.apk": {
+      "role": "both",
+      "jvm_word": 3,
+      "apk_sha256": "929d3d42067e8237c0f67a0771548eb0efd5e491007210f490955782f2b71116",
+      "dex_sha256": "694688baae3620a239f6bc434609cad6453989038dcb666e8d20518098a407ea",
+      "bytes": 1094,
+      "rust_cli": "DEX member ordinal=1 method=Lcom/example/glesfixture/Control;->frameWord()I result=3"
+    },
+    "frame-4.apk": {
+      "role": "invalid-for-bridge",
+      "jvm_word": 4,
+      "apk_sha256": "6190c42c7a57a5f4b283b77144adee345f78dee909f00fcf3d0f86216de6482d",
+      "dex_sha256": "0830d5b36838c02e442186c664a3940857092bf8c07e90c6aa6f74de99cf1d91",
+      "bytes": 1094,
+      "rust_cli": "DEX member ordinal=1 method=Lcom/example/glesfixture/Control;->frameWord()I result=4"
+    }
+  }
+}

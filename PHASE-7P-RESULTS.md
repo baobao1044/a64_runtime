@@ -1,0 +1,25 @@
+# Phase 7P — Reusable typed instance fields and manifest Activity lifecycle
+
+This broadens the existing portable DEX core, not a fixture-specific launcher. Ordinary field IDs resolve the declaring class, type and accessibility. An inherited field and a same-named child field have distinct slots; two live guest objects have separate heaps. Primitive fields start at zero; owned reference fields default to null. The VM permits only supported typed iget/iput behavior, real owner/type/receiver checks and correct constructor state. Invalid type, visibility, receiver, before-super access or improper final-field writes fail without publishing a result. No Android OS heap addresses are used.
+
+- The owned signed Alpha APK holds two real object instances with distinct same-named fields. The Windows release directly ran −5→−119 in 33 guest instructions; the pure Java reference exercises seven signed i32 inputs including wraparound.
+- The distinct owned signed Activity APK derives its launcher from the authenticated binary manifest. The same portable VM executes its actual constructor, onCreate with a modeled cold-start null Bundle, and report()I on the same live guest object. The Windows release reported 21 in 30 guest instructions; actual trace shows reading the reference then invoking Boost from declared Factor. The separately run JVM source with minimal test-only stubs observes before=0, after=21 and a distinct untouched object=0. Those are not measurements from Android OS.
+- The bridge recognizes only the exact modeled Activity constructor and parent onCreate signatures. Instance fields/typed refs work in this target scope; this neither propagates arbitrary Android framework calls nor provisions GMS, system services, Android renderer, native networking, vendor package support or a mobile UI.
+- Google apksig verified both owned v2 packages and unsigned builds reproduced. The manifest wrapper verifies v2 signature and an explicit expected digest before following the declared launcher. The test CLI selects only known owned inputs; no external SKU was acquired or run.
+
+## Sealed QA and final Windows gate
+
+QA precommitted owned signed APK SHA-256 774477314abd90026f82c8495cbb4aa3d3f22ebdbeb7bb518877f0bf4ee7bd63 before any core release freeze. The runtime team was not given the package name, source, exemplar path or expected value. After the final RLIB hash is recorded, QA alone will link its narrow harness to exactly that unchanged library and verify the committed signed bytes before launch. The published proof may be inspected after freeze. No authorized actual Android reference was available in this run; there has been no comparison of visual Android state.
+
+**674/674 Windows release tests passed, zero ignored across 41 groups; fmt and all-target Clippy clean.** The serial release build froze RLIB SHA-256 36667d0e14d654c34a55baf6f921f5f3f43620efdd8290d201df7dc64dffcd91 and executable SHA-256 de64a35e0ff7e20004fdfcb4c22a5e5a1990a60cf3423ef7939a5f00b17ff192. The Windows public-fixture probe matched all seven Alpha reference inputs and Activity result 21, checked exact/short fuel and eight rejections after signature/pin requirements. See fixtures/portable_fields/windows-proof.json, qa-windows.txt and qa-blind-precommit.json. **Sealed QA passed on frozen engine.** The exact precommitted signed APK was independently linked against the frozen RLIB without changing runtime source or fixture bytes. Two runs resolved the third owned Beacon Activity from its manifest and each produced -2147483262 in 66 guest steps, matching two OpenJDK stub instances. Verified the modeled super callback, two precise virtual call sites, and a typed helper. Unsigned, tampered, wrong-pin and insufficient-fuel controls all exited with empty stdout. The first validator incorrectly counted the modeled super edge as a report edge; the preserved correction specifically asserts the additional modeled super edge and both report edges, without changing engine, fixture, or numeric expectation. See fixtures/portable_fields_blind/blind-proof.json and its initial-probe-diagnostic.txt. Android reference NOT RUN.
+
+    cargo fmt --all -- --check
+    cargo test --offline --locked --release -j 1 --quiet -- --test-threads=1
+    cargo clippy --offline --locked -j 1 --all-targets -- -D warnings
+    cargo build --offline --locked --release -j 1 --lib --bin a64_runtime
+    py -3 -B fixtures/portable_fields/probe-windows.py
+
+Chrome Android and Roblox remain **NOT RUN**. The next useful check is portable class and field identity across multiple DEX units, then ordinary framework APIs and real separately authorized app compatibility with no vendor protection bypass. An external APK/split set and authorized environment must be supplied or explicitly approved before an actual external test.
+
+
+For replay after later runtime builds, a hash-verified copy of the frozen 7P RLIB is retained at target/qa_snapshots/7P/liba64_runtime.rlib. Later binaries are new phases, not substitutes for that frozen blind-verification core.

@@ -1,0 +1,44 @@
+{
+  "scope": "owned UI preview fixtures, no Android installation or services",
+  "package": "com.example.nativefixture",
+  "versionCode": 42,
+  "apksig": "8.3.2",
+  "apksig_checked_api": [
+    24,
+    27
+  ],
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "archives": {
+    "ui-jni-42.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "e26782a5c014939b3f10e69a3f03892077e559230bf22abf5a2aa933e2e6d040",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "6e5eabf622bf42030cb8ddcea7a927e4af2a8d35bd07b67bd00243877259ad2e",
+      "bytes": 12580,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=e26782a5c014939b3f10e69a3f03892077e559230bf22abf5a2aa933e2e6d040 warnings=0",
+      "payload_sha256": {
+        "AndroidManifest.xml": "a13ee9cadbf565b47ee0249971bf504ceb10906fa320065b009ea3b421bbf80f",
+        "classes.dex": "39b3f6cce37c2c98d482830095b3de4806a9d2fb39553a68cefdbee7b625a930",
+        "lib/arm64-v8a/libconsumer.so": "244b4f3e087abe04ee05f90c0ecff112fca41ac24ff3bfccedea3a5b99359f5f",
+        "lib/arm64-v8a/libprovider.so": "95ed15da481a4a01fbe425128b294f2bc444aa9a40b3117fd23f2134f678c5ec"
+      },
+      "expected_preview": "42"
+    },
+    "ui-jni-99.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "e26782a5c014939b3f10e69a3f03892077e559230bf22abf5a2aa933e2e6d040",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "3a60b6e582a636fcc2829c044ea91fb74bb8cc5ff78a49c136be824a7275b556",
+      "bytes": 12580,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=e26782a5c014939b3f10e69a3f03892077e559230bf22abf5a2aa933e2e6d040 warnings=0",
+      "payload_sha256": {
+        "AndroidManifest.xml": "a13ee9cadbf565b47ee0249971bf504ceb10906fa320065b009ea3b421bbf80f",
+        "classes.dex": "39b3f6cce37c2c98d482830095b3de4806a9d2fb39553a68cefdbee7b625a930",
+        "lib/arm64-v8a/libconsumer.so": "244b4f3e087abe04ee05f90c0ecff112fca41ac24ff3bfccedea3a5b99359f5f",
+        "lib/arm64-v8a/libprovider.so": "4fa1e20a16b2cae4e2e699c158c48fca5a374b43ddb95b199ad78b170a2bb5e5"
+      },
+      "expected_preview": "99"
+    }
+  }
+}

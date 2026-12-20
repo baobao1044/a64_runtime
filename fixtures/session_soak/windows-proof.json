@@ -1,0 +1,343 @@
+{
+  "scope": "owned signed D8 fixture only; no Android, graphics, Roblox or FPS",
+  "apk_sha256": "8e9c96470a905499553e3f3604d29a57cda50b85a01f2df52d438862c766acd8",
+  "peak_simultaneous_children": 4,
+  "idle_seconds": 25.0,
+  "commands_during_idle": 0,
+  "idle_labels": [
+    0,
+    2,
+    4,
+    6
+  ],
+  "final_labels": [
+    2,
+    5,
+    7,
+    9
+  ],
+  "active_staggered_seconds": 3.984,
+  "paused_clicks_dropped": 2,
+  "all_children_exited_cleanly": true,
+  "wall_seconds": 29.032,
+  "sessions": [
+    {
+      "session": 0,
+      "owned_pid": 4148,
+      "commands_including_quit": 9,
+      "exit_code": 0,
+      "idle_cpu_ms": 0.0,
+      "before_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5816320
+      },
+      "after_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5816320
+      },
+      "after_active_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5820416
+      },
+      "events": [
+        {
+          "event": "initial",
+          "label": 0,
+          "outcome": "initial",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "other",
+          "label": 0,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 25.032
+        },
+        {
+          "event": "pause",
+          "label": 0,
+          "outcome": "paused",
+          "monotonic_offset_s": 25.032
+        },
+        {
+          "event": "click",
+          "label": 0,
+          "outcome": "dropped_paused",
+          "monotonic_offset_s": 25.922
+        },
+        {
+          "event": "click",
+          "label": 0,
+          "outcome": "dropped_paused",
+          "monotonic_offset_s": 26.797
+        },
+        {
+          "event": "resume",
+          "label": 0,
+          "outcome": "resumed",
+          "monotonic_offset_s": 27.688
+        },
+        {
+          "event": "click",
+          "label": 1,
+          "outcome": "published",
+          "monotonic_offset_s": 27.907
+        },
+        {
+          "event": "click",
+          "label": 2,
+          "outcome": "published",
+          "monotonic_offset_s": 28.125
+        },
+        {
+          "event": "other",
+          "label": 2,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 28.36
+        }
+      ]
+    },
+    {
+      "session": 1,
+      "owned_pid": 14512,
+      "commands_including_quit": 8,
+      "exit_code": 0,
+      "idle_cpu_ms": 0.0,
+      "before_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5820416
+      },
+      "after_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5820416
+      },
+      "after_active_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5820416
+      },
+      "events": [
+        {
+          "event": "initial",
+          "label": 0,
+          "outcome": "initial",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 1,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 2,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "other",
+          "label": 2,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 25.032
+        },
+        {
+          "event": "click",
+          "label": 3,
+          "outcome": "published",
+          "monotonic_offset_s": 25.25
+        },
+        {
+          "event": "click",
+          "label": 4,
+          "outcome": "published",
+          "monotonic_offset_s": 26.36
+        },
+        {
+          "event": "click",
+          "label": 5,
+          "outcome": "published",
+          "monotonic_offset_s": 27.469
+        },
+        {
+          "event": "other",
+          "label": 5,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 28.578
+        }
+      ]
+    },
+    {
+      "session": 2,
+      "owned_pid": 13296,
+      "commands_including_quit": 10,
+      "exit_code": 0,
+      "idle_cpu_ms": 0.0,
+      "before_idle_counters": {
+        "cpu_100ns": 156250,
+        "working_set_bytes": 5816320
+      },
+      "after_idle_counters": {
+        "cpu_100ns": 156250,
+        "working_set_bytes": 5816320
+      },
+      "after_active_counters": {
+        "cpu_100ns": 156250,
+        "working_set_bytes": 5816320
+      },
+      "events": [
+        {
+          "event": "initial",
+          "label": 0,
+          "outcome": "initial",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 1,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 2,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 3,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 4,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "other",
+          "label": 4,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 25.032
+        },
+        {
+          "event": "click",
+          "label": 5,
+          "outcome": "published",
+          "monotonic_offset_s": 25.469
+        },
+        {
+          "event": "click",
+          "label": 6,
+          "outcome": "published",
+          "monotonic_offset_s": 26.578
+        },
+        {
+          "event": "click",
+          "label": 7,
+          "outcome": "published",
+          "monotonic_offset_s": 27.016
+        },
+        {
+          "event": "other",
+          "label": 7,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 28.797
+        }
+      ]
+    },
+    {
+      "session": 3,
+      "owned_pid": 14996,
+      "commands_including_quit": 12,
+      "exit_code": 0,
+      "idle_cpu_ms": 0.0,
+      "before_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5816320
+      },
+      "after_idle_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5816320
+      },
+      "after_active_counters": {
+        "cpu_100ns": 0,
+        "working_set_bytes": 5816320
+      },
+      "events": [
+        {
+          "event": "initial",
+          "label": 0,
+          "outcome": "initial",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 1,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 2,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 3,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 4,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 5,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "click",
+          "label": 6,
+          "outcome": "published",
+          "monotonic_offset_s": 0.032
+        },
+        {
+          "event": "other",
+          "label": 6,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 25.032
+        },
+        {
+          "event": "click",
+          "label": 7,
+          "outcome": "published",
+          "monotonic_offset_s": 25.688
+        },
+        {
+          "event": "click",
+          "label": 8,
+          "outcome": "published",
+          "monotonic_offset_s": 26.141
+        },
+        {
+          "event": "click",
+          "label": 9,
+          "outcome": "published",
+          "monotonic_offset_s": 27.25
+        },
+        {
+          "event": "other",
+          "label": 9,
+          "outcome": "wrong_view",
+          "monotonic_offset_s": 29.016
+        }
+      ]
+    }
+  ]
+}

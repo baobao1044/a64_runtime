@@ -1,0 +1,55 @@
+{
+  "scope": "owned raw assets only; no resources.arsc, DEX or Android install",
+  "package": "com.example.assetsplit",
+  "versionCode": 42,
+  "apksig": "8.3.2",
+  "apksig_official_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "apksig_checked_platform_versions": [
+    24,
+    27
+  ],
+  "archives": {
+    "base.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "e6e1372bf749f803c797077b051bd2fce41243bc739d985b16fff0c85f929b93",
+      "bytes": 8340,
+      "manifest_sha256": "0403c218ed505fb522a2272a8bf1d07afbe0ed4f7ff396cf78ddb2e4a0cc9033",
+      "declared_split": null,
+      "asset_path": "assets/base.txt",
+      "asset_utf8": "Hello from verified base",
+      "asset_sha256": "efab19bba8d279c97b472428ebaa990605e4bc101d5878cf174ec800043af08e",
+      "asset_zip_method": 0,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef warnings=0"
+    },
+    "feature-A.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "134366d0496c066b8bba9bf2c835207970e9c8fe37c70d55ca69680bea2c30f2",
+      "bytes": 8341,
+      "manifest_sha256": "d627ea6603774262fb844e92800dc27bbc47c9da5e47beb2c323d5932584a3d8",
+      "declared_split": "feature_assets",
+      "asset_path": "assets/hello.txt",
+      "asset_utf8": "Hello from verified split A",
+      "asset_sha256": "8ff36680ec2872804e1b50660c48d7f2dd8e6a50f1d511e534046e02f085f0b3",
+      "asset_zip_method": 8,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef warnings=0"
+    },
+    "feature-B.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "af3414464a1c6ec43af2f1b95f115ee1e454cec33ae129eb26483f21b99ffe3a",
+      "bytes": 8341,
+      "manifest_sha256": "d627ea6603774262fb844e92800dc27bbc47c9da5e47beb2c323d5932584a3d8",
+      "declared_split": "feature_assets",
+      "asset_path": "assets/hello.txt",
+      "asset_utf8": "Hello from verified split B",
+      "asset_sha256": "6e603ad6ecc0f97f1d7ecb30e6a86e2ce804ff6154ebe212f4e45082eaae8185",
+      "asset_zip_method": 8,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=af5e4841190ef2dc574c53dabebd6181be412ca5528fa4917163438ab378b2ef warnings=0"
+    }
+  }
+}

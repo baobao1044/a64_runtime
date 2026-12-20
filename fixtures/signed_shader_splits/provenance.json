@@ -1,0 +1,110 @@
+{
+  "scope": "owned GLSL assets / CPU pixel oracle, no GPU execution or Android install",
+  "package": "com.example.shadersplit",
+  "versionCode": 42,
+  "feature_name": "feature_shader",
+  "apksig": "8.3.2",
+  "apksig_checked_api": [
+    24,
+    27
+  ],
+  "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+  "archives": {
+    "base.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "c7984100aa63df273fc3752f876f090840c6cc1b5140311f36906691126ce969",
+      "bytes": 8279,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205 warnings=0",
+      "members": {
+        "AndroidManifest.xml": {
+          "sha256": "262a8708f657742e0aca8b623e9b452d869dd5b047c475361fa34a5e00e8a2c7",
+          "bytes": 336,
+          "method": 0
+        }
+      },
+      "pixel_oracle": null
+    },
+    "feature-A.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "f6b3df8357dcef7bf7294f78566ad895675d216fe02d6d39f5407e2c80180577",
+      "bytes": 8409,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205 warnings=0",
+      "members": {
+        "AndroidManifest.xml": {
+          "sha256": "3d2a905639e8a08414194f72b51f4c991418343732e401d5c11f1bef6c1f81f2",
+          "bytes": 392,
+          "method": 0
+        },
+        "assets/vertex.glsl": {
+          "sha256": "53f02eb6c4ef5a3485c01a10eaf4fc8861d49add42e98733074ca6a0edd3f495",
+          "bytes": 253,
+          "method": 0
+        },
+        "assets/fragment.glsl": {
+          "sha256": "95a25e39b6ff630dbcfa43cf789bd765ce8d17d17b43e3d11004162914a2664c",
+          "bytes": 132,
+          "method": 8
+        }
+      },
+      "pixel_oracle": {
+        "surface": [
+          32,
+          32
+        ],
+        "format": "RGBA8",
+        "uniform_pixel": [
+          255,
+          0,
+          0,
+          255
+        ],
+        "pixel_count": 1024,
+        "cpu_expected_readback_sha256": "4ab589b8423c13f8f33994356d5b696d9b3b56d968e1939f2088c53b5149e6cf"
+      }
+    },
+    "feature-B.apk": {
+      "v2_algorithm_id": "0x0103",
+      "signer_cert_der_sha256": "61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205",
+      "signed_data_empty_length_prefixed_tail": true,
+      "apk_sha256": "e80eefd898d623c3362ab45f58293171b0d0e908484f89e60e4ccfaaa4ca2dff",
+      "bytes": 8409,
+      "reference_apksig": "v2-only rsa2048 cert_sha256=61175e0be8b7af07059f1ebbe95f0e13fdf53e67886d7bf6a62d41d7bc8ed205 warnings=0",
+      "members": {
+        "AndroidManifest.xml": {
+          "sha256": "3d2a905639e8a08414194f72b51f4c991418343732e401d5c11f1bef6c1f81f2",
+          "bytes": 392,
+          "method": 0
+        },
+        "assets/vertex.glsl": {
+          "sha256": "53f02eb6c4ef5a3485c01a10eaf4fc8861d49add42e98733074ca6a0edd3f495",
+          "bytes": 253,
+          "method": 0
+        },
+        "assets/fragment.glsl": {
+          "sha256": "e41f2ee4ddd4545d0e35aa0b2b60d48dfaf467e849c44831b8ad47e7223fa3dc",
+          "bytes": 132,
+          "method": 8
+        }
+      },
+      "pixel_oracle": {
+        "surface": [
+          32,
+          32
+        ],
+        "format": "RGBA8",
+        "uniform_pixel": [
+          0,
+          255,
+          255,
+          255
+        ],
+        "pixel_count": 1024,
+        "cpu_expected_readback_sha256": "f8189aede8290aa3c48aa45e4b7946b77aec52fe17e53e67a7166894c7ed9fde"
+      }
+    }
+  }
+}

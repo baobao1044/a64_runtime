@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="640" viewBox="0 0 360 640" xml:space="preserve">
+<rect width="360" height="640" rx="28" fill="#172431"/>
+<rect x="10" y="10" width="340" height="620" rx="20" fill="#fafbfe"/>
+<rect x="156" y="18" width="48" height="5" rx="2.5" fill="#596674"/>
+<g font-family="monospace" fill="#172431">
+<text x="26" y="66" font-size="15" font-weight="bold">com.example.preferences</text>
+<text x="26" y="104" font-size="14">1</text>
+</g>
+</svg>

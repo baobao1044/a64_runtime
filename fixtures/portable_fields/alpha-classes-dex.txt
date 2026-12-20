@@ -1,0 +1,42 @@
+class Lcom/example/fieldalpha/BaseValue; extends Ljava/lang/Object;
+field@0 Lcom/example/fieldalpha/BaseValue;->amount:I (flags=0x0)
+method@0 Lcom/example/fieldalpha/BaseValue;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0004 0000     invoke-direct {v0}, method@4 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+
+class Lcom/example/fieldalpha/Entry; extends Ljava/lang/Object;
+method@2 Lcom/example/fieldalpha/Entry;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0004 0000     invoke-direct {v0}, method@4 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@3 Lcom/example/fieldalpha/Entry;->run(I)I (flags=0x9, registers=4, ins=1, outs=1)
+  0000: 0022 0002          new-instance v0, type@2 Lcom/example/fieldalpha/ChildValue;
+  0002: 1070 0001 0000     invoke-direct {v0}, method@1 Lcom/example/fieldalpha/ChildValue;-><init>()V
+  0005: 0122 0002          new-instance v1, type@2 Lcom/example/fieldalpha/ChildValue;
+  0007: 1070 0001 0001     invoke-direct {v1}, method@1 Lcom/example/fieldalpha/ChildValue;-><init>()V
+  000a: 02d8 0503          add-int/lit8 v2, v3, #5
+  000c: 0259 0000          iput v2, v0, field@0 Lcom/example/fieldalpha/BaseValue;->amount:I
+  000e: 02da 0303          mul-int/lit8 v2, v3, #3
+  0010: 0259 0001          iput v2, v0, field@1 Lcom/example/fieldalpha/ChildValue;->amount:I
+  0012: 03d8 fe03          add-int/lit8 v3, v3, #-2
+  0014: 1359 0000          iput v3, v1, field@0 Lcom/example/fieldalpha/BaseValue;->amount:I
+  0016: 0352 0001          iget v3, v0, field@1 Lcom/example/fieldalpha/ChildValue;->amount:I
+  0018: 03d8 0103          add-int/lit8 v3, v3, #1
+  001a: 0359 0001          iput v3, v0, field@1 Lcom/example/fieldalpha/ChildValue;->amount:I
+  001c: 0352 0000          iget v3, v0, field@0 Lcom/example/fieldalpha/BaseValue;->amount:I
+  001e: 03da 0303          mul-int/lit8 v3, v3, #3
+  0020: 0052 0001          iget v0, v0, field@1 Lcom/example/fieldalpha/ChildValue;->amount:I
+  0022: 00da 0500          mul-int/lit8 v0, v0, #5
+  0024: 03b0               add-int/2addr v3, v0
+  0025: 1052 0000          iget v0, v1, field@0 Lcom/example/fieldalpha/BaseValue;->amount:I
+  0027: 00da 0700          mul-int/lit8 v0, v0, #7
+  0029: 03b0               add-int/2addr v3, v0
+  002a: 1052 0001          iget v0, v1, field@1 Lcom/example/fieldalpha/ChildValue;->amount:I
+  002c: 00da 0b00          mul-int/lit8 v0, v0, #11
+  002e: 03b0               add-int/2addr v3, v0
+  002f: 030f               return v3
+
+class Lcom/example/fieldalpha/ChildValue; extends Lcom/example/fieldalpha/BaseValue;
+field@1 Lcom/example/fieldalpha/ChildValue;->amount:I (flags=0x0)
+method@1 Lcom/example/fieldalpha/ChildValue;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Lcom/example/fieldalpha/BaseValue;-><init>()V
+  0003: 000e               return-void

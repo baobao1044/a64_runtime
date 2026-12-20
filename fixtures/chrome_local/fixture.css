@@ -1,0 +1,8 @@
+:root { color-scheme: light; font: 18px/1.5 system-ui, sans-serif; color: #152728; background: #faf8f1; }
+body { margin: 1.25rem; }
+main { max-width: 32rem; }
+h1 { font-size: 1.5rem; }
+canvas { display: block; width: 128px; height: 128px; image-rendering: pixelated; }
+button { margin-top: 1rem; padding: .6rem 1rem; }
+.spacer { height: 120vh; }
+#bottom { border-top: 2px solid; }

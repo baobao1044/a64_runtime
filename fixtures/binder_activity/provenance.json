@@ -1,0 +1,36 @@
+{
+  "scope": "owned fixture; static D8/AAPT2/apksig verification, no Android/IPC execution",
+  "package": "com.example.binderactivity",
+  "service": "com.example.binderactivity.EchoService",
+  "process": ":worker",
+  "exported": false,
+  "transaction": {
+    "token": "com.example.binderactivity.IEcho",
+    "code": 1,
+    "request": 35,
+    "expected_reply_if_executed": 42
+  },
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "aapt2": "Android Asset Packaging Tool (aapt) 2.19-10880808",
+  "tool_sha256": {
+    "d8": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+    "aapt2": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+    "android_jar": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+    "apksig": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c"
+  },
+  "apk_sha256": {
+    "binder-activity.apk": "f251c515f6a7eeec2bb9fd1498dd364e64cba5e30fd8c013afe36e169cf49d45",
+    "binder-activity-v2.apk": "faf9d1f39b9eb560a5ea1519312b8b079984b041b868c0d7db3c9e4829a89177"
+  },
+  "payload_sha256": {
+    "AndroidManifest.xml": "bb77e39f3b21b5fbadc1e8568ac9f513aa6b24e2c2e7cc90ae9534c4fed9b03f",
+    "classes.dex": "85d8f9a55f274b4ba099b317a9c1c101d00919afc128c56fe4b89460022c8e89",
+    "resources.arsc": "1fa3cb291285348ec1b33c85e7317d989467707f4791c4e5302f2d312d1e18c8"
+  },
+  "reference_apksig_checked_api": [
+    24,
+    27
+  ],
+  "reference_apksig": "v2-only rsa2048 cert_sha256=df76b1d6f469d19decab581e424cf1b1c4507871b06fcf9d9ac5df290370b79d warnings=0"
+}

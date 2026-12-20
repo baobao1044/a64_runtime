@@ -1,0 +1,223 @@
+{
+  "scope": "Owned signed fixture in a modeled Binder/Parcel runtime over Windows anonymous pipes; not Android kernel Binder, real framework callbacks, UID isolation, Chrome or Roblox.",
+  "completed_utc": "2026-12-19T01:38:06.197978+00:00",
+  "command": "apk-binder-activity-verified",
+  "runtime_sha256": "234b014c9976f25dfa4f80ba818d49e7a8da80f3ac67d2a5b05d97dd4f04dd99",
+  "fixture_sha256": {
+    "binder-activity.apk": "f251c515f6a7eeec2bb9fd1498dd364e64cba5e30fd8c013afe36e169cf49d45",
+    "binder-activity-v2.apk": "faf9d1f39b9eb560a5ea1519312b8b079984b041b868c0d7db3c9e4829a89177"
+  },
+  "two_distinct_concurrent_workers": true,
+  "sessions": [
+    {
+      "pid": 19688,
+      "events": [
+        {
+          "out": "READY 19688"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 35"
+        },
+        {
+          "out": "RESULT 1 42"
+        },
+        {
+          "in": "CALL 2 1 - 35"
+        },
+        {
+          "out": "REJECT 2 interface"
+        },
+        {
+          "in": "CALL 3 1 wrong.IEcho 35"
+        },
+        {
+          "out": "REJECT 3 interface"
+        },
+        {
+          "in": "DISCONNECT"
+        },
+        {
+          "out": "DISCONNECTED"
+        },
+        {
+          "in": "CALL 4 1 com.example.binderactivity.IEcho -8"
+        },
+        {
+          "out": "REJECT 4 disconnected"
+        },
+        {
+          "in": "RECONNECT"
+        },
+        {
+          "out": "RECONNECTED"
+        },
+        {
+          "in": "CALL 5 1 com.example.binderactivity.IEcho 2147483647"
+        },
+        {
+          "out": "RESULT 5 -2147483642"
+        }
+      ],
+      "exit_after_stdin_eof": 1,
+      "stderr": "Error: \"unexpected EOF: missing QUIT\""
+    },
+    {
+      "pid": 21556,
+      "events": [
+        {
+          "out": "READY 21556"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 92"
+        },
+        {
+          "out": "RESULT 1 99"
+        },
+        {
+          "in": "CALL 2 2 com.example.binderactivity.IEcho 92"
+        },
+        {
+          "out": "REJECT 2 code"
+        },
+        {
+          "in": "CALL 3 1 com.example.binderactivity.IEcho -7"
+        },
+        {
+          "out": "RESULT 3 0"
+        },
+        {
+          "in": "CALL 4 1 com.example.binderactivity.IEcho -2147483648"
+        },
+        {
+          "out": "RESULT 4 -2147483641"
+        },
+        {
+          "in": "QUIT"
+        },
+        {
+          "out": "BYE"
+        }
+      ],
+      "exit_after_quit": 0
+    },
+    {
+      "pid": 21596,
+      "events": [
+        {
+          "out": "READY 21596"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho -8"
+        },
+        {
+          "out": "RESULT 1 -1"
+        },
+        {
+          "in": "QUIT"
+        },
+        {
+          "out": "BYE"
+        }
+      ],
+      "exit_after_quit": 0
+    }
+  ],
+  "unsigned_refusal": {
+    "exit": 1,
+    "stdout": [],
+    "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+  },
+  "malformed": [
+    {
+      "case": "skip_initial_sequence",
+      "pid": 21724,
+      "events": [
+        {
+          "out": "READY 21724"
+        },
+        {
+          "in": "CALL 2 1 com.example.binderactivity.IEcho 35"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"out-of-order sequence\""
+    },
+    {
+      "case": "replay_rejected_sequence",
+      "pid": 21856,
+      "events": [
+        {
+          "out": "READY 21856"
+        },
+        {
+          "in": "CALL 1 1 - 0"
+        },
+        {
+          "out": "REJECT 1 interface"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 35"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"out-of-order sequence\""
+    },
+    {
+      "case": "i32_out_of_range",
+      "pid": 22524,
+      "events": [
+        {
+          "out": "READY 22524"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 2147483648"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"invalid signed integer\""
+    },
+    {
+      "case": "missing_request",
+      "pid": 18672,
+      "events": [
+        {
+          "out": "READY 18672"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"unsupported command or malformed call\""
+    },
+    {
+      "case": "extra_argument",
+      "pid": 21880,
+      "events": [
+        {
+          "out": "READY 21880"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 35 extra"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"unsupported command or malformed call\""
+    },
+    {
+      "case": "unknown_command",
+      "pid": 22036,
+      "events": [
+        {
+          "out": "READY 22036"
+        },
+        {
+          "in": "UNKNOWN"
+        }
+      ],
+      "exit": 1,
+      "stderr": "Error: \"unsupported command or malformed call\""
+    }
+  ],
+  "all_launched_processes_reaped": true
+}

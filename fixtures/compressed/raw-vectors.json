@@ -1,0 +1,29 @@
+[
+  {
+    "name": "stored",
+    "btype": 0,
+    "raw_hex": "011500eaff727573742d616e64726f69642d656d756c61746f72",
+    "expected_ascii_unit": "rust-android-emulator",
+    "repeat": 1,
+    "size": 21,
+    "crc32": "181b603c"
+  },
+  {
+    "name": "fixed",
+    "btype": 1,
+    "raw_hex": "4b4c4a3634324e249a0400",
+    "expected_ascii_unit": "abc123",
+    "repeat": 8,
+    "size": 48,
+    "crc32": "3bc57a16"
+  },
+  {
+    "name": "dynamic",
+    "btype": 2,
+    "raw_hex": "edcadb1540301405d1564e057a2282785d22f1aa9ea50df3396b76eabcd61cdca02ada31abb1537d9e964db6fba8f4eeb1bc2fd5d6165f81c16030180c0683c13fc60f",
+    "expected_ascii_unit": "the quick brown fox jumps over the lazy dog. ",
+    "repeat": 64,
+    "size": 2880,
+    "crc32": "decfcf16"
+  }
+]

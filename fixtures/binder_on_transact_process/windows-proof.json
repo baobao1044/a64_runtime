@@ -1,0 +1,268 @@
+{
+  "scope": "Owned APK on Windows. Actual CLI subprocess transcripts and runtime-reported guest PCs checked against an independent pinned DEX oracle; not OS-level instrumentation, Android kernel Binder, real framework callbacks, Chrome, or Roblox.",
+  "completed_utc": "2026-12-19T01:42:24.209859+00:00",
+  "trace_command": "apk-binder-activity-trace-verified",
+  "normal_command": "apk-binder-activity-verified",
+  "release_sha256": "f4e8104ca5d6002aa9d77da3e5c99838ce55ece30b040bc3dbb7b8394fa5bac2",
+  "oracle": {
+    "on_transact_method_id": 19,
+    "mix_method_id": 18,
+    "paths": {
+      "handled": {
+        "pcs": [
+          0,
+          3,
+          5,
+          6,
+          12,
+          19,
+          22,
+          25,
+          26,
+          29,
+          32,
+          33,
+          36
+        ],
+        "events": [
+          "enforceInterface",
+          "readInt",
+          "writeNoException",
+          "mix",
+          "writeInt"
+        ],
+        "handled": true
+      },
+      "wrong_interface": {
+        "pcs": [
+          0,
+          3,
+          5,
+          6,
+          12,
+          19
+        ],
+        "events": [
+          "enforceInterface"
+        ],
+        "handled": false
+      },
+      "missing_interface": {
+        "pcs": [
+          0,
+          3,
+          5,
+          6,
+          12,
+          19
+        ],
+        "events": [
+          "enforceInterface"
+        ],
+        "handled": false
+      },
+      "wrong_code": {
+        "pcs": [
+          0,
+          3,
+          5,
+          6,
+          12,
+          14,
+          17,
+          18
+        ],
+        "events": [
+          "super"
+        ],
+        "handled": false
+      },
+      "descriptor": {
+        "pcs": [
+          0,
+          3,
+          5,
+          6,
+          8,
+          11
+        ],
+        "events": [
+          "writeString"
+        ],
+        "handled": true
+      }
+    },
+    "mix_pcs": [
+      0,
+      2
+    ],
+    "mix_addend": 7,
+    "on_transact_apk_offset": 3124,
+    "fixed_inputs_sha256": {
+      "binder-activity-v2.apk": "faf9d1f39b9eb560a5ea1519312b8b079984b041b868c0d7db3c9e4829a89177",
+      "binder-activity.apk": "f251c515f6a7eeec2bb9fd1498dd364e64cba5e30fd8c013afe36e169cf49d45",
+      "classes-dex.txt": "ae84ac63ec61da7690352dd1d7ae7966ab0a8ec5484fbb21b591d6fabe0c04ed"
+    }
+  },
+  "tampered_archive": {
+    "apk_offset": 3124,
+    "sha256": "be5d57b54bb5c1060cd9f892cc3dc06ef56d83905d82326e51cfaf149a4e78c6",
+    "exit_code": 1,
+    "stdout": [],
+    "stderr": "Error: \"signature verification: DigestMismatch { index: 0 }\""
+  },
+  "unsigned_archive": {
+    "exit_code": 1,
+    "stdout": [],
+    "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+  },
+  "concurrent_trace_sessions": [
+    {
+      "pid": 19872,
+      "exit_code": 1,
+      "transcript": [
+        {
+          "out": "READY 19872"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 35"
+        },
+        {
+          "out": "RESULT 1 42"
+        },
+        {
+          "out": "DEXTRACE 1 steps=13 pcs=0,3,5,6,c,13,16,19,1a,1d,20,21,24"
+        },
+        {
+          "in": "CALL 2 1 - 35"
+        },
+        {
+          "out": "REJECT 2 interface"
+        },
+        {
+          "in": "CALL 3 1 wrong.descriptor 35"
+        },
+        {
+          "out": "REJECT 3 interface"
+        },
+        {
+          "in": "DESCRIBE 4"
+        },
+        {
+          "out": "DESCRIPTOR 4 com.example.binderactivity.IEcho"
+        },
+        {
+          "out": "DEXTRACE 4 steps=6 pcs=0,3,5,6,8,b"
+        },
+        {
+          "in": "DISCONNECT"
+        },
+        {
+          "out": "DISCONNECTED"
+        },
+        {
+          "in": "CALL 5 1 com.example.binderactivity.IEcho -8"
+        },
+        {
+          "out": "REJECT 5 disconnected"
+        },
+        {
+          "in": "RECONNECT"
+        },
+        {
+          "out": "RECONNECTED"
+        },
+        {
+          "in": "CALL 6 1 com.example.binderactivity.IEcho 2147483647"
+        },
+        {
+          "out": "RESULT 6 -2147483642"
+        },
+        {
+          "out": "DEXTRACE 6 steps=13 pcs=0,3,5,6,c,13,16,19,1a,1d,20,21,24"
+        }
+      ],
+      "stderr": "Error: \"unexpected EOF: missing QUIT\""
+    },
+    {
+      "pid": 20668,
+      "exit_code": 0,
+      "transcript": [
+        {
+          "out": "READY 20668"
+        },
+        {
+          "in": "CALL 1 1 com.example.binderactivity.IEcho 92"
+        },
+        {
+          "out": "RESULT 1 99"
+        },
+        {
+          "out": "DEXTRACE 1 steps=13 pcs=0,3,5,6,c,13,16,19,1a,1d,20,21,24"
+        },
+        {
+          "in": "CALL 2 2 com.example.binderactivity.IEcho 92"
+        },
+        {
+          "out": "REJECT 2 code"
+        },
+        {
+          "in": "CALL 3 1598968902 com.example.binderactivity.IEcho 92"
+        },
+        {
+          "out": "REJECT 3 code"
+        },
+        {
+          "in": "CALL 4 1 com.example.binderactivity.IEcho -2147483648"
+        },
+        {
+          "out": "RESULT 4 -2147483641"
+        },
+        {
+          "out": "DEXTRACE 4 steps=13 pcs=0,3,5,6,c,13,16,19,1a,1d,20,21,24"
+        },
+        {
+          "in": "QUIT"
+        },
+        {
+          "out": "BYE"
+        }
+      ]
+    }
+  ],
+  "normal_session": {
+    "pid": 21900,
+    "exit_code": 0,
+    "transcript": [
+      {
+        "out": "READY 21900"
+      },
+      {
+        "in": "CALL 1 1 com.example.binderactivity.IEcho -8"
+      },
+      {
+        "out": "RESULT 1 -1"
+      },
+      {
+        "in": "QUIT"
+      },
+      {
+        "out": "BYE"
+      }
+    ]
+  },
+  "malformed_argument": {
+    "pid": 22384,
+    "exit_code": 1,
+    "transcript": [
+      {
+        "out": "READY 22384"
+      },
+      {
+        "in": "CALL 1 1 com.example.binderactivity.IEcho 2147483648"
+      }
+    ],
+    "stderr": "Error: \"invalid signed integer\""
+  },
+  "all_launched_processes_reaped": true
+}

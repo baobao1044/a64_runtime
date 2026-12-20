@@ -1,0 +1,95 @@
+{
+  "scope": "Verified owned DEX helper in normal Windows subprocesses; not Android Service or Binder",
+  "transport": "two redirected anonymous pipes per child for protocol stdin/stdout",
+  "hidden_window": true,
+  "fixed_inputs_sha256": {
+    "private-service-v2.apk": "379ed615c79218b0fe614db2bafe3b72660faf4ef0308c4a20521c619f1bf0ed",
+    "private-service.apk": "12c89de1838f29bfe9032117d766f1c6dfa5623824b2bc4caa4635579199c414"
+  },
+  "manifest_service": "com.example.privateservice.EchoService",
+  "manifest_private_process": "com.example.privateservice:worker",
+  "distinct_and_concurrent": true,
+  "idle_read_timeout_seconds": 0.15,
+  "unsigned_rejection": {
+    "exit": 1,
+    "no_ready": true,
+    "reason": "NoSigningBlock"
+  },
+  "workers": {
+    "A": {
+      "pid": 6724,
+      "exit_after_disconnect": 1,
+      "calls_seq_request_result": [
+        [
+          1,
+          35,
+          42
+        ],
+        [
+          2,
+          -12,
+          -5
+        ]
+      ]
+    },
+    "B": {
+      "pid": 14496,
+      "exit_after_quit": 0,
+      "calls_seq_request_result": [
+        [
+          1,
+          92,
+          99
+        ],
+        [
+          2,
+          -7,
+          0
+        ],
+        [
+          3,
+          35,
+          42
+        ]
+      ]
+    },
+    "restarted_A": {
+      "pid": 13680,
+      "exit_after_quit": 0,
+      "calls_seq_request_result": [
+        [
+          1,
+          35,
+          42
+        ]
+      ]
+    }
+  },
+  "rejected_protocol": {
+    "i32_out_of_range": {
+      "pid": 2204,
+      "exit": 1,
+      "stdout_after_ready": false,
+      "reason": "invalid signed integer"
+    },
+    "unknown_command": {
+      "pid": 6580,
+      "exit": 1,
+      "stdout_after_ready": false,
+      "reason": "unsupported method"
+    },
+    "bad_sequence": {
+      "pid": 1732,
+      "exit": 1,
+      "stdout_after_ready": false,
+      "reason": "out-of-order sequence"
+    },
+    "oversized_unterminated_line": {
+      "pid": 7848,
+      "exit": 1,
+      "stdout_after_ready": false,
+      "reason": "malformed or overlength line"
+    }
+  },
+  "all_owned_children_reaped": true
+}

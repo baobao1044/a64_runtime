@@ -1,0 +1,8 @@
+{
+  "java_version": "openjdk version \"25.0.5\" 2026-10-20 LTS\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)",
+  "java_mode": "-Xint",
+  "oracle_model": "Local minimal framework stubs; not Android",
+  "java_sha256": "f961fb8db73c7c546821bc6d30fdaa8ce2458da460a5e75e2c39189cd107e6ba",
+  "javac_sha256": "02160baa324a6a778e01962f14c748155c3172c37821df201bb201df110985c0",
+  "jvm_sha256": "3db3f5cf8ea1a5798783731fb9ad36d8b425b9d69d676ef07d0b40d709cbde1c"
+}

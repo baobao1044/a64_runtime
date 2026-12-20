@@ -1,0 +1,87 @@
+class Lcom/orbitforge/winterharbor/Bay; extends Ljava/lang/Object;
+field@0 Lcom/orbitforge/winterharbor/Bay;->east:Lcom/orbitforge/winterharbor/Dial; (flags=0x0)
+field@1 Lcom/orbitforge/winterharbor/Bay;->load:I (flags=0x0)
+field@2 Lcom/orbitforge/winterharbor/Bay;->west:Lcom/orbitforge/winterharbor/Dial; (flags=0x0)
+method@2 Lcom/orbitforge/winterharbor/Bay;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 000b 0000     invoke-direct {v0}, method@11 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+
+class Lcom/orbitforge/winterharbor/Beacon; extends Landroid/app/Activity;
+field@3 Lcom/orbitforge/winterharbor/Beacon;->bay:Lcom/orbitforge/winterharbor/Bay; (flags=0x2)
+field@4 Lcom/orbitforge/winterharbor/Beacon;->bias:I (flags=0x2)
+method@3 Lcom/orbitforge/winterharbor/Beacon;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+method@4 Lcom/orbitforge/winterharbor/Beacon;->blend(II)I (flags=0xa, registers=2, ins=2, outs=0)
+  0000: 00da 0300          mul-int/lit8 v0, v0, #3
+  0002: 10b1               sub-int/2addr v0, v1
+  0003: 000f               return v0
+method@5 Lcom/orbitforge/winterharbor/Beacon;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=5, ins=2, outs=2)
+  0000: 206f 0001 0043     invoke-super {v3,v4}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0422 0003          new-instance v4, type@3 Lcom/orbitforge/winterharbor/Bay;
+  0005: 1070 0002 0004     invoke-direct {v4}, method@2 Lcom/orbitforge/winterharbor/Bay;-><init>()V
+  0008: 0022 0006          new-instance v0, type@6 Lcom/orbitforge/winterharbor/OffsetDial;
+  000a: 1070 0009 0000     invoke-direct {v0}, method@9 Lcom/orbitforge/winterharbor/OffsetDial;-><init>()V
+  000d: 0122 0005          new-instance v1, type@5 Lcom/orbitforge/winterharbor/Dial;
+  000f: 1070 0007 0001     invoke-direct {v1}, method@7 Lcom/orbitforge/winterharbor/Dial;-><init>()V
+  0012: 0213 fff5          const/16 v2, #-11
+  0014: 0259 0005          iput v2, v0, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  0016: 0213 001c          const/16 v2, #28
+  0018: 1259 0005          iput v2, v1, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  001a: 405b 0002          iput-object v0, v4, field@2 Lcom/orbitforge/winterharbor/Bay;->west:Lcom/orbitforge/winterharbor/Dial;
+  001c: 415b 0000          iput-object v1, v4, field@0 Lcom/orbitforge/winterharbor/Bay;->east:Lcom/orbitforge/winterharbor/Dial;
+  001e: 1052 0005          iget v0, v1, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  0020: 4252 0001          iget v2, v4, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  0022: 20b0               add-int/2addr v0, v2
+  0023: 4059 0001          iput v0, v4, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  0025: 1052 0005          iget v0, v1, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  0027: 00d8 0500          add-int/lit8 v0, v0, #5
+  0029: 1059 0005          iput v0, v1, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  002b: 4052 0001          iget v0, v4, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  002d: 003d 0007          if-lez v0, 0034
+  002f: 4052 0001          iget v0, v4, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  0031: 00d8 f600          add-int/lit8 v0, v0, #-10
+  0033: 0228               goto 0035
+  0034: 9012               const/4 v0, #-7
+  0035: 4059 0001          iput v0, v4, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  0037: 345b 0003          iput-object v4, v3, field@3 Lcom/orbitforge/winterharbor/Beacon;->bay:Lcom/orbitforge/winterharbor/Bay;
+  0039: 0414 fffe 7fff     const v4, #2147483646
+  003c: 3459 0004          iput v4, v3, field@4 Lcom/orbitforge/winterharbor/Beacon;->bias:I
+  003e: 000e               return-void
+method@6 Lcom/orbitforge/winterharbor/Beacon;->report()I (flags=0x1, registers=4, ins=1, outs=2)
+  0000: 3054 0003          iget-object v0, v3, field@3 Lcom/orbitforge/winterharbor/Beacon;->bay:Lcom/orbitforge/winterharbor/Bay;
+  0002: 0054 0002          iget-object v0, v0, field@2 Lcom/orbitforge/winterharbor/Bay;->west:Lcom/orbitforge/winterharbor/Dial;
+  0004: 3154 0003          iget-object v1, v3, field@3 Lcom/orbitforge/winterharbor/Beacon;->bay:Lcom/orbitforge/winterharbor/Bay;
+  0006: 1152 0001          iget v1, v1, field@1 Lcom/orbitforge/winterharbor/Bay;->load:I
+  0008: 206e 0008 0010     invoke-virtual {v0,v1}, method@8 Lcom/orbitforge/winterharbor/Dial;->seek(I)I
+  000b: 000a               move-result v0
+  000c: 3154 0003          iget-object v1, v3, field@3 Lcom/orbitforge/winterharbor/Beacon;->bay:Lcom/orbitforge/winterharbor/Bay;
+  000e: 1154 0000          iget-object v1, v1, field@0 Lcom/orbitforge/winterharbor/Bay;->east:Lcom/orbitforge/winterharbor/Dial;
+  0010: 7212               const/4 v2, #7
+  0011: 206e 0008 0021     invoke-virtual {v1,v2}, method@8 Lcom/orbitforge/winterharbor/Dial;->seek(I)I
+  0014: 010a               move-result v1
+  0015: 3252 0004          iget v2, v3, field@4 Lcom/orbitforge/winterharbor/Beacon;->bias:I
+  0017: 2071 0004 0010     invoke-static {v0,v1}, method@4 Lcom/orbitforge/winterharbor/Beacon;->blend(II)I
+  001a: 000a               move-result v0
+  001b: 02b1               sub-int/2addr v2, v0
+  001c: 020f               return v2
+
+class Lcom/orbitforge/winterharbor/Dial; extends Ljava/lang/Object;
+field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I (flags=0x0)
+method@7 Lcom/orbitforge/winterharbor/Dial;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 000b 0000     invoke-direct {v0}, method@11 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@8 Lcom/orbitforge/winterharbor/Dial;->seek(I)I (flags=0x1, registers=3, ins=2, outs=0)
+  0000: 1052 0005          iget v0, v1, field@5 Lcom/orbitforge/winterharbor/Dial;->notch:I
+  0002: 20b0               add-int/2addr v0, v2
+  0003: 000f               return v0
+
+class Lcom/orbitforge/winterharbor/OffsetDial; extends Lcom/orbitforge/winterharbor/Dial;
+method@9 Lcom/orbitforge/winterharbor/OffsetDial;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0007 0000     invoke-direct {v0}, method@7 Lcom/orbitforge/winterharbor/Dial;-><init>()V
+  0003: 000e               return-void
+method@10 Lcom/orbitforge/winterharbor/OffsetDial;->seek(I)I (flags=0x1, registers=3, ins=2, outs=0)
+  0000: 1052 0006          iget v0, v1, field@6 Lcom/orbitforge/winterharbor/OffsetDial;->notch:I
+  0002: 20b1               sub-int/2addr v0, v2
+  0003: 00da 0400          mul-int/lit8 v0, v0, #4
+  0005: 000f               return v0

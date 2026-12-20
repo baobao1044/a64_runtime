@@ -1,0 +1,6 @@
+# Phase 7C: signed persistent Click/JNI composition and explicit guest TLS
+
+Windows 505/505 release tests; fmt and all-target Clippy passed.
+- v2 + exact project-only signer pin before classes/libraries/native, exact versioned one DEX / two ARM64 libraries. Real D8 callback updates count, executes Smoke.answer()I and the native (I)I PLT probe, then combines native result and count into actual guest TextView text. Two provider-only variants produce 0/0/43/43/44 and 0/0/100/100/101. Wrong signer with same valid payload rejects. Test denied/pause/wrong-click and fuel cuts at 0/5/21/22/28. 29 total for a matched click; failed clicks do not commit count or frame.
+- Guest CpuState has instance-private TPIDR_EL0, exact read-only MRS selection, no MSR/other system registers or host configuration changes. Same tiny owned ELF uses real W32 load from >4GiB guest records, matches Unicorn 42/99 with 3 steps; 2 stops before RET, unmapped access fails on the later load. No PT_TLS or threads/bootstrap.
+- Next: same single signed APK/provider must calculate with real successive guest arguments, not provider constant replacement. Low fuel rollback after native return remains required. Roblox official client has not run.

@@ -1,0 +1,45 @@
+class Lcom/example/portablebeta/Arithmetic; extends Ljava/lang/Object;
+method@0 Lcom/example/portablebeta/Arithmetic;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0009 0000     invoke-direct {v0}, method@9 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@1 Lcom/example/portablebeta/Arithmetic;->combine(II)I (flags=0x8, registers=2, ins=2, outs=0)
+  0000: 0092 0100          mul-int v0, v0, v1
+  0002: 00d8 0b00          add-int/lit8 v0, v0, #11
+  0004: 000f               return v0
+
+class Lcom/example/portablebeta/Launch; extends Ljava/lang/Object;
+method@2 Lcom/example/portablebeta/Launch;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0009 0000     invoke-direct {v0}, method@9 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@3 Lcom/example/portablebeta/Launch;->evaluate(I)I (flags=0x9, registers=2, ins=1, outs=2)
+  0000: 0022 0005          new-instance v0, type@5 Lcom/example/portablebeta/Tip;
+  0002: 1070 0008 0000     invoke-direct {v0}, method@8 Lcom/example/portablebeta/Tip;-><init>()V
+  0005: 206e 0007 0010     invoke-virtual {v0,v1}, method@7 Lcom/example/portablebeta/Root;->score(I)I
+  0008: 010a               move-result v1
+  0009: 010f               return v1
+
+class Lcom/example/portablebeta/Root; extends Ljava/lang/Object;
+method@6 Lcom/example/portablebeta/Root;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0009 0000     invoke-direct {v0}, method@9 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@7 Lcom/example/portablebeta/Root;->score(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 010f               return v1
+
+class Lcom/example/portablebeta/Middle; extends Lcom/example/portablebeta/Root;
+method@4 Lcom/example/portablebeta/Middle;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0006 0000     invoke-direct {v0}, method@6 Lcom/example/portablebeta/Root;-><init>()V
+  0003: 000e               return-void
+method@5 Lcom/example/portablebeta/Middle;->score(I)I (flags=0x1, registers=3, ins=2, outs=2)
+  0000: 3012               const/4 v0, #3
+  0001: 0234 0008          if-lt v2, v0, 0009
+  0003: 2012               const/4 v0, #2
+  0004: 2071 0001 0002     invoke-static {v2,v0}, method@1 Lcom/example/portablebeta/Arithmetic;->combine(II)I
+  0007: 020a               move-result v2
+  0008: 020f               return v2
+  0009: e012               const/4 v0, #-2
+  000a: fa28               goto 0004
+
+class Lcom/example/portablebeta/Tip; extends Lcom/example/portablebeta/Middle;
+method@8 Lcom/example/portablebeta/Tip;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0004 0000     invoke-direct {v0}, method@4 Lcom/example/portablebeta/Middle;-><init>()V
+  0003: 000e               return-void

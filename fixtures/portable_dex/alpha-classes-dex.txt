@@ -1,0 +1,45 @@
+class Lcom/example/portablealpha/Entry; extends Ljava/lang/Object;
+method@0 Lcom/example/portablealpha/Entry;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 000b 0000     invoke-direct {v0}, method@11 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@1 Lcom/example/portablealpha/Entry;->run(I)I (flags=0x9, registers=2, ins=1, outs=2)
+  0000: 013b 0008          if-gez v1, 0008
+  0002: 0022 0003          new-instance v0, type@3 Lcom/example/portablealpha/Times;
+  0004: 1070 0005 0000     invoke-direct {v0}, method@5 Lcom/example/portablealpha/Times;-><init>()V
+  0007: 0628               goto 000d
+  0008: 0022 0002          new-instance v0, type@2 Lcom/example/portablealpha/Plus;
+  000a: 1070 0003 0000     invoke-direct {v0}, method@3 Lcom/example/portablealpha/Plus;-><init>()V
+  000d: 206e 0009 0010     invoke-virtual {v0,v1}, method@9 Lcom/example/portablealpha/Transform;->apply(I)I
+  0010: 010a               move-result v1
+  0011: 010f               return v1
+method@2 Lcom/example/portablealpha/Entry;->unsupported(I)I (flags=0x9, registers=1, ins=1, outs=1)
+  0000: 1071 000a 0000     invoke-static {v0}, method@10 Ljava/lang/Math;->abs(I)I
+  0003: 000a               move-result v0
+  0004: 000f               return v0
+
+class Lcom/example/portablealpha/Transform; extends Ljava/lang/Object;
+method@8 Lcom/example/portablealpha/Transform;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 000b 0000     invoke-direct {v0}, method@11 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@9 Lcom/example/portablealpha/Transform;->apply(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 010f               return v1
+
+class Lcom/example/portablealpha/Plus; extends Lcom/example/portablealpha/Transform;
+method@3 Lcom/example/portablealpha/Plus;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0008 0000     invoke-direct {v0}, method@8 Lcom/example/portablealpha/Transform;-><init>()V
+  0003: 000e               return-void
+method@4 Lcom/example/portablealpha/Plus;->apply(I)I (flags=0x1, registers=2, ins=2, outs=0)
+  0000: 01d8 0701          add-int/lit8 v1, v1, #7
+  0002: 010f               return v1
+
+class Lcom/example/portablealpha/Times; extends Lcom/example/portablealpha/Transform;
+method@5 Lcom/example/portablealpha/Times;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0008 0000     invoke-direct {v0}, method@8 Lcom/example/portablealpha/Transform;-><init>()V
+  0003: 000e               return-void
+method@7 Lcom/example/portablealpha/Times;->scale(I)I (flags=0x8, registers=1, ins=1, outs=0)
+  0000: 00da 0300          mul-int/lit8 v0, v0, #3
+  0002: 000f               return v0
+method@6 Lcom/example/portablealpha/Times;->apply(I)I (flags=0x1, registers=2, ins=2, outs=1)
+  0000: 1071 0007 0001     invoke-static {v1}, method@7 Lcom/example/portablealpha/Times;->scale(I)I
+  0003: 010a               move-result v1
+  0004: 010f               return v1

@@ -1,0 +1,213 @@
+{
+  "unicorn": "2.1.4",
+  "traces": [
+    {
+      "budget": 3,
+      "tpidr_el0": "0x150000040",
+      "tpidrro_el0": "0x260000080",
+      "result_x0": 42,
+      "pc": "0x70000000",
+      "returned": true,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x150000040"
+        ],
+        [
+          "0x420008",
+          "0x2a"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x150000040",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 3,
+      "tpidr_el0": "0x260000080",
+      "tpidrro_el0": "0x150000040",
+      "result_x0": 99,
+      "pc": "0x70000000",
+      "returned": true,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x260000080"
+        ],
+        [
+          "0x420008",
+          "0x63"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x260000080",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 2,
+      "tpidr_el0": "0x150000040",
+      "tpidrro_el0": "0x260000080",
+      "result_x0": 42,
+      "pc": "0x420008",
+      "returned": false,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x150000040"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x150000040",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 2,
+      "tpidr_el0": "0x260000080",
+      "tpidrro_el0": "0x150000040",
+      "result_x0": 99,
+      "pc": "0x420008",
+      "returned": false,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x260000080"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x260000080",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 3,
+      "tpidr_el0": "0x150000040",
+      "tpidrro_el0": "0x260000080",
+      "result_x0": 99,
+      "pc": "0x70000000",
+      "returned": true,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x150000040"
+        ],
+        [
+          "0x420008",
+          "0x63"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x150000040",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 3,
+      "tpidr_el0": "0x260000080",
+      "tpidrro_el0": "0x150000040",
+      "result_x0": 42,
+      "pc": "0x70000000",
+      "returned": true,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x260000080"
+        ],
+        [
+          "0x420008",
+          "0x2a"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x260000080",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 2,
+      "tpidr_el0": "0x150000040",
+      "tpidrro_el0": "0x260000080",
+      "result_x0": 99,
+      "pc": "0x420008",
+      "returned": false,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x150000040"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x150000040",
+          4
+        ]
+      ]
+    },
+    {
+      "budget": 2,
+      "tpidr_el0": "0x260000080",
+      "tpidrro_el0": "0x150000040",
+      "result_x0": 42,
+      "pc": "0x420008",
+      "returned": false,
+      "trace_pc_x0_before": [
+        [
+          "0x420000",
+          "0xdecafbad12345678"
+        ],
+        [
+          "0x420004",
+          "0x260000080"
+        ]
+      ],
+      "memory_reads": [
+        [
+          "0x260000080",
+          4
+        ]
+      ]
+    }
+  ]
+}

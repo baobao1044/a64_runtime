@@ -1,0 +1,14 @@
+
+fixtures/arm_import/libconsumer.so:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000010258 <read_imported_u32>:
+   10258: f9400001     	ldr	x1, [x0]
+   1025c: b9400020     	ldr	w0, [x1]
+   10260: d65f03c0     	ret
+
+0000000000010264 <got_anchor>:
+   10264: 90000089     	adrp	x9, 0x20000 <got_anchor+0xfd9c>
+   10268: f9419129     	ldr	x9, [x9, #0x320]
+   1026c: d65f03c0     	ret

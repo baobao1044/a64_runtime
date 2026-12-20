@@ -1,0 +1,34 @@
+PASS deterministic archive/CRC/SHA-256, DEX035 header/SHA-1/Adler-32 81bb73dcaf73c359dc330c7b7ba0df4a4dd27ef03658e256bda59907cab1ff71
+Lcom/example/heartbeat/MainActivity;-><init>()V
+  registers/ins/outs
+  (1, 1, 1)
+  invoke-direct v0, Landroid/app/Activity;-><init>()V
+  return-void
+Lcom/example/heartbeat/Tick;-><init>()V
+  registers/ins/outs
+  (1, 1, 1)
+  invoke-direct v0, Ljava/lang/Object;-><init>()V
+  return-void
+Lcom/example/heartbeat/MainActivity;->onCreate(Landroid/os/Bundle;)V
+  registers/ins/outs
+  (6, 2, 4)
+  invoke-super v4, v5, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  new-instance v0, Landroid/os/Handler;
+  invoke-direct v0, Landroid/os/Handler;-><init>()V
+  new-instance v1, Lcom/example/heartbeat/Tick;
+  invoke-direct v1, Lcom/example/heartbeat/Tick;-><init>()V
+  const-wide/16 v2, 1000
+  invoke-virtual v0, v1, v2, v3, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable; J)Z
+  const-wide/16 v2, 2000
+  invoke-virtual v0, v1, v2, v3, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable; J)Z
+  const-wide/16 v2, 3000
+  invoke-virtual v0, v1, v2, v3, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable; J)Z
+  return-void
+Lcom/example/heartbeat/Tick;->run()V
+  registers/ins/outs
+  (2, 1, 0)
+  sget v0, Lcom/example/heartbeat/Tick;->count I
+  add-int/lit8 v0, v0, 1
+  sput v0, Lcom/example/heartbeat/Tick;->count I
+  return-void
+PASS independent manifest, class, field, inherited constructors, signatures, frames and instruction operands

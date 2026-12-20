@@ -1,0 +1,157 @@
+{
+  "binary_sha256": "de64a35e0ff7e20004fdfcb4c22a5e5a1990a60cf3423ef7939a5f00b17ff192",
+  "alpha": {
+    "-2147483648": {
+      "value": -2147483642,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=-2147483642 steps=33"
+      ]
+    },
+    "-5": {
+      "value": -119,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=-119 steps=33"
+      ]
+    },
+    "0": {
+      "value": 6,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=6 steps=33"
+      ]
+    },
+    "2": {
+      "value": 56,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=56 steps=33"
+      ]
+    },
+    "3": {
+      "value": 81,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=81 steps=33"
+      ]
+    },
+    "5": {
+      "value": 131,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=131 steps=33"
+      ]
+    },
+    "2147483647": {
+      "value": 2147483629,
+      "steps": 33,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=2 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/Entry;::run/1->int pc=7 declared=Lcom/example/fieldalpha/ChildValue;::<init>/0->void selected=Lcom/example/fieldalpha/ChildValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/ChildValue;::<init>/0->void pc=0 declared=Lcom/example/fieldalpha/BaseValue;::<init>/0->void selected=Lcom/example/fieldalpha/BaseValue;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "dispatch kind=constructor caller=Lcom/example/fieldalpha/BaseValue;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldalpha/ChildValue;",
+        "value=2147483629 steps=33"
+      ]
+    }
+  },
+  "activity": [
+    {
+      "value": 21,
+      "steps": 30,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/example/fieldlifecycle/LedgerScreen;",
+        "dispatch kind=virtual caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/example/fieldlifecycle/LedgerScreen;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=5 declared=Lcom/example/fieldlifecycle/Book;::<init>/0->void selected=Lcom/example/fieldlifecycle/Book;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Book;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Book;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Book;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=10 declared=Lcom/example/fieldlifecycle/Boost;::<init>/0->void selected=Lcom/example/fieldlifecycle/Boost;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Boost;::<init>/0->void pc=0 declared=Lcom/example/fieldlifecycle/Factor;::<init>/0->void selected=Lcom/example/fieldlifecycle/Factor;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Factor;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=virtual caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=29 declared=Lcom/example/fieldlifecycle/Factor;::calculate/1->int selected=Lcom/example/fieldlifecycle/Boost;::calculate/1->int receiver=Lcom/example/fieldlifecycle/Boost;",
+        "value=21 steps=30"
+      ]
+    },
+    {
+      "value": 21,
+      "steps": 30,
+      "trace": [
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/example/fieldlifecycle/LedgerScreen;",
+        "dispatch kind=virtual caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/example/fieldlifecycle/LedgerScreen;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=5 declared=Lcom/example/fieldlifecycle/Book;::<init>/0->void selected=Lcom/example/fieldlifecycle/Book;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Book;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Book;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Book;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=10 declared=Lcom/example/fieldlifecycle/Boost;::<init>/0->void selected=Lcom/example/fieldlifecycle/Boost;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Boost;::<init>/0->void pc=0 declared=Lcom/example/fieldlifecycle/Factor;::<init>/0->void selected=Lcom/example/fieldlifecycle/Factor;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=constructor caller=Lcom/example/fieldlifecycle/Factor;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldlifecycle/Boost;",
+        "dispatch kind=virtual caller=Lcom/example/fieldlifecycle/LedgerScreen;::onCreate/1->void pc=29 declared=Lcom/example/fieldlifecycle/Factor;::calculate/1->int selected=Lcom/example/fieldlifecycle/Boost;::calculate/1->int receiver=Lcom/example/fieldlifecycle/Boost;",
+        "value=21 steps=30"
+      ]
+    }
+  ],
+  "negatives": {
+    "alpha_fuel": [
+      1,
+      "Error: \"portable runtime: Fuel { method: MethodName { class: \\\"Lcom/example/fieldalpha/Entry;\\\", method: \\\"run\\\", params: 1, returns_int: true }, pc: 2 }\""
+    ],
+    "activity_fuel": [
+      1,
+      "Error: \"portable lifecycle: Fuel { method: MethodName { class: \\\"Lcom/example/fieldlifecycle/LedgerScreen;\\\", method: \\\"<init>\\\", params: 0, returns_int: false }, pc: 3 }\""
+    ],
+    "alpha_unsigned": [
+      1,
+      "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    ],
+    "activity_unsigned": [
+      1,
+      "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    ]
+  },
+  "reference": [
+    "OpenJDK pure Java: input alpha",
+    "-2147483648 -2147483642",
+    "-5 -119",
+    "0 6",
+    "2 56",
+    "3 81",
+    "5 131",
+    "2147483647 2147483629",
+    "OpenJDK test-only stubs (not Android): before=0 after=21 repeated=21 untouched=0"
+  ]
+}

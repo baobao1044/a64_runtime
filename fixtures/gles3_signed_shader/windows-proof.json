@@ -1,0 +1,73 @@
+{
+  "apk_input": true,
+  "dex_drives_gles_api": false,
+  "window_visible": false,
+  "surface": "EGL pbuffer",
+  "hardware": {
+    "egl": [
+      1,
+      5
+    ],
+    "gles": [
+      3,
+      0
+    ],
+    "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+    "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+    "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+    "extent": [
+      32,
+      32
+    ]
+  },
+  "rejected_before_gpu": {
+    "wrong_signer": "Rust refused before source emission",
+    "unsigned_part": "Rust refused before source emission",
+    "unknown_leaf": "Rust refused before source emission",
+    "missing_shader_asset": "Rust refused before source emission",
+    "wrong_asset_pin": "authenticated source rejected by compile allowlist"
+  },
+  "outputs": [
+    {
+      "split": "A",
+      "vertex_sha256": "53f02eb6c4ef5a3485c01a10eaf4fc8861d49add42e98733074ca6a0edd3f495",
+      "fragment_sha256": "95a25e39b6ff630dbcfa43cf789bd765ce8d17d17b43e3d11004162914a2664c",
+      "vertex_bytes": 253,
+      "fragment_bytes": 132,
+      "verified_pixels": 1024,
+      "rgba": [
+        255,
+        0,
+        0,
+        255
+      ],
+      "rgba_sha256": "4ab589b8423c13f8f33994356d5b696d9b3b56d968e1939f2088c53b5149e6cf",
+      "compiled_from_verified_cli_bytes": true
+    },
+    {
+      "split": "B",
+      "vertex_sha256": "53f02eb6c4ef5a3485c01a10eaf4fc8861d49add42e98733074ca6a0edd3f495",
+      "fragment_sha256": "e41f2ee4ddd4545d0e35aa0b2b60d48dfaf467e849c44831b8ad47e7223fa3dc",
+      "vertex_bytes": 253,
+      "fragment_bytes": 132,
+      "verified_pixels": 1024,
+      "rgba": [
+        0,
+        255,
+        255,
+        255
+      ],
+      "rgba_sha256": "f8189aede8290aa3c48aa45e4b7946b77aec52fe17e53e67a7166894c7ed9fde",
+      "compiled_from_verified_cli_bytes": true
+    }
+  ],
+  "angle_sha256": {
+    "libEGL.dll": "6f97ae71033b17e8a8c93d5981bb44d69b441250fdf08320516e2197eee3694b",
+    "libGLESv2.dll": "4a25ec1cdc5d99965e6db125c5f7d047c1ebc484c754a2d022c5249ea5efb9e9"
+  },
+  "apk_sha256": {
+    "base.apk": "c7984100aa63df273fc3752f876f090840c6cc1b5140311f36906691126ce969",
+    "feature-A.apk": "f6b3df8357dcef7bf7294f78566ad895675d216fe02d6d39f5407e2c80180577",
+    "feature-B.apk": "e80eefd898d623c3362ab45f58293171b0d0e908484f89e60e4ccfaaa4ca2dff"
+  }
+}

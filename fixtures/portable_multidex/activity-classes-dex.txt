@@ -1,0 +1,34 @@
+class Lcom/example/fieldmultidex/ReportScreen; extends Landroid/app/Activity;
+field@2 Lcom/example/fieldmultidex/ReportScreen;->result:I (flags=0x2)
+method@5 Lcom/example/fieldmultidex/ReportScreen;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+method@6 Lcom/example/fieldmultidex/ReportScreen;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=3, ins=2, outs=2)
+  0000: 206f 0001 0021     invoke-super {v1,v2}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0222 0004          new-instance v2, type@4 Lcom/example/fieldmultidex/CounterBook;
+  0005: 1070 0004 0002     invoke-direct {v2}, method@4 Lcom/example/fieldmultidex/CounterBook;-><init>()V
+  0008: 0022 0007          new-instance v0, type@7 Lcom/example/fieldmultidex/TripleBranch;
+  000a: 1070 0009 0000     invoke-direct {v0}, method@9 Lcom/example/fieldmultidex/TripleBranch;-><init>()V
+  000d: 205b 0000          iput-object v0, v2, field@0 Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;
+  000f: 2052 0001          iget v0, v2, field@1 Lcom/example/fieldmultidex/CounterBook;->count:I
+  0011: 00d8 1100          add-int/lit8 v0, v0, #17
+  0013: 2059 0001          iput v0, v2, field@1 Lcom/example/fieldmultidex/CounterBook;->count:I
+  0015: 2054 0000          iget-object v0, v2, field@0 Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;
+  0017: 2252 0001          iget v2, v2, field@1 Lcom/example/fieldmultidex/CounterBook;->count:I
+  0019: 206e 0003 0020     invoke-virtual {v0,v2}, method@3 Lcom/example/fieldmultidex/Branch;->score(I)I
+  001c: 020a               move-result v2
+  001d: 1259 0002          iput v2, v1, field@2 Lcom/example/fieldmultidex/ReportScreen;->result:I
+  001f: 000e               return-void
+method@7 Lcom/example/fieldmultidex/ReportScreen;->report()I (flags=0x1, registers=2, ins=1, outs=0)
+  0000: 1052 0002          iget v0, v1, field@2 Lcom/example/fieldmultidex/ReportScreen;->result:I
+  0002: 000f               return v0
+
+class Lcom/example/fieldmultidex/TripleBranch; extends Lcom/example/fieldmultidex/Branch;
+method@9 Lcom/example/fieldmultidex/TripleBranch;-><init>()V (flags=0x10000, registers=1, ins=1, outs=1)
+  0000: 1070 0002 0000     invoke-direct {v0}, method@2 Lcom/example/fieldmultidex/Branch;-><init>()V
+  0003: 000e               return-void
+method@10 Lcom/example/fieldmultidex/TripleBranch;->score(I)I (flags=0x1, registers=2, ins=2, outs=1)
+  0000: 01da 0301          mul-int/lit8 v1, v1, #3
+  0002: 1071 0008 0001     invoke-static {v1}, method@8 Lcom/example/fieldmultidex/RoutingMath;->adjust(I)I
+  0005: 010a               move-result v1
+  0006: 010f               return v1

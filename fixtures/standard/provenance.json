@@ -1,0 +1,19 @@
+{
+  "javac": "javac 25.0.5",
+  "d8": "D8 8.3.37 (build 3ccc501316db4344828180e7152a4adb97522bf8 from go/r8bot (luci-r8-custom-ci-focal-17-2jq9))",
+  "d8_url": "https://storage.googleapis.com/r8-releases/raw/8.3.37/r8lib.jar",
+  "d8_sha256": "59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439",
+  "source_sha256": "59167f18f3ac04a4f3101218f05189ac55953c1c5f0fa10a4c6304bd2a3a7bf9",
+  "class_sha256": "c7b739489d5f73a487a110bd51c1f18b9fa9f64ba6e9d442d3cccf96e0732a18",
+  "dex_version": "035",
+  "dex_sha256": "9a3393500644fdf53c1bce31c98254aae46718b7921b0fdbb574ba92e1169c56",
+  "apk_sha256": "064cc1dcb44570f4a331ec2587cf0fe46491332031be2b159cccdfb058ff6d52",
+  "jvm_oracle": [
+    42,
+    -17
+  ],
+  "runtime": {
+    "answer": "DEX member ordinal=1 method=Lcom/example/standard/Smoke;->answer()I result=42",
+    "control": "DEX member ordinal=1 method=Lcom/example/standard/Smoke;->control()I result=-17"
+  }
+}

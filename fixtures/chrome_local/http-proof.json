@@ -1,0 +1,28 @@
+{
+  "scope": "HTTP fixture transport on host only; no browser launched, JS executed or frame drawn",
+  "os": "Windows",
+  "python": "3.12.10",
+  "checks_passed": 15,
+  "checks": [
+    "ephemeral IPv4 loopback listener",
+    "GET / exact bytes/media type",
+    "GET / local/no-cache policy",
+    "HEAD / bodyless",
+    "GET /fixture.js exact bytes/media type",
+    "GET /fixture.js local/no-cache policy",
+    "HEAD /fixture.js bodyless",
+    "GET /fixture.css exact bytes/media type",
+    "GET /fixture.css local/no-cache policy",
+    "HEAD /fixture.css bodyless",
+    "only local CSS and JS referenced",
+    "unique DOM targets and backing size",
+    "unlisted filename refused",
+    "unlisted origin refused",
+    "POST unavailable"
+  ],
+  "served_asset_sha256": {
+    "index.html": "9a98f09c764d98300a88c2a3de8e91f48f984685619a9b08389b703b9f4c69ea",
+    "fixture.js": "967f34621eab5fcc6cbc61be5f1c53cee0d01bb2f9ef98be029c2b342ab017c6",
+    "fixture.css": "1626c7a10a9cea16959d25f44cc78c84db73574bd48003c8375ca588839119c5"
+  }
+}

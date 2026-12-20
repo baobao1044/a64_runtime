@@ -1,0 +1,7 @@
+package com.example.cross;
+
+public final class Helper {
+    public static int value() {
+        return @VALUE@;
+    }
+}

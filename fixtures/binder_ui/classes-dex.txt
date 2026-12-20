@@ -1,0 +1,121 @@
+class Lcom/example/binderactivity/EchoBinder; extends Landroid/os/Binder; implements (none)
+method@20 Lcom/example/binderactivity/EchoBinder;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1, tries=0)
+  0000: 1070 0004 0000     invoke-direct {v0}, method@4 Landroid/os/Binder;-><init>()V
+  0003: 000e               return-void
+method@21 Lcom/example/binderactivity/EchoBinder;->mix(I)I (flags=0x9, registers=1, ins=1, outs=0, tries=0)
+  0000: 00d8 0700          add-int/lit8 v0, v0, #7
+  0002: 000f               return v0
+method@22 Lcom/example/binderactivity/EchoBinder;->onTransact(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z (flags=0x4, registers=8, ins=5, outs=5, tries=0)
+  0000: 0014 5446 5f4e     const v0, #0x5f4e5446
+  0003: 011a 002d          const-string v1, string@45 "com.example.binderactivity.IEcho"
+  0005: 1212               const/4 v2, #1
+  0006: 0433 0006          if-ne v4, v0, 000c
+  0008: 206e 000f 0016     invoke-virtual {v6, v1}, method@15 Landroid/os/Parcel;->writeString(Ljava/lang/String;)V
+  000b: 020f               return v2
+  000c: 2432 0007          if-eq v4, v2, 0013
+  000e: 576f 0005 6543     invoke-super {v3, v4, v5, v6, v7}, method@5 Landroid/os/Binder;->onTransact(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z
+  0011: 040a               move-result v4
+  0012: 040f               return v4
+  0013: 206e 0007 0015     invoke-virtual {v5, v1}, method@7 Landroid/os/Parcel;->enforceInterface(Ljava/lang/String;)V
+  0016: 106e 000a 0005     invoke-virtual {v5}, method@10 Landroid/os/Parcel;->readInt()I
+  0019: 040a               move-result v4
+  001a: 106e 000e 0006     invoke-virtual {v6}, method@14 Landroid/os/Parcel;->writeNoException()V
+  001d: 1071 0015 0004     invoke-static {v4}, method@21 Lcom/example/binderactivity/EchoBinder;->mix(I)I
+  0020: 040a               move-result v4
+  0021: 206e 000c 0046     invoke-virtual {v6, v4}, method@12 Landroid/os/Parcel;->writeInt(I)V
+  0024: 020f               return v2
+
+class Lcom/example/binderactivity/EchoConnection; extends Ljava/lang/Object; implements Landroid/content/ServiceConnection;
+method@23 Lcom/example/binderactivity/EchoConnection;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1, tries=0)
+  0000: 1070 0025 0000     invoke-direct {v0}, method@37 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+method@26 Lcom/example/binderactivity/EchoConnection;->roundTrip(Landroid/os/IBinder;I)I (flags=0x9, registers=5, ins=2, outs=5, tries=2)
+  0000: 0071 0008 0000     invoke-static {}, method@8 Landroid/os/Parcel;->obtain()Landroid/os/Parcel;
+  0003: 000c               move-result-object v0
+  0004: 0071 0008 0000     invoke-static {}, method@8 Landroid/os/Parcel;->obtain()Landroid/os/Parcel;
+  0007: 010c               move-result-object v1
+  0008: 021a 002d          const-string v2, string@45 "com.example.binderactivity.IEcho"
+  000a: 206e 000d 0020     invoke-virtual {v0, v2}, method@13 Landroid/os/Parcel;->writeInterfaceToken(Ljava/lang/String;)V
+  000d: 206e 000c 0040     invoke-virtual {v0, v4}, method@12 Landroid/os/Parcel;->writeInt(I)V
+  0010: 1412               const/4 v4, #1
+  0011: 0212               const/4 v2, #0
+  0012: 5272 0006 1043     invoke-interface {v3, v4, v0, v1, v2}, method@6 Landroid/os/IBinder;->transact(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z
+  0015: 030a               move-result v3
+  0016: 0338 0010          if-eqz v3, 0026
+  0018: 106e 0009 0001     invoke-virtual {v1}, method@9 Landroid/os/Parcel;->readException()V
+  001b: 106e 000a 0001     invoke-virtual {v1}, method@10 Landroid/os/Parcel;->readInt()I
+  001e: 030a               move-result v3
+  001f: 106e 000b 0001     invoke-virtual {v1}, method@11 Landroid/os/Parcel;->recycle()V
+  0022: 106e 000b 0000     invoke-virtual {v0}, method@11 Landroid/os/Parcel;->recycle()V
+  0025: 030f               return v3
+  0026: 0322 000b          new-instance v3, type@11 Landroid/os/RemoteException;
+  0028: 041a 0022          const-string v4, string@34 "Owned echo transaction rejected"
+  002a: 2070 0010 0043     invoke-direct {v3, v4}, method@16 Landroid/os/RemoteException;-><init>(Ljava/lang/String;)V
+  002d: 0327               throw v3
+  002e: 030d               move-exception v3
+  002f: 106e 000b 0001     invoke-virtual {v1}, method@11 Landroid/os/Parcel;->recycle()V
+  0032: 106e 000b 0000     invoke-virtual {v0}, method@11 Landroid/os/Parcel;->recycle()V
+  0035: 0327               throw v3
+method@24 Lcom/example/binderactivity/EchoConnection;->onServiceConnected(Landroid/content/ComponentName;Landroid/os/IBinder;)V (flags=0x1, registers=3, ins=3, outs=2, tries=1)
+  0000: 0113 0023          const/16 v1, #35
+  0002: 2071 001a 0012     invoke-static {v2, v1}, method@26 Lcom/example/binderactivity/EchoConnection;->roundTrip(Landroid/os/IBinder;I)I
+  0005: 010a               move-result v1
+  0006: 0159 0002          iput v1, v0, field@2 Lcom/example/binderactivity/EchoConnection;->lastReply:I
+  0008: 000e               return-void
+  0009: 010d               move-exception v1
+  000a: 0222 0016          new-instance v2, type@22 Ljava/lang/IllegalStateException;
+  000c: 2070 0023 0012     invoke-direct {v2, v1}, method@35 Ljava/lang/IllegalStateException;-><init>(Ljava/lang/Throwable;)V
+  000f: 0227               throw v2
+method@25 Lcom/example/binderactivity/EchoConnection;->onServiceDisconnected(Landroid/content/ComponentName;)V (flags=0x1, registers=2, ins=2, outs=0, tries=0)
+  0000: 0112               const/4 v1, #0
+  0001: 0159 0002          iput v1, v0, field@2 Lcom/example/binderactivity/EchoConnection;->lastReply:I
+  0003: 000e               return-void
+
+class Lcom/example/binderactivity/EchoService; extends Landroid/app/Service; implements (none)
+method@27 Lcom/example/binderactivity/EchoService;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1, tries=0)
+  0000: 1070 0002 0000     invoke-direct {v0}, method@2 Landroid/app/Service;-><init>()V
+  0003: 000e               return-void
+method@28 Lcom/example/binderactivity/EchoService;->onBind(Landroid/content/Intent;)Landroid/os/IBinder; (flags=0x1, registers=2, ins=2, outs=1, tries=0)
+  0000: 0122 000f          new-instance v1, type@15 Lcom/example/binderactivity/EchoBinder;
+  0002: 1070 0014 0001     invoke-direct {v1}, method@20 Lcom/example/binderactivity/EchoBinder;-><init>()V
+  0005: 0111               return-object v1
+
+class Lcom/example/binderactivity/MainActivity; extends Landroid/app/Activity; implements Landroid/view/View$OnClickListener;
+method@29 Lcom/example/binderactivity/MainActivity;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1, tries=0)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+method@33 Lcom/example/binderactivity/MainActivity;->render()V (flags=0x2, registers=4, ins=1, outs=2, tries=0)
+  0000: 3054 0003          iget-object v0, v3, field@3 Lcom/example/binderactivity/MainActivity;->button:Landroid/widget/Button;
+  0002: 3154 0004          iget-object v1, v3, field@4 Lcom/example/binderactivity/MainActivity;->connection:Lcom/example/binderactivity/EchoConnection;
+  0004: 1152 0002          iget v1, v1, field@2 Lcom/example/binderactivity/EchoConnection;->lastReply:I
+  0006: 3252 0005          iget v2, v3, field@5 Lcom/example/binderactivity/MainActivity;->taps:I
+  0008: 21b0               add-int/2addr v1, v2
+  0009: 1071 0024 0001     invoke-static {v1}, method@36 Ljava/lang/Integer;->toString(I)Ljava/lang/String;
+  000c: 010c               move-result-object v1
+  000d: 206e 0013 0010     invoke-virtual {v0, v1}, method@19 Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V
+  0010: 000e               return-void
+method@31 Lcom/example/binderactivity/MainActivity;->onClick(Landroid/view/View;)V (flags=0x1, registers=2, ins=2, outs=1, tries=0)
+  0000: 0152 0005          iget v1, v0, field@5 Lcom/example/binderactivity/MainActivity;->taps:I
+  0002: 01d8 0101          add-int/lit8 v1, v1, #1
+  0004: 0159 0005          iput v1, v0, field@5 Lcom/example/binderactivity/MainActivity;->taps:I
+  0006: 1070 0021 0000     invoke-direct {v0}, method@33 Lcom/example/binderactivity/MainActivity;->render()V
+  0009: 000e               return-void
+method@32 Lcom/example/binderactivity/MainActivity;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=4, ins=2, outs=4, tries=0)
+  0000: 206f 0001 0032     invoke-super {v2, v3}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0322 000e          new-instance v3, type@14 Landroid/widget/Button;
+  0005: 2070 0011 0023     invoke-direct {v3, v2}, method@17 Landroid/widget/Button;-><init>(Landroid/content/Context;)V
+  0008: 235b 0003          iput-object v3, v2, field@3 Lcom/example/binderactivity/MainActivity;->button:Landroid/widget/Button;
+  000a: 206e 0012 0023     invoke-virtual {v3, v2}, method@18 Landroid/widget/Button;->setOnClickListener(Landroid/view/View$OnClickListener;)V
+  000d: 2354 0003          iget-object v3, v2, field@3 Lcom/example/binderactivity/MainActivity;->button:Landroid/widget/Button;
+  000f: 206e 0022 0032     invoke-virtual {v2, v3}, method@34 Lcom/example/binderactivity/MainActivity;->setContentView(Landroid/view/View;)V
+  0012: 0322 0010          new-instance v3, type@16 Lcom/example/binderactivity/EchoConnection;
+  0014: 1070 0017 0003     invoke-direct {v3}, method@23 Lcom/example/binderactivity/EchoConnection;-><init>()V
+  0017: 235b 0004          iput-object v3, v2, field@4 Lcom/example/binderactivity/MainActivity;->connection:Lcom/example/binderactivity/EchoConnection;
+  0019: 0322 0005          new-instance v3, type@5 Landroid/content/Intent;
+  001b: 001c 0011          const-class v0, type@17 Lcom/example/binderactivity/EchoService;
+  001d: 3070 0003 0023     invoke-direct {v3, v2, v0}, method@3 Landroid/content/Intent;-><init>(Landroid/content/Context;Ljava/lang/Class;)V
+  0020: 2054 0004          iget-object v0, v2, field@4 Lcom/example/binderactivity/MainActivity;->connection:Lcom/example/binderactivity/EchoConnection;
+  0022: 1112               const/4 v1, #1
+  0023: 406e 001e 1032     invoke-virtual {v2, v3, v0, v1}, method@30 Lcom/example/binderactivity/MainActivity;->bindService(Landroid/content/Intent;Landroid/content/ServiceConnection;I)Z
+  0026: 1070 0021 0002     invoke-direct {v2}, method@33 Lcom/example/binderactivity/MainActivity;->render()V
+  0029: 000e               return-void

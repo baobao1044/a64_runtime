@@ -1,0 +1,58 @@
+{
+  "completed_utc": "2026-12-19T02:24:53.884703+00:00",
+  "scope": "Independent precommitted signed owned APK, compiled external harness links frozen RLIB; modeled cold Activity, not Android OS, device, UI or vendor apps.",
+  "case_precommit_sha256": "774477314abd90026f82c8495cbb4aa3d3f22ebdbeb7bb518877f0bf4ee7bd63",
+  "frozen_rlib_sha256": "36667d0e14d654c34a55baf6f921f5f3f43620efdd8290d201df7dc64dffcd91",
+  "rlib_sha256_before_link": "36667d0e14d654c34a55baf6f921f5f3f43620efdd8290d201df7dc64dffcd91",
+  "rlib_sha256_after_tests": "36667d0e14d654c34a55baf6f921f5f3f43620efdd8290d201df7dc64dffcd91",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "test_harness_sha256": "7ef1465b67a5eaa85ea1a0075bb90a4d2c84d676aee54100fca28d826bf83429",
+  "harness_executable_sha256": "6938fb2a642602e62f7cad1b103ffa5f04a50c6706ca9b05143472cc959a39e3",
+  "fixture": {
+    "verification": "v2-only rsa2048 cert_sha256=283f761015c19eb07dad13d73e4a3fc6d3063077c0b8cc1955ede9348e4eaf5f warnings=0",
+    "signed_sha256": "774477314abd90026f82c8495cbb4aa3d3f22ebdbeb7bb518877f0bf4ee7bd63",
+    "unsigned_sha256": "7a85e7438ac2b82fb72491c2c084c47bc4586238eaa0b2b069b2ca5390b71b2d",
+    "dex_sha256": "3984382ecce5de2bd208f641bce7aa44f40391f0dad0dbf32009254917800d9c",
+    "source_sha256": "a58be23248711447e7727f3af490ca8417e952563b2e2e729386905631a0ff48",
+    "binary_manifest_sha256": "0351ae39a12d79745923833298fed219754e254f20199db36bca91f18f00e431"
+  },
+  "oracle": "Independent OpenJDK -Xint with minimal Activity and Bundle stubs, not Android",
+  "oracle_stdout": "instance_a=-2147483262 instance_b=-2147483262 super=1 bundle=null",
+  "oracle_environment": {
+    "java_version": "openjdk version \"25.0.5\" 2026-10-20 LTS\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)",
+    "java_mode": "-Xint",
+    "oracle_model": "Local minimal framework stubs; not Android",
+    "java_sha256": "f961fb8db73c7c546821bc6d30fdaa8ce2458da460a5e75e2c39189cd107e6ba",
+    "javac_sha256": "02160baa324a6a778e01962f14c748155c3172c37821df201bb201df110985c0",
+    "jvm_sha256": "3db3f5cf8ea1a5798783731fb9ad36d8b425b9d69d676ef07d0b40d709cbde1c"
+  },
+  "positive_runs": [
+    "signed_manifest_package=com.orbitforge.winterharbor launcher=com.orbitforge.winterharbor.Beacon\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Beacon;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/orbitforge/winterharbor/Beacon;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=5 declared=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Bay;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Bay;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=10 declared=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void pc=0 declared=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=15 declared=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=8 declared=Lcom/orbitforge/winterharbor/Dial;::seek/1->int selected=Lcom/orbitforge/winterharbor/OffsetDial;::seek/1->int receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=17 declared=Lcom/orbitforge/winterharbor/Dial;::seek/1->int selected=Lcom/orbitforge/winterharbor/Dial;::seek/1->int receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=static caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=23 declared=Lcom/orbitforge/winterharbor/Beacon;::blend/2->int selected=Lcom/orbitforge/winterharbor/Beacon;::blend/2->int receiver=-\nvalue=-2147483262 steps=66\n",
+    "signed_manifest_package=com.orbitforge.winterharbor launcher=com.orbitforge.winterharbor.Beacon\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Beacon;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/orbitforge/winterharbor/Beacon;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=5 declared=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Bay;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Bay;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Bay;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=10 declared=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/OffsetDial;::<init>/0->void pc=0 declared=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Beacon;::onCreate/1->void pc=15 declared=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void selected=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=constructor caller=Lcom/orbitforge/winterharbor/Dial;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=8 declared=Lcom/orbitforge/winterharbor/Dial;::seek/1->int selected=Lcom/orbitforge/winterharbor/OffsetDial;::seek/1->int receiver=Lcom/orbitforge/winterharbor/OffsetDial;\ndispatch kind=virtual caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=17 declared=Lcom/orbitforge/winterharbor/Dial;::seek/1->int selected=Lcom/orbitforge/winterharbor/Dial;::seek/1->int receiver=Lcom/orbitforge/winterharbor/Dial;\ndispatch kind=static caller=Lcom/orbitforge/winterharbor/Beacon;::report/0->int pc=23 declared=Lcom/orbitforge/winterharbor/Beacon;::blend/2->int selected=Lcom/orbitforge/winterharbor/Beacon;::blend/2->int receiver=-\nvalue=-2147483262 steps=66\n"
+  ],
+  "negative_controls": {
+    "unsigned": {
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "signature verification: PartInvalid { index: 0, detail: \"APK v2: NoSigningBlock\" }"
+    },
+    "tamper": {
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "signature verification: DigestMismatch { index: 0 }"
+    },
+    "wrong-pin": {
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "lifecycle package does not match the authorized byte pin"
+    },
+    "low-fuel": {
+      "exit_code": 1,
+      "stdout": [],
+      "stderr": "portable lifecycle: Fuel { method: MethodName { class: \"Lcom/orbitforge/winterharbor/Beacon;\", method: \"<init>\", params: 0, returns_int: false }, pc: 3 }"
+    }
+  },
+  "initial_harness_diagnostic": "Initial probe matched the precommitted APK, manifest, and full JVM numeric result, then failed at len(virtual_rows)==2.\nThe frozen runtime trace records the modeled invoke-super Activity.onCreate edge as kind=virtual, making 3 total virtual edges.\nCorrected validator now asserts that additional modeled-super edge exactly and compares both report() virtual callsites separately.\nNo fixture bytes, launcher, guest expected values, runtime code, or Rust harness were changed.",
+  "tampered_byte_offset": 1884,
+  "android_reference": "NOT RUN (no authorized booted reference; no install/device operations)"
+}

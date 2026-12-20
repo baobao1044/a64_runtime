@@ -1,0 +1,363 @@
+{
+  "countUp": {
+    "method_id": 3,
+    "code_off": 368,
+    "registers": 3,
+    "code_units": 11,
+    "result": 42,
+    "executed_instructions": 35,
+    "return_pc": 10,
+    "disassembly": [
+      {
+        "pc": 0,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v0, 0",
+        "bytes_le": "1200"
+      },
+      {
+        "pc": 1,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v1, 0",
+        "bytes_le": "1201"
+      },
+      {
+        "pc": 2,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v2, 6",
+        "bytes_le": "1262"
+      },
+      {
+        "pc": 3,
+        "width": 2,
+        "op": "if-ge",
+        "operands": "v0, v2, +7",
+        "bytes_le": "35200700"
+      },
+      {
+        "pc": 5,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v1, v1, 7",
+        "bytes_le": "d8010107"
+      },
+      {
+        "pc": 7,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v0, v0, 1",
+        "bytes_le": "d8000001"
+      },
+      {
+        "pc": 9,
+        "width": 1,
+        "op": "goto",
+        "operands": "-7",
+        "bytes_le": "28f9"
+      },
+      {
+        "pc": 10,
+        "width": 1,
+        "op": "return",
+        "operands": "v1",
+        "bytes_le": "0f01"
+      }
+    ],
+    "oracle_pc_trace": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      5,
+      7,
+      9,
+      2,
+      3,
+      10
+    ]
+  },
+  "countDown": {
+    "method_id": 2,
+    "code_off": 316,
+    "registers": 4,
+    "code_units": 17,
+    "result": 42,
+    "executed_instructions": 43,
+    "return_pc": 16,
+    "disassembly": [
+      {
+        "pc": 0,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v0, 0",
+        "bytes_le": "1200"
+      },
+      {
+        "pc": 1,
+        "width": 2,
+        "op": "const/16",
+        "operands": "v1, 12",
+        "bytes_le": "13010c00"
+      },
+      {
+        "pc": 3,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v2, 1",
+        "bytes_le": "1212"
+      },
+      {
+        "pc": 4,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v3, 6",
+        "bytes_le": "1263"
+      },
+      {
+        "pc": 5,
+        "width": 2,
+        "op": "if-eqz",
+        "operands": "v3, +a",
+        "bytes_le": "38030a00"
+      },
+      {
+        "pc": 7,
+        "width": 1,
+        "op": "add-int/2addr",
+        "operands": "v0, v2",
+        "bytes_le": "b020"
+      },
+      {
+        "pc": 8,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v1, v1, -1",
+        "bytes_le": "d80101ff"
+      },
+      {
+        "pc": 10,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v2, v2, 2",
+        "bytes_le": "d8020202"
+      },
+      {
+        "pc": 12,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v3, v3, -1",
+        "bytes_le": "d80303ff"
+      },
+      {
+        "pc": 14,
+        "width": 1,
+        "op": "goto",
+        "operands": "-9",
+        "bytes_le": "28f7"
+      },
+      {
+        "pc": 15,
+        "width": 1,
+        "op": "add-int/2addr",
+        "operands": "v0, v1",
+        "bytes_le": "b010"
+      },
+      {
+        "pc": 16,
+        "width": 1,
+        "op": "return",
+        "operands": "v0",
+        "bytes_le": "0f00"
+      }
+    ],
+    "oracle_pc_trace": [
+      0,
+      1,
+      3,
+      4,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      7,
+      8,
+      10,
+      12,
+      14,
+      5,
+      15,
+      16
+    ]
+  },
+  "control": {
+    "method_id": 1,
+    "code_off": 260,
+    "registers": 2,
+    "code_units": 19,
+    "result": -17,
+    "executed_instructions": 20,
+    "return_pc": 18,
+    "disassembly": [
+      {
+        "pc": 0,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v0, 0",
+        "bytes_le": "1200"
+      },
+      {
+        "pc": 1,
+        "width": 1,
+        "op": "const/4",
+        "operands": "v1, 3",
+        "bytes_le": "1231"
+      },
+      {
+        "pc": 2,
+        "width": 2,
+        "op": "if-eqz",
+        "operands": "v1, +7",
+        "bytes_le": "38010700"
+      },
+      {
+        "pc": 4,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v0, v0, -5",
+        "bytes_le": "d80000fb"
+      },
+      {
+        "pc": 6,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v1, v1, -1",
+        "bytes_le": "d80101ff"
+      },
+      {
+        "pc": 8,
+        "width": 1,
+        "op": "goto",
+        "operands": "-6",
+        "bytes_le": "28fa"
+      },
+      {
+        "pc": 9,
+        "width": 2,
+        "op": "const/16",
+        "operands": "v1, -15",
+        "bytes_le": "1301f1ff"
+      },
+      {
+        "pc": 11,
+        "width": 2,
+        "op": "if-ne",
+        "operands": "v0, v1, +5",
+        "bytes_le": "33100500"
+      },
+      {
+        "pc": 13,
+        "width": 2,
+        "op": "add-int/lit8",
+        "operands": "v0, v0, -2",
+        "bytes_le": "d80000fe"
+      },
+      {
+        "pc": 15,
+        "width": 1,
+        "op": "goto",
+        "operands": "+3",
+        "bytes_le": "2803"
+      },
+      {
+        "pc": 16,
+        "width": 2,
+        "op": "const/16",
+        "operands": "v0, 99",
+        "bytes_le": "13006300"
+      },
+      {
+        "pc": 18,
+        "width": 1,
+        "op": "return",
+        "operands": "v0",
+        "bytes_le": "0f00"
+      }
+    ],
+    "oracle_pc_trace": [
+      0,
+      1,
+      2,
+      4,
+      6,
+      8,
+      2,
+      4,
+      6,
+      8,
+      2,
+      4,
+      6,
+      8,
+      2,
+      9,
+      11,
+      13,
+      15,
+      18
+    ]
+  }
+}

@@ -1,0 +1,2902 @@
+//! Bounded DEX VM for owned applications, with an optional modeled text framework slice.
+use crate::dex::{
+    self, DexError, PortableDexUnit, PortableMethod, PortableMethodKind, PortableMethodRef,
+    PortableParamKind, PortableReturn,
+};
+use crate::dex_decode::{
+    self, Compare, DecodeError, DecodedMethod, InvokeArgs, InvokeKind, Math, Op, Register,
+    ValueKind,
+};
+use crate::portable_dex_link::{PortableLinkError, link_portable_units};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const ROOT: &str = "Ljava/lang/Object;";
+const ACTIVITY: &str = "Landroid/app/Activity;";
+const BUNDLE: &str = "Landroid/os/Bundle;";
+const CONTEXT: &str = "Landroid/content/Context;";
+const VIEW: &str = "Landroid/view/View;";
+const TEXT_VIEW: &str = "Landroid/widget/TextView;";
+const BUTTON: &str = "Landroid/widget/Button;";
+const CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
+const INPUT_FRAME_TITLE: &str = "Portable Activity";
+static NEXT_INPUT_SESSION: AtomicU64 = AtomicU64::new(1);
+const CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
+const STRING: &str = "Ljava/lang/String;";
+const MAX_TEXT_BYTES: usize = 4096;
+const MAX_TEXT_VALUES: usize = 64;
+const MAX_FIELDS: usize = 512;
+const PUBLIC: u32 = 1;
+const PRIVATE: u32 = 2;
+const PROTECTED: u32 = 4;
+const FINAL: u32 = 16;
+const ABSTRACT: u32 = 0x400;
+const MAX_TYPES: usize = 512;
+const MAX_DEX_UNITS: usize = 8;
+const MAX_METHODS: usize = 512;
+const MAX_CLASSES: usize = 64;
+const MAX_REGS: u16 = 32;
+const MAX_CODE: usize = 256;
+const MAX_OBJECTS: usize = 64;
+const MAX_DEPTH: usize = 24;
+const MAX_FUEL: u64 = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodName {
+    pub class: String,
+    pub method: String,
+    pub params: u8,
+    pub returns_int: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchKind {
+    Constructor,
+    Static,
+    Virtual,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchTrace {
+    pub caller: MethodName,
+    pub pc: usize,
+    pub kind: DispatchKind,
+    pub declared: MethodName,
+    pub selected: MethodName,
+    pub receiver: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortableRun {
+    pub value: i32,
+    pub steps: u64,
+    pub trace: Vec<DispatchTrace>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortableTextRun {
+    pub text: String,
+    pub steps: u64,
+    pub trace: Vec<DispatchTrace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortableTextError {
+    MissingResourceTable,
+    InvalidResource(u32),
+    MissingAttachment,
+    MissingText,
+    InvalidText,
+    TextLimit,
+    ViewLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableInputError {
+    InvalidHandle,
+    Closed,
+    NotClickable,
+    NoListener,
+    InvalidListener,
+    FrameRejected,
+    SessionLimit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PortableViewHandle {
+    session: u64,
+    generation: u64,
+    view: usize,
+}
+
+impl fmt::Debug for PortableViewHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PortableViewHandle(..)")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsupportedReason {
+    Opcode,
+    InvalidBytecode(DecodeError),
+    Signature,
+    ExternalMethod(Box<MethodName>),
+    ExternalType(String),
+    DispatchKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedOp {
+    pub method: MethodName,
+    pub pc: usize,
+    pub opcode: u8,
+    pub reason: UnsupportedReason,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortableError {
+    Dex(DexError),
+    Link(PortableLinkError),
+    InvalidUnit(&'static str),
+    Entry(&'static str),
+    Unsupported(UnsupportedOp),
+    Runtime(&'static str),
+    Text(PortableTextError),
+    Input(PortableInputError),
+    Fuel { method: MethodName, pc: usize },
+}
+
+impl fmt::Display for PortableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "portable DEX: {self:?}")
+    }
+}
+impl Error for PortableError {}
+
+type Result<T> = std::result::Result<T, PortableError>;
+use PortableError::{Input, InvalidUnit, Runtime};
+
+#[derive(Debug)]
+struct Body {
+    method: DecodedMethod,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Def {
+    class_index: usize,
+    member_index: usize,
+}
+
+pub struct PortableProgram {
+    unit: PortableDexUnit,
+    root: Option<u16>,
+    activity: Option<u16>,
+    field_flags: Vec<Option<u32>>,
+    classes: Vec<Option<usize>>,
+    class_units: Vec<Option<u32>>,
+    definitions: Vec<Option<Def>>,
+    bodies: Vec<Option<std::result::Result<Body, UnsupportedOp>>>,
+}
+
+impl PortableProgram {
+    pub fn from_dex(dex: &[u8]) -> Result<Self> {
+        let unit = dex::read_portable_unit(dex).map_err(PortableError::Dex)?;
+        Self::from_unit(unit)
+    }
+
+    /// Parse and link numeric references only within their original canonical
+    /// DEX member before combining symbols for execution. Slice order is the
+    /// APK ordinal (1 = classes.dex); the caller authenticates the APK.
+    pub fn from_dex_units(dex: &[&[u8]]) -> Result<Self> {
+        if dex.is_empty() || dex.len() > MAX_DEX_UNITS {
+            return Err(InvalidUnit("portable DEX unit count outside bounds"));
+        }
+        if let [one] = dex {
+            return Self::from_dex(one);
+        }
+        let parsed = dex
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let unit = dex::read_portable_unit_for_link(bytes).map_err(PortableError::Dex)?;
+                Ok(((i + 1) as u32, unit))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let linked = link_portable_units(&parsed).map_err(PortableError::Link)?;
+        Self::from_linked(linked.unit, linked.class_units)
+    }
+
+    /// For diagnostics, the original APK member ordinal for a defined class.
+    /// Framework imports and unresolved symbols never become class origins.
+    pub fn class_unit(&self, descriptor: &str) -> Option<u32> {
+        self.unit
+            .types
+            .iter()
+            .position(|s| s == descriptor)
+            .and_then(|i| self.class_units[i])
+    }
+
+    fn from_unit(unit: PortableDexUnit) -> Result<Self> {
+        let mut origins = vec![None; unit.types.len()];
+        for class in &unit.classes {
+            let origin = origins
+                .get_mut(usize::from(class.type_id))
+                .ok_or(InvalidUnit("invalid class index"))?;
+            *origin = Some(1);
+        }
+        Self::from_linked(unit, origins)
+    }
+
+    fn from_linked(unit: PortableDexUnit, class_units: Vec<Option<u32>>) -> Result<Self> {
+        if unit.types.len() > MAX_TYPES
+            || unit.methods.len() > MAX_METHODS
+            || unit.fields.len() > MAX_FIELDS
+            || unit.classes.is_empty()
+            || unit.classes.len() > MAX_CLASSES
+        {
+            return Err(InvalidUnit("unit exceeds profile bounds"));
+        }
+        let unique: BTreeSet<_> = unit.types.iter().collect();
+        if unique.len() != unit.types.len() {
+            return Err(InvalidUnit("duplicate type descriptor"));
+        }
+        let find_type = |descriptor| {
+            unit.types
+                .iter()
+                .position(|s| s == descriptor)
+                .map(|i| i as u16)
+        };
+        let root = find_type(ROOT);
+        let activity = find_type(ACTIVITY);
+        let mut field_flags = vec![None; unit.fields.len()];
+        let mut field_references = BTreeSet::new();
+        for f in &unit.fields {
+            if usize::from(f.owner) >= unit.types.len()
+                || usize::from(f.type_id) >= unit.types.len()
+                || !field_references.insert((f.owner, &f.name, f.type_id))
+            {
+                return Err(InvalidUnit("invalid or duplicate field reference"));
+            }
+        }
+        let mut classes = vec![None; unit.types.len()];
+        let mut definitions = vec![None; unit.methods.len()];
+        for r in &unit.methods {
+            if usize::from(r.owner) >= unit.types.len() || r.params > 3 {
+                return Err(InvalidUnit("method reference exceeds profile"));
+            }
+        }
+        for (ci, class) in unit.classes.iter().enumerate() {
+            let Some(slot) = classes.get_mut(usize::from(class.type_id)) else {
+                return Err(InvalidUnit("invalid class index"));
+            };
+            if slot.replace(ci).is_some()
+                || Some(class.type_id) == root
+                || Some(class.type_id) == activity
+                || [
+                    BUNDLE,
+                    CONTEXT,
+                    VIEW,
+                    TEXT_VIEW,
+                    BUTTON,
+                    CLICK_LISTENER,
+                    CHAR_SEQUENCE,
+                    STRING,
+                ]
+                .contains(&unit.types[usize::from(class.type_id)].as_str())
+            {
+                return Err(InvalidUnit("duplicate class or framework override"));
+            }
+            if class.interface.is_some_and(|t| {
+                unit.types
+                    .get(usize::from(t))
+                    .is_none_or(|name| name != CLICK_LISTENER)
+            }) {
+                return Err(InvalidUnit("unsupported owned interface"));
+            }
+            for f in &class.fields {
+                let index = usize::from(f.id);
+                let reference = unit
+                    .fields
+                    .get(index)
+                    .ok_or(InvalidUnit("invalid instance field ID"))?;
+                let visibility = f.flags & (PUBLIC | PRIVATE | PROTECTED);
+                if reference.owner != class.type_id
+                    || visibility.count_ones() > 1
+                    || f.flags & !(PUBLIC | PRIVATE | PROTECTED | FINAL) != 0
+                    || field_flags[index].replace(f.flags).is_some()
+                {
+                    return Err(InvalidUnit("invalid instance field declaration"));
+                }
+            }
+            let mut signatures = BTreeSet::new();
+            for (mi, method) in class.members.iter().enumerate() {
+                let idx = usize::from(method.id);
+                let r = unit
+                    .methods
+                    .get(idx)
+                    .ok_or(InvalidUnit("invalid method index"))?;
+                if r.owner != class.type_id
+                    || !signatures.insert((r.name.as_str(), r.params, r.param_kind, r.returns))
+                    || definitions[idx]
+                        .replace(Def {
+                            class_index: ci,
+                            member_index: mi,
+                        })
+                        .is_some()
+                {
+                    return Err(InvalidUnit("duplicate definition or wrong method owner"));
+                }
+                let click_def = r.param_kind == PortableParamKind::View
+                    && r.params == 1
+                    && r.name == "onClick"
+                    && r.returns == PortableReturn::Void
+                    && method.kind == PortableMethodKind::Virtual
+                    && method.flags & PUBLIC != 0
+                    && class.interface.is_some();
+                if (!matches!(
+                    r.param_kind,
+                    PortableParamKind::Ints | PortableParamKind::Bundle
+                ) && !click_def)
+                    || r.returns == PortableReturn::String
+                {
+                    return Err(InvalidUnit(
+                        "framework-only prototype has a guest definition",
+                    ));
+                }
+                let receiver = u16::from(method.kind != PortableMethodKind::Static);
+                if method.body.incoming != u16::from(r.params) + receiver
+                    || method.body.registers < method.body.incoming
+                    || method.body.registers > MAX_REGS
+                    || method.body.code.len() > MAX_CODE
+                {
+                    return Err(InvalidUnit("unsupported method frame or body size"));
+                }
+                match (method.kind, r.name.as_str(), r.returns) {
+                    (PortableMethodKind::Constructor, "<init>", PortableReturn::Void) => {}
+                    (PortableMethodKind::Static | PortableMethodKind::Virtual, n, _)
+                        if !n.starts_with('<') => {}
+                    _ => return Err(InvalidUnit("unsupported initializer or method kind")),
+                }
+            }
+        }
+        for f in &unit.fields {
+            if !matches!(unit.types[usize::from(f.type_id)].as_str(), "I" | BUTTON)
+                && classes[usize::from(f.type_id)].is_none()
+            {
+                return Err(InvalidUnit("reference field type must be owned"));
+            }
+        }
+        if class_units.len() != unit.types.len()
+            || class_units.iter().zip(&classes).any(|(ordinal, class)| {
+                if class.is_some() {
+                    ordinal.is_none_or(|n| n == 0 || n as usize > MAX_DEX_UNITS)
+                } else {
+                    ordinal.is_some()
+                }
+            })
+        {
+            return Err(InvalidUnit("invalid class provenance map"));
+        }
+        let mut program = Self {
+            unit,
+            root,
+            activity,
+            field_flags,
+            classes,
+            class_units,
+            definitions,
+            bodies: Vec::new(),
+        };
+        program.check_hierarchy()?;
+        program.bodies = program
+            .definitions
+            .iter()
+            .enumerate()
+            .map(|(id, d)| {
+                d.map(|d| {
+                    let method = &program.unit.classes[d.class_index].members[d.member_index];
+                    compile_body(program.name(id as u16), method, program.unit.methods.len())
+                })
+            })
+            .collect();
+        Ok(program)
+    }
+
+    fn check_hierarchy(&self) -> Result<()> {
+        for class in &self.unit.classes {
+            let mut node = class.type_id;
+            let mut seen = BTreeSet::new();
+            while Some(node) != self.root && Some(node) != self.activity {
+                if !seen.insert(node) || seen.len() > MAX_DEPTH {
+                    return Err(InvalidUnit("cyclic or too deep inheritance"));
+                }
+                let def = self
+                    .class(node)
+                    .ok_or(InvalidUnit("external superclass unsupported"))?;
+                if let Some(parent) = self.class(def.super_type)
+                    && parent.flags & FINAL != 0
+                {
+                    return Err(InvalidUnit("inherits from final class"));
+                }
+                node = def.super_type;
+            }
+            for method in class
+                .members
+                .iter()
+                .filter(|m| m.kind == PortableMethodKind::Virtual)
+            {
+                if let Some(id) =
+                    self.find_member(class.super_type, self.reference(method.id), true)
+                {
+                    let parent = self
+                        .member(id)
+                        .ok_or(InvalidUnit("hierarchy method index"))?;
+                    let owner = self.reference(id).owner;
+                    if parent.kind != PortableMethodKind::Virtual {
+                        return Err(InvalidUnit(
+                            "virtual conflicts with inherited non-virtual method",
+                        ));
+                    }
+                    if self.can_inherit(class.type_id, owner, parent.flags)
+                        && (parent.flags & FINAL != 0
+                            || visibility(parent.flags) > visibility(method.flags))
+                    {
+                        return Err(InvalidUnit("invalid final or visibility-reducing override"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn class(&self, class: u16) -> Option<&dex::PortableClass> {
+        self.classes
+            .get(usize::from(class))
+            .copied()
+            .flatten()
+            .map(|i| &self.unit.classes[i])
+    }
+    fn ty(&self, class: u16) -> &str {
+        &self.unit.types[usize::from(class)]
+    }
+    fn reference(&self, id: u16) -> &PortableMethodRef {
+        &self.unit.methods[usize::from(id)]
+    }
+    fn member(&self, id: u16) -> Option<&PortableMethod> {
+        let d = self.definitions.get(usize::from(id)).copied().flatten()?;
+        Some(&self.unit.classes[d.class_index].members[d.member_index])
+    }
+    fn name(&self, id: u16) -> MethodName {
+        let r = self.reference(id);
+        MethodName {
+            class: self.ty(r.owner).into(),
+            method: r.name.clone(),
+            params: r.params,
+            returns_int: r.returns == PortableReturn::Int,
+        }
+    }
+
+    fn find_member(
+        &self,
+        start: u16,
+        reference: &PortableMethodRef,
+        inherited: bool,
+    ) -> Option<u16> {
+        let mut at = start;
+        loop {
+            let class = self.class(at)?;
+            if let Some(m) = class.members.iter().find(|m| {
+                let r = self.reference(m.id);
+                r.name == reference.name
+                    && r.params == reference.params
+                    && r.param_kind == reference.param_kind
+                    && r.bundle_param == reference.bundle_param
+                    && r.returns == reference.returns
+            }) {
+                return Some(m.id);
+            }
+            if !inherited {
+                return None;
+            }
+            at = class.super_type;
+        }
+    }
+
+    fn is_subtype(&self, mut sub: u16, sup: u16) -> bool {
+        loop {
+            if sub == sup {
+                return true;
+            }
+            let Some(class) = self.class(sub) else {
+                return false;
+            };
+            sub = class.super_type;
+        }
+    }
+
+    fn same_package(&self, a: u16, b: u16) -> bool {
+        fn package(s: &str) -> &str {
+            s.rsplit_once('/').map_or("", |(p, _)| p)
+        }
+        package(self.ty(a)) == package(self.ty(b))
+    }
+
+    fn can_inherit(&self, child: u16, parent: u16, flags: u32) -> bool {
+        flags & (PUBLIC | PROTECTED) != 0
+            || (flags & PRIVATE == 0 && self.same_package(child, parent))
+    }
+
+    fn accessor(&self, caller: u16, start: u16, def: u16, receiver: Option<u16>) -> Result<()> {
+        let base = self
+            .class(start)
+            .ok_or(Runtime("framework call not implemented"))?;
+        let r = self.reference(def);
+        let flags = self
+            .member(def)
+            .ok_or(Runtime("unresolved access target"))?
+            .flags;
+        if base.flags & PUBLIC == 0 && !self.same_package(caller, start) {
+            return Err(Runtime("declaring class is not accessible"));
+        }
+        let allowed = flags & PUBLIC != 0
+            || caller == r.owner
+            || (flags & PRIVATE == 0
+                && (self.same_package(caller, r.owner)
+                    || (flags & PROTECTED != 0
+                        && self.is_subtype(caller, r.owner)
+                        && receiver.is_none_or(|t| self.is_subtype(t, caller)))));
+        if !allowed {
+            return Err(Runtime("method is not accessible"));
+        }
+        Ok(())
+    }
+
+    // The symbolic reference is resolved first. Then select only an inherited
+    // override, not a same-named private or inaccessible unrelated method.
+    fn virtual_member(&self, mut runtime: u16, declared: u16) -> Result<u16> {
+        let base = self.reference(declared);
+        let mut ancestry = Vec::new();
+        while runtime != base.owner {
+            let current = self
+                .class(runtime)
+                .ok_or(Runtime("unresolved virtual dispatch"))?;
+            ancestry.push(runtime);
+            runtime = current.super_type;
+        }
+        // Walk base to receiver so a widened intermediate override can itself
+        // be overridden across a package boundary. Private/unrelated methods
+        // do not replace the selected virtual.
+        let mut actual = declared;
+        for child in ancestry.into_iter().rev() {
+            if let Some(id) = self.find_member(child, base, false) {
+                let m = self.member(id).ok_or(Runtime("bad virtual method index"))?;
+                let ancestor = self
+                    .member(actual)
+                    .ok_or(Runtime("missing ancestor virtual method"))?;
+                if m.kind == PortableMethodKind::Virtual
+                    && m.flags & PRIVATE == 0
+                    && self.can_inherit(child, self.reference(actual).owner, ancestor.flags)
+                {
+                    actual = id;
+                }
+            }
+        }
+        Ok(actual)
+    }
+
+    fn identify_activity(&self, class: &str) -> Result<ActivityEntry> {
+        let framework = self
+            .activity
+            .ok_or(PortableError::Entry("Activity type missing"))?;
+        let owner = self
+            .unit
+            .classes
+            .iter()
+            .find(|c| {
+                c.flags & PUBLIC != 0
+                    && c.flags & ABSTRACT == 0
+                    && self.ty(c.type_id) == class
+                    && self.is_subtype(c.type_id, framework)
+            })
+            .ok_or(PortableError::Entry(
+                "public owned Activity subclass not found",
+            ))?;
+        let ctor = self
+            .find_member(
+                owner.type_id,
+                &activity_signature(owner.type_id, "<init>", 0, false, PortableReturn::Void),
+                false,
+            )
+            .filter(|id| {
+                self.member(*id).is_some_and(|m| {
+                    m.flags & PUBLIC != 0 && m.kind == PortableMethodKind::Constructor
+                })
+            })
+            .ok_or(PortableError::Entry("public Activity constructor missing"))?;
+        let on_create = self
+            .find_member(
+                owner.type_id,
+                &activity_signature(owner.type_id, "onCreate", 1, true, PortableReturn::Void),
+                true,
+            )
+            .filter(|id| {
+                self.member(*id).is_some_and(|m| {
+                    m.flags & (PUBLIC | PROTECTED) != 0 && m.kind == PortableMethodKind::Virtual
+                })
+            })
+            .ok_or(PortableError::Entry(
+                "owned Activity.onCreate(Bundle)V missing",
+            ))?;
+        Ok(ActivityEntry {
+            class: owner.type_id,
+            constructor: ctor,
+            on_create,
+        })
+    }
+
+    fn cold_activity(&self, entry: ActivityEntry, run: &mut Execution<'_>) -> Result<Value> {
+        let instance = run.new_object(entry.class)?;
+        let object = instance.reference()?;
+        run.objects[object].status = Status::Constructing;
+        self.execute(entry.constructor, &[instance], run, 1)?;
+        run.objects[object].status = Status::Ready;
+        run.lifecycle = Some(object);
+        self.execute(entry.on_create, &[instance, Value::Null], run, 1)?;
+        if !run.activity_super_created {
+            return Err(Runtime(
+                "onCreate omitted the real modeled Activity super call",
+            ));
+        }
+        run.lifecycle = None;
+        Ok(instance)
+    }
+
+    /// Modeled cold launch. The wrapper independently authenticates the APK.
+    pub fn run_activity(&self, class: &str, report: &str, fuel: u64) -> Result<PortableRun> {
+        let entry = self.identify_activity(class)?;
+        let report = self
+            .find_member(
+                entry.class,
+                &activity_signature(entry.class, report, 0, false, PortableReturn::Int),
+                true,
+            )
+            .filter(|id| {
+                self.member(*id)
+                    .is_some_and(|m| m.flags & PUBLIC != 0 && m.kind == PortableMethodKind::Virtual)
+            })
+            .ok_or(PortableError::Entry("public instance report()I missing"))?;
+
+        let mut run = Execution::new(fuel);
+        let instance = self.cold_activity(entry, &mut run)?;
+        let value = self
+            .execute(report, &[instance], &mut run, 1)?
+            .ok_or(Runtime("activity report returned void"))?
+            .int()?;
+        Ok(PortableRun {
+            value,
+            steps: run.limit - run.left,
+            trace: run.trace,
+        })
+    }
+
+    /// Publish only text written by guest bytecode into the final attached
+    /// modeled TextView after complete return from the real onCreate body.
+    pub fn run_text_activity(
+        &self,
+        class: &str,
+        resource_table: Option<&[u8]>,
+        fuel: u64,
+    ) -> Result<PortableTextRun> {
+        let entry = self.identify_activity(class)?;
+        let mut run = Execution::new(fuel);
+        run.text = Some(TextScene::new(resource_table, false));
+        let owner = self.cold_activity(entry, &mut run)?.reference()?;
+        let text = run
+            .text
+            .take()
+            .ok_or(Runtime("missing modeled text scene"))?;
+        let view_id = text
+            .attached
+            .ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let view = text
+            .views
+            .into_iter()
+            .nth(view_id)
+            .filter(|v| v.context == Some(owner))
+            .ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let text = view
+            .text
+            .ok_or(PortableError::Text(PortableTextError::MissingText))?;
+        Ok(PortableTextRun {
+            text,
+            steps: run.limit - run.left,
+            trace: run.trace,
+        })
+    }
+
+    /// Start one independent modeled Activity with an attached Button. No
+    /// native window, Android Looper, or capability is shared with another launch.
+    pub fn start_input_activity<'a>(
+        &'a self,
+        class: &str,
+        resource_table: Option<&'a [u8]>,
+        fuel: u64,
+    ) -> Result<PortableInputSession<'a>> {
+        let entry = self.identify_activity(class)?;
+        let mut run = Execution::new(fuel);
+        run.text = Some(TextScene::new(resource_table, true));
+        let activity = self.cold_activity(entry, &mut run)?.reference()?;
+        let (view, label) = self.input_view(&run, activity)?;
+        let frame = checked_input_frame(label.text.as_deref())?;
+        let session = NEXT_INPUT_SESSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Input(PortableInputError::SessionLimit))?;
+        let start_steps = run.limit - run.left;
+        let start_trace = std::mem::take(&mut run.trace);
+        Ok(PortableInputSession {
+            program: self,
+            run,
+            activity,
+            frame,
+            start_steps,
+            start_trace,
+            handle: Some(PortableViewHandle {
+                session,
+                generation: 1,
+                view,
+            }),
+        })
+    }
+
+    fn input_view<'b>(
+        &self,
+        run: &'b Execution<'_>,
+        activity: usize,
+    ) -> Result<(usize, &'b TextView)> {
+        let scene = run
+            .text
+            .as_ref()
+            .filter(|s| s.allow_input)
+            .ok_or(Input(PortableInputError::Closed))?;
+        let id = scene
+            .attached
+            .ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let v = scene
+            .views
+            .get(id)
+            .ok_or(Input(PortableInputError::NotClickable))?;
+        if v.context != Some(activity) || self.ty(v.type_id) != BUTTON {
+            return Err(Input(PortableInputError::NotClickable));
+        }
+        Ok((id, v))
+    }
+
+    /// Entry is exactly public static (I)I on the named owned public class.
+    pub fn run(&self, class: &str, method: &str, input: i32, fuel: u64) -> Result<PortableRun> {
+        let owner = self
+            .unit
+            .classes
+            .iter()
+            .find(|c| c.flags & PUBLIC != 0 && self.ty(c.type_id) == class)
+            .ok_or(PortableError::Entry("public owned class not found"))?;
+        let id = owner
+            .members
+            .iter()
+            .find(|m| {
+                let r = self.reference(m.id);
+                m.flags & PUBLIC != 0
+                    && m.kind == PortableMethodKind::Static
+                    && r.name == method
+                    && r.params == 1
+                    && r.param_kind == PortableParamKind::Ints
+                    && !r.bundle_param
+                    && r.returns == PortableReturn::Int
+            })
+            .map(|m| m.id)
+            .ok_or(PortableError::Entry("public static (I)I method not found"))?;
+        let mut run = Execution::new(fuel);
+        let value = self
+            .execute(id, &[Value::Int(input)], &mut run, 1)?
+            .ok_or(Runtime("entry returned void"))?
+            .int()?;
+        Ok(PortableRun {
+            value,
+            steps: run.limit - run.left,
+            trace: run.trace,
+        })
+    }
+}
+
+fn visibility(flags: u32) -> u8 {
+    if flags & PUBLIC != 0 {
+        3
+    } else if flags & PROTECTED != 0 {
+        2
+    } else if flags & PRIVATE != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PortableDecodeError {
+    pub pc: usize,
+    pub opcode: u8,
+    pub reason: UnsupportedReason,
+}
+
+fn compile_body(
+    name: MethodName,
+    body: &PortableMethod,
+    method_count: usize,
+) -> std::result::Result<Body, UnsupportedOp> {
+    let code = &body.body.code;
+    let pin = |fault: PortableDecodeError| UnsupportedOp {
+        method: name.clone(),
+        pc: fault.pc,
+        opcode: fault.opcode,
+        reason: fault.reason,
+    };
+    let method = decode_portable_body(body.body.registers, code).map_err(&pin)?;
+    for ins in method.instructions() {
+        if let Op::Invoke { method, args, .. } = ins.op
+            && (usize::from(method.0) >= method_count || args.len() > usize::from(body.outgoing))
+        {
+            return Err(pin(PortableDecodeError {
+                pc: ins.pc,
+                opcode: code[ins.pc] as u8,
+                reason: UnsupportedReason::Signature,
+            }));
+        }
+    }
+    Ok(Body { method })
+}
+
+/// Only establish valid instruction boundaries and operands. For the local
+/// lit-multiply normalization the opcode in the original code is authoritative;
+/// linking may replace symbol operand words but must never replace opcodes.
+pub(crate) fn decode_portable_body(
+    registers: u16,
+    code: &[u16],
+) -> std::result::Result<DecodedMethod, PortableDecodeError> {
+    let mut normalized = code.to_vec();
+    let mut pc = 0;
+    let op_error = |pc, reason| PortableDecodeError {
+        pc,
+        opcode: code.get(pc).copied().unwrap_or(0) as u8,
+        reason,
+    };
+    while let Some(&word) = code.get(pc) {
+        let op = word as u8;
+        let width = match op {
+            0x00 | 0x01 | 0x07 | 0x0a | 0x0c | 0x0e | 0x0f | 0x12 | 0x28 | 0xb0..=0xb2 => 1,
+            0x02
+            | 0x08
+            | 0x13
+            | 0x15
+            | 0x1a
+            | 0x22
+            | 0x29
+            | 0x32..=0x3d
+            | 0x52
+            | 0x54
+            | 0x59
+            | 0x5b
+            | 0x90..=0x92
+            | 0xd0
+            | 0xd2
+            | 0xd8
+            | 0xda => 2,
+            0x03 | 0x09 | 0x14 | 0x1b | 0x2a | 0x6e..=0x71 | 0x74..=0x77 => 3,
+            _ => return Err(op_error(pc, UnsupportedReason::Opcode)),
+        };
+        if pc + width > code.len() {
+            return Err(op_error(
+                pc,
+                UnsupportedReason::InvalidBytecode(DecodeError::Truncated { pc }),
+            ));
+        }
+        if matches!(op, 0xd2 | 0xda) {
+            // Mul and add-literal share the same operand widths; only the
+            // actual instruction identity is held separately from this decoder.
+            normalized[pc] = (word & 0xff00) | u16::from(op - 2);
+        }
+        pc += width;
+    }
+    dex_decode::decode(registers, &normalized).map_err(|error| {
+        let pc = match error {
+            DecodeError::Unsupported { pc, .. }
+            | DecodeError::Truncated { pc }
+            | DecodeError::BadRegister { pc, .. }
+            | DecodeError::Malformed { pc }
+            | DecodeError::MissingInvoke { pc }
+            | DecodeError::BadBranch { pc, .. }
+            | DecodeError::BranchIntoResult { pc, .. } => pc,
+            _ => 0,
+        };
+        op_error(pc, UnsupportedReason::InvalidBytecode(error))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Empty,
+    // DEX literal zero may initialize either a reference or integer.
+    Zero,
+    Int(i32),
+    Null,
+    Ref(usize),
+    TextView(usize),
+    LiteralString(u32),
+    ResolvedString(usize),
+}
+impl Value {
+    fn int(self) -> Result<i32> {
+        match self {
+            Self::Int(n) => Ok(n),
+            Self::Zero => Ok(0),
+            _ => Err(Runtime("expected initialized i32")),
+        }
+    }
+    fn object_value(self) -> Result<Self> {
+        match self {
+            Self::Null | Self::Zero => Ok(Self::Null),
+            Self::Ref(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+                Ok(self)
+            }
+            _ => Err(Runtime("expected initialized reference or null")),
+        }
+    }
+    fn is_zero(self) -> Result<bool> {
+        match self {
+            Self::Null | Self::Zero => Ok(true),
+            Self::Ref(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+                Ok(false)
+            }
+            _ => Ok(self.int()? == 0),
+        }
+    }
+    fn equals(self, other: Self) -> Result<bool> {
+        if matches!(
+            self,
+            Self::Ref(_)
+                | Self::Null
+                | Self::TextView(_)
+                | Self::LiteralString(_)
+                | Self::ResolvedString(_)
+        ) || matches!(
+            other,
+            Self::Ref(_)
+                | Self::Null
+                | Self::TextView(_)
+                | Self::LiteralString(_)
+                | Self::ResolvedString(_)
+        ) {
+            Ok(self.object_value()? == other.object_value()?)
+        } else {
+            Ok(self.int()? == other.int()?)
+        }
+    }
+    fn reference(self) -> Result<usize> {
+        if let Self::Ref(id) = self {
+            Ok(id)
+        } else {
+            Err(Runtime("expected owned object reference"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Fresh,
+    Constructing,
+    Ready,
+}
+#[derive(Clone)]
+struct Object {
+    class: u16,
+    status: Status,
+    fields: BTreeMap<u16, Value>,
+}
+
+#[derive(Clone)]
+struct Execution<'a> {
+    limit: u64,
+    left: u64,
+    objects: Vec<Object>,
+    lifecycle: Option<usize>,
+    click_activity: Option<usize>,
+    activity_super_created: bool,
+    text: Option<TextScene<'a>>,
+    trace: Vec<DispatchTrace>,
+}
+impl Execution<'_> {
+    fn new(fuel: u64) -> Self {
+        let limit = fuel.min(MAX_FUEL);
+        Self {
+            limit,
+            left: limit,
+            objects: Vec::new(),
+            lifecycle: None,
+            click_activity: None,
+            activity_super_created: false,
+            text: None,
+            trace: Vec::new(),
+        }
+    }
+    fn text_activity(&self) -> Option<usize> {
+        self.lifecycle.or(self.click_activity)
+    }
+    fn new_object(&mut self, class: u16) -> Result<Value> {
+        if self.objects.len() + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = Value::Ref(self.objects.len());
+        self.objects.push(Object {
+            class,
+            status: Status::Fresh,
+            fields: BTreeMap::new(),
+        });
+        Ok(id)
+    }
+    fn object(&self, id: usize) -> Result<&Object> {
+        self.objects.get(id).ok_or(Runtime("missing owned object"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    method: u16,
+    pc: usize,
+    opcode: u8,
+}
+
+struct Constructor {
+    object: usize,
+    super_done: bool,
+}
+
+#[derive(Clone, Default)]
+struct TextView {
+    type_id: u16,
+    context: Option<usize>,
+    listener: Option<usize>,
+    text: Option<String>,
+}
+
+#[derive(Clone)]
+struct TextScene<'a> {
+    resources: Option<&'a [u8]>,
+    allow_input: bool,
+    views: Vec<TextView>,
+    attached: Option<usize>,
+    strings: Vec<String>,
+}
+
+impl<'a> TextScene<'a> {
+    fn new(resources: Option<&'a [u8]>, allow_input: bool) -> Self {
+        Self {
+            resources,
+            allow_input,
+            views: Vec::new(),
+            attached: None,
+            strings: Vec::new(),
+        }
+    }
+}
+
+/// A persistent, text-only Activity. Each click has a new bounded guest fuel
+/// counter; the Activity's heap is retained but updated only on full success.
+pub struct PortableInputSession<'a> {
+    program: &'a PortableProgram,
+    run: Execution<'a>,
+    activity: usize,
+    handle: Option<PortableViewHandle>,
+    frame: String,
+    start_steps: u64,
+    start_trace: Vec<DispatchTrace>,
+}
+
+impl PortableInputSession<'_> {
+    pub fn handle(&self) -> Option<PortableViewHandle> {
+        self.handle
+    }
+    pub fn frame(&self) -> &str {
+        &self.frame
+    }
+    pub fn start_steps(&self) -> u64 {
+        self.start_steps
+    }
+    pub fn start_trace(&self) -> &[DispatchTrace] {
+        &self.start_trace
+    }
+
+    pub fn click(&mut self, handle: PortableViewHandle, fuel: u64) -> Result<PortableTextRun> {
+        let live = self.handle.ok_or(Input(PortableInputError::Closed))?;
+        if live != handle {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let (id, v) = self.program.input_view(&self.run, self.activity)?;
+        if id != handle.view {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let listener = v.listener.ok_or(Input(PortableInputError::NoListener))?;
+        let target = self.run.object(listener)?;
+        if target.status != Status::Ready {
+            return Err(Input(PortableInputError::InvalidListener));
+        }
+        let callback = self.program.listener_method(target.class)?;
+        let mut candidate = self.run.clone();
+        candidate.limit = fuel.min(MAX_FUEL);
+        candidate.left = candidate.limit;
+        candidate.trace.clear();
+        candidate.click_activity = Some(self.activity);
+        if let Some(scene) = &mut candidate.text {
+            // No guest register survives this method and typed strings cannot
+            // enter fields. Retain view text, not old scratch string handles.
+            scene.strings.clear();
+        }
+        self.program.execute(
+            callback,
+            &[Value::Ref(listener), Value::TextView(id)],
+            &mut candidate,
+            1,
+        )?;
+        candidate.click_activity = None;
+        let (attached, view) = self.program.input_view(&candidate, self.activity)?;
+        if attached != id || view.listener != Some(listener) {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let text = checked_input_frame(view.text.as_deref())?;
+        let steps = candidate.limit - candidate.left;
+        let trace = std::mem::take(&mut candidate.trace);
+        self.run = candidate;
+        self.frame = text.clone();
+        Ok(PortableTextRun { text, steps, trace })
+    }
+
+    /// Revoke the session handle and discard modeled objects. The last frame
+    /// remains only as a previously committed immutable snapshot.
+    pub fn close(&mut self) {
+        self.handle = None;
+        self.run.objects.clear();
+        self.run.text = None;
+    }
+}
+
+fn checked_input_frame(text: Option<&str>) -> Result<String> {
+    let text = text.ok_or(PortableError::Text(PortableTextError::MissingText))?;
+    // Same shared validation and exact constant as the streaming wrapper.
+    // No callback/field mutation commits if this candidate won't render.
+    crate::text_frame::render_text_frame(INPUT_FRAME_TITLE, text)
+        .map_err(|_| Input(PortableInputError::FrameRejected))?;
+    Ok(text.to_owned())
+}
+
+fn validate_text(value: &str) -> Result<()> {
+    if value.len() > MAX_TEXT_BYTES {
+        return Err(PortableError::Text(PortableTextError::TextLimit));
+    }
+    if !value.chars().all(|c| {
+        matches!(c, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}'
+        | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+    }) {
+        return Err(PortableError::Text(PortableTextError::InvalidText));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextCall {
+    Construct,
+    SetText,
+    Attach,
+    GetString,
+    SetListener,
+}
+
+struct ActivityEntry {
+    class: u16,
+    constructor: u16,
+    on_create: u16,
+}
+
+fn activity_signature(
+    owner: u16,
+    name: &str,
+    params: u8,
+    bundle_param: bool,
+    returns: PortableReturn,
+) -> PortableMethodRef {
+    PortableMethodRef {
+        owner,
+        name: name.into(),
+        params,
+        bundle_param,
+        returns,
+        param_kind: if bundle_param {
+            PortableParamKind::Bundle
+        } else {
+            PortableParamKind::Ints
+        },
+    }
+}
+
+struct FieldAccess {
+    id: u16,
+    owner: u16,
+    type_id: u16,
+    flags: u32,
+    object: usize,
+}
+
+fn object_initialized(object: &Object, id: usize, ctor: Option<&Constructor>) -> bool {
+    object.status == Status::Ready
+        || (object.status == Status::Constructing
+            && ctor.is_some_and(|c| c.object == id && c.super_done))
+}
+
+impl PortableProgram {
+    fn field_access(
+        &self,
+        site: Site,
+        field_id: u16,
+        kind: ValueKind,
+        target: Value,
+        ctor: Option<&Constructor>,
+        run: &Execution<'_>,
+    ) -> Result<FieldAccess> {
+        let symbol = self
+            .unit
+            .fields
+            .get(usize::from(field_id))
+            .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        let target_id = target.reference()?;
+        let object = run.object(target_id)?;
+        if !object_initialized(object, target_id, ctor)
+            || !self.is_subtype(object.class, symbol.owner)
+        {
+            return Err(Runtime("field receiver is uninitialized or not assignable"));
+        }
+        let caller = self.reference(site.method).owner;
+        let symbolic_class = self
+            .class(symbol.owner)
+            .ok_or(Runtime("external field owner unsupported"))?;
+        if symbolic_class.flags & PUBLIC == 0 && !self.same_package(caller, symbol.owner) {
+            return Err(Runtime("field reference owner is not accessible"));
+        }
+        if (self.ty(symbol.type_id) == "I") != (kind == ValueKind::Scalar) {
+            return Err(Runtime("field opcode does not match its exact descriptor"));
+        }
+        let mut owner = symbol.owner;
+        while let Some(c) = self.class(owner) {
+            // The declaring slot is unique even when a subclass shadows it
+            // with another field of identical spelling and descriptor.
+            if let Some(f) = c.fields.iter().find(|f| {
+                let r = &self.unit.fields[usize::from(f.id)];
+                symbol.name == r.name && symbol.type_id == r.type_id
+            }) {
+                let flags = self.field_flags[usize::from(f.id)]
+                    .ok_or(Runtime("field has no declaration"))?;
+                let allowed = flags & PUBLIC != 0
+                    || caller == owner
+                    || (flags & PRIVATE == 0
+                        && (self.same_package(caller, owner)
+                            || (flags & PROTECTED != 0
+                                && self.is_subtype(caller, owner)
+                                && self.is_subtype(object.class, caller))));
+                if !allowed {
+                    return Err(Runtime("instance field is not accessible"));
+                }
+                return Ok(FieldAccess {
+                    id: f.id,
+                    owner,
+                    type_id: symbol.type_id,
+                    flags,
+                    object: target_id,
+                });
+            }
+            owner = c.super_type;
+        }
+        Err(Runtime("unresolved instance field declaration"))
+    }
+
+    fn unsupported(&self, site: Site, reason: UnsupportedReason) -> PortableError {
+        PortableError::Unsupported(UnsupportedOp {
+            method: self.name(site.method),
+            pc: site.pc,
+            opcode: site.opcode,
+            reason,
+        })
+    }
+
+    fn execute(
+        &self,
+        id: u16,
+        incoming: &[Value],
+        run: &mut Execution<'_>,
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        if depth > MAX_DEPTH {
+            return Err(Runtime("call depth exhausted"));
+        }
+        let def = self
+            .member(id)
+            .ok_or(Runtime("selected method has no body"))?;
+        let body = self.bodies[usize::from(id)]
+            .as_ref()
+            .ok_or(Runtime("compiled method absent"))?
+            .as_ref()
+            .map_err(|e| PortableError::Unsupported(e.clone()))?;
+        let r = self.reference(id);
+        if incoming.len() != usize::from(def.body.incoming) {
+            return Err(Runtime("incoming frame does not match method prototype"));
+        }
+        let mut regs = vec![Value::Empty; usize::from(body.method.registers())];
+        let first = regs.len() - incoming.len();
+        regs[first..].copy_from_slice(incoming);
+        let mut ctor = if def.kind == PortableMethodKind::Constructor {
+            let object = incoming[0].reference()?;
+            let entry = run.object(object)?;
+            if entry.status != Status::Constructing || !self.is_subtype(entry.class, r.owner) {
+                return Err(Runtime("constructor has wrong receiver or state"));
+            }
+            Some(Constructor {
+                object,
+                super_done: false,
+            })
+        } else {
+            None
+        };
+        let mut pc = 0;
+        let mut pending = None;
+        loop {
+            let ins = body
+                .method
+                .instruction_at(pc)
+                .ok_or(Runtime("execution left method body"))?;
+            run.left = run.left.checked_sub(1).ok_or_else(|| PortableError::Fuel {
+                method: self.name(id),
+                pc,
+            })?;
+            let site = Site {
+                method: id,
+                pc,
+                opcode: def.body.code[pc] as u8,
+            };
+            pc = ins.next_pc;
+            let result = pending.take();
+            match ins.op {
+                Op::Nop => {}
+                Op::Const { dst, value } => {
+                    regs[idx(dst)] = if value == 0 {
+                        Value::Zero
+                    } else {
+                        Value::Int(value)
+                    }
+                }
+                Op::ConstString { dst, string } => {
+                    if run.text_activity().is_none() || run.text.is_none() {
+                        return Err(Runtime(
+                            "const-string only supported in modeled text lifecycle",
+                        ));
+                    }
+                    let val = self
+                        .unit
+                        .strings
+                        .get(string.0 as usize)
+                        .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+                    validate_text(val)?;
+                    regs[idx(dst)] = Value::LiteralString(string.0);
+                }
+                Op::Move { kind, dst, src } => {
+                    let v = regs[idx(src)];
+                    regs[idx(dst)] = match kind {
+                        ValueKind::Object => v.object_value()?,
+                        ValueKind::Scalar => Value::Int(v.int()?),
+                    };
+                }
+                Op::NewInstance { dst, ty } => {
+                    if let Some(ty_name) = self.unit.types.get(usize::from(ty.0))
+                        && matches!(ty_name.as_str(), TEXT_VIEW | BUTTON)
+                    {
+                        let scene = run
+                            .text
+                            .as_mut()
+                            .filter(|scene| {
+                                run.lifecycle.is_some() && (ty_name != BUTTON || scene.allow_input)
+                            })
+                            .ok_or(Runtime(
+                                "SDK view allocation requires the modeled Activity startup",
+                            ))?;
+                        if run.objects.len().saturating_add(scene.views.len()) >= MAX_OBJECTS {
+                            return Err(PortableError::Text(PortableTextError::ViewLimit));
+                        }
+                        regs[idx(dst)] = Value::TextView(scene.views.len());
+                        scene.views.push(TextView {
+                            type_id: ty.0,
+                            ..TextView::default()
+                        });
+                        continue;
+                    }
+                    let class = self.class(ty.0).ok_or_else(|| {
+                        self.unsupported(
+                            site,
+                            UnsupportedReason::ExternalType(
+                                self.unit
+                                    .types
+                                    .get(usize::from(ty.0))
+                                    .cloned()
+                                    .unwrap_or_else(|| "invalid type ID".into()),
+                            ),
+                        )
+                    })?;
+                    if class.flags & ABSTRACT != 0
+                        || (class.flags & PUBLIC == 0 && !self.same_package(r.owner, ty.0))
+                    {
+                        return Err(Runtime("allocation class is abstract or inaccessible"));
+                    }
+                    regs[idx(dst)] = run.new_object(ty.0)?;
+                }
+                Op::GetField {
+                    kind,
+                    dst,
+                    object,
+                    field,
+                } => {
+                    let access = self.field_access(
+                        site,
+                        field.0,
+                        kind,
+                        regs[idx(object)],
+                        ctor.as_ref(),
+                        run,
+                    )?;
+                    let value = run
+                        .object(access.object)?
+                        .fields
+                        .get(&access.id)
+                        .copied()
+                        .unwrap_or(if kind == ValueKind::Scalar {
+                            Value::Int(0)
+                        } else {
+                            Value::Null
+                        });
+                    regs[idx(dst)] = value;
+                }
+                Op::PutField {
+                    kind,
+                    src,
+                    object,
+                    field,
+                } => {
+                    let access = self.field_access(
+                        site,
+                        field.0,
+                        kind,
+                        regs[idx(object)],
+                        ctor.as_ref(),
+                        run,
+                    )?;
+                    if access.flags & FINAL != 0
+                        && !(r.owner == access.owner
+                            && ctor
+                                .as_ref()
+                                .is_some_and(|c| c.object == access.object && c.super_done))
+                    {
+                        return Err(Runtime(
+                            "final field write outside its declaring constructor",
+                        ));
+                    }
+                    let v = regs[idx(src)];
+                    let value = if kind == ValueKind::Scalar {
+                        Value::Int(v.int()?)
+                    } else {
+                        let value = v.object_value()?;
+                        match value {
+                            Value::Ref(id) => {
+                                let object = run.object(id)?;
+                                if !object_initialized(object, id, ctor.as_ref())
+                                    || !self.is_subtype(object.class, access.type_id)
+                                {
+                                    return Err(Runtime(
+                                        "field value is uninitialized or not assignable",
+                                    ));
+                                }
+                            }
+                            Value::TextView(id) => {
+                                let v = run
+                                    .text
+                                    .as_ref()
+                                    .and_then(|s| s.views.get(id))
+                                    .ok_or(Runtime("field value is not a live SDK view"))?;
+                                if v.context != run.text_activity()
+                                    || v.context.is_none()
+                                    || !self.view_assignable(v.type_id, access.type_id)
+                                {
+                                    return Err(Runtime(
+                                        "field value is uninitialized or not assignable",
+                                    ));
+                                }
+                            }
+                            Value::Null => {}
+                            _ => {
+                                return Err(Runtime(
+                                    "framework references cannot enter owned instance fields",
+                                ));
+                            }
+                        }
+                        value
+                    };
+                    run.objects[access.object].fields.insert(access.id, value);
+                }
+                Op::Math {
+                    kind,
+                    dst,
+                    left,
+                    right,
+                } => {
+                    let a = regs[idx(left)].int()?;
+                    let b = regs[idx(right)].int()?;
+                    let n = match kind {
+                        Math::Add => a.wrapping_add(b),
+                        Math::Sub => a.wrapping_sub(b),
+                        Math::Mul => a.wrapping_mul(b),
+                    };
+                    regs[idx(dst)] = Value::Int(n);
+                }
+                Op::AddLiteral { dst, src, value } => {
+                    let n = regs[idx(src)].int()?;
+                    regs[idx(dst)] = Value::Int(if matches!(site.opcode, 0xd2 | 0xda) {
+                        n.wrapping_mul(value)
+                    } else {
+                        n.wrapping_add(value)
+                    });
+                }
+                Op::Goto { target } => pc = target,
+                Op::IfZero {
+                    reg,
+                    equals,
+                    target,
+                } => {
+                    if regs[idx(reg)].is_zero()? == equals {
+                        pc = target;
+                    }
+                }
+                Op::IfEqual {
+                    left,
+                    right,
+                    equals,
+                    target,
+                } => {
+                    if regs[idx(left)].equals(regs[idx(right)])? == equals {
+                        pc = target;
+                    }
+                }
+                Op::IfCompare {
+                    kind,
+                    left,
+                    right,
+                    target,
+                } => {
+                    let a = regs[idx(left)].int()?;
+                    let b = right.map_or(Ok(0), |r| regs[idx(r)].int())?;
+                    if match kind {
+                        Compare::Lt => a < b,
+                        Compare::Le => a <= b,
+                        Compare::Gt => a > b,
+                        Compare::Ge => a >= b,
+                    } {
+                        pc = target;
+                    }
+                }
+                Op::Invoke { kind, method, args } => {
+                    let a = call_args(&regs, args)?;
+                    pending = self.invoke(
+                        site,
+                        kind,
+                        method.0,
+                        &a[..args.len()],
+                        &mut ctor,
+                        run,
+                        depth,
+                    )?;
+                }
+                Op::MoveResult {
+                    kind: ValueKind::Scalar,
+                    dst,
+                } => {
+                    regs[idx(dst)] = Value::Int(
+                        result
+                            .ok_or(Runtime("missing immediately pending i32 result"))?
+                            .int()?,
+                    );
+                }
+                Op::MoveResult {
+                    kind: ValueKind::Object,
+                    dst,
+                } => {
+                    let val = result.ok_or(Runtime("missing immediately pending string result"))?;
+                    if !matches!(val, Value::ResolvedString(_)) {
+                        return Err(Runtime("move-result-object received a non-string"));
+                    }
+                    regs[idx(dst)] = val;
+                }
+                Op::Return {
+                    kind: ValueKind::Scalar,
+                    src,
+                } if r.returns == PortableReturn::Int && ctor.is_none() => {
+                    return Ok(Some(Value::Int(regs[idx(src)].int()?)));
+                }
+                Op::ReturnVoid if r.returns == PortableReturn::Void => {
+                    if ctor.as_ref().is_some_and(|c| !c.super_done) {
+                        return Err(Runtime(
+                            "constructor returned without its actual parent constructor",
+                        ));
+                    }
+                    return Ok(None);
+                }
+                _ => return Err(self.unsupported(site, UnsupportedReason::Signature)),
+            }
+        }
+    }
+
+    fn view_assignable(&self, actual: u16, target: u16) -> bool {
+        matches!(
+            (self.ty(actual), self.ty(target)),
+            (BUTTON, BUTTON | TEXT_VIEW | VIEW) | (TEXT_VIEW, TEXT_VIEW | VIEW)
+        )
+    }
+
+    fn listener_method(&self, mut class: u16) -> Result<u16> {
+        let owner = class;
+        // The declaration must be a true implementation of the exact SDK
+        // interface, not a coincidental same-name method on an arbitrary object.
+        let mut implements = false;
+        while let Some(c) = self.class(class) {
+            if c.interface.is_some_and(|t| self.ty(t) == CLICK_LISTENER) {
+                implements = true;
+                break;
+            }
+            class = c.super_type;
+        }
+        if !implements {
+            return Err(Input(PortableInputError::InvalidListener));
+        }
+        let sig = PortableMethodRef {
+            owner,
+            name: "onClick".into(),
+            params: 1,
+            returns: PortableReturn::Void,
+            param_kind: PortableParamKind::View,
+            bundle_param: false,
+        };
+        self.find_member(owner, &sig, true)
+            .filter(|id| {
+                self.member(*id)
+                    .is_some_and(|m| m.kind == PortableMethodKind::Virtual && m.flags & PUBLIC != 0)
+            })
+            .ok_or(Input(PortableInputError::InvalidListener))
+    }
+
+    fn text_call(&self, r: &PortableMethodRef, kind: InvokeKind) -> Option<TextCall> {
+        if r.params != 1 || r.bundle_param {
+            return None;
+        }
+        let activity_owner = self.activity.is_some_and(|a| self.is_subtype(r.owner, a));
+        let ty = self.ty(r.owner);
+        match (kind, r.name.as_str(), r.param_kind, r.returns) {
+            (InvokeKind::Direct, "<init>", PortableParamKind::Context, PortableReturn::Void)
+                if matches!(ty, TEXT_VIEW | BUTTON) =>
+            {
+                Some(TextCall::Construct)
+            }
+            (
+                InvokeKind::Virtual,
+                "setText",
+                PortableParamKind::CharSequence,
+                PortableReturn::Void,
+            ) if matches!(ty, TEXT_VIEW | BUTTON) => Some(TextCall::SetText),
+            (
+                InvokeKind::Virtual,
+                "setOnClickListener",
+                PortableParamKind::OnClickListener,
+                PortableReturn::Void,
+            ) if matches!(ty, VIEW | TEXT_VIEW | BUTTON) => Some(TextCall::SetListener),
+            (
+                InvokeKind::Virtual,
+                "setContentView",
+                PortableParamKind::View,
+                PortableReturn::Void,
+            ) if activity_owner => Some(TextCall::Attach),
+            (InvokeKind::Virtual, "getString", PortableParamKind::Ints, PortableReturn::String)
+                if activity_owner =>
+            {
+                Some(TextCall::GetString)
+            }
+            _ => None,
+        }
+    }
+
+    fn invoke_text(
+        &self,
+        site: Site,
+        call: TextCall,
+        id: u16,
+        args: &[Value],
+        run: &mut Execution<'_>,
+    ) -> Result<Option<Value>> {
+        let activity = run
+            .text_activity()
+            .ok_or(Runtime("text API outside modeled Activity event"))?;
+        let receiver = run.object(activity)?;
+        if receiver.status != Status::Ready
+            || !self
+                .activity
+                .is_some_and(|a| self.is_subtype(receiver.class, a))
+        {
+            return Err(Runtime("modeled Context is not an initialized Activity"));
+        }
+        let class = receiver.class;
+        let symbol = self.reference(id);
+        if matches!(call, TextCall::Attach | TextCall::GetString)
+            && (!self.is_subtype(class, symbol.owner)
+                || self.find_member(class, symbol, true).is_some())
+        {
+            return Err(Runtime("misbound or overridden modeled Activity method"));
+        }
+        let startup = run.lifecycle.is_some();
+        // Resolve the declared callback before any state mutation. A nullable,
+        // unowned or uninitialized listener is outside this modeled contract.
+        let listener_id = match (call, args) {
+            (TextCall::SetListener, [Value::TextView(_), Value::Ref(listener)]) if startup => {
+                let target = run.object(*listener)?;
+                if target.status != Status::Ready {
+                    return Err(Input(PortableInputError::InvalidListener));
+                }
+                self.listener_method(target.class)?;
+                Some(*listener)
+            }
+            _ => None,
+        };
+
+        let scene = run
+            .text
+            .as_mut()
+            .ok_or(Runtime("text API outside modeled text mode"))?;
+        let mut result = None;
+        let (dispatch, receiver_type) = match (call, args) {
+            (TextCall::Construct, [Value::TextView(view), Value::Ref(context)])
+                if *context == activity && startup =>
+            {
+                let v = scene
+                    .views
+                    .get_mut(*view)
+                    .ok_or(Runtime("missing SDK view"))?;
+                if v.type_id != symbol.owner {
+                    return Err(Runtime(
+                        "constructor owner does not match allocated SDK view",
+                    ));
+                }
+                if v.context.replace(activity).is_some() {
+                    return Err(Runtime("SDK view initialized more than once"));
+                }
+                (DispatchKind::Constructor, v.type_id)
+            }
+            (TextCall::SetText, [Value::TextView(view), string]) => {
+                let value = match string {
+                    Value::LiteralString(i) => self.unit.strings.get(*i as usize),
+                    Value::ResolvedString(i) => scene.strings.get(*i),
+                    _ => None,
+                }
+                .ok_or(Runtime("setText requires a real guest CharSequence"))?;
+                validate_text(value)?;
+                let v = scene
+                    .views
+                    .get_mut(*view)
+                    .ok_or(Runtime("missing SDK view"))?;
+                if v.context != Some(activity) || !self.view_assignable(v.type_id, symbol.owner) {
+                    return Err(Runtime(
+                        "setText requires the initialized, assignable SDK view",
+                    ));
+                }
+                v.text = Some(value.clone());
+                (DispatchKind::Virtual, v.type_id)
+            }
+            (TextCall::SetListener, [Value::TextView(view), _]) if startup && scene.allow_input => {
+                let listener = listener_id.ok_or(Input(PortableInputError::InvalidListener))?;
+                let v = scene
+                    .views
+                    .get_mut(*view)
+                    .ok_or(Input(PortableInputError::NotClickable))?;
+                if v.context != Some(activity)
+                    || self.ty(v.type_id) != BUTTON
+                    || !self.view_assignable(v.type_id, symbol.owner)
+                    || v.listener.is_some()
+                {
+                    return Err(Input(PortableInputError::NotClickable));
+                }
+                v.listener = Some(listener);
+                (DispatchKind::Virtual, v.type_id)
+            }
+            (TextCall::Attach, [Value::Ref(context), Value::TextView(view)])
+                if startup && *context == activity =>
+            {
+                if !scene
+                    .views
+                    .get(*view)
+                    .is_some_and(|v| v.context == Some(activity))
+                {
+                    return Err(Runtime("setContentView requires the initialized SDK view"));
+                }
+                scene.attached = Some(*view);
+                (DispatchKind::Virtual, class)
+            }
+            (TextCall::GetString, [Value::Ref(context), number]) if *context == activity => {
+                let res_id = number.int()? as u32;
+                let table = scene
+                    .resources
+                    .ok_or(PortableError::Text(PortableTextError::MissingResourceTable))?;
+                if scene.strings.len() == MAX_TEXT_VALUES {
+                    return Err(PortableError::Text(PortableTextError::TextLimit));
+                }
+                let value = crate::arsc_label::resolve_string(table, res_id)
+                    .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(res_id)))?;
+                validate_text(&value)?;
+                result = Some(Value::ResolvedString(scene.strings.len()));
+                scene.strings.push(value);
+                (DispatchKind::Virtual, class)
+            }
+            _ => return Err(Runtime("wrong modeled text receiver or typed arguments")),
+        };
+        self.record(run, site, dispatch, id, id, Some(receiver_type));
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke(
+        &self,
+        site: Site,
+        kind: InvokeKind,
+        id: u16,
+        args: &[Value],
+        caller_ctor: &mut Option<Constructor>,
+        run: &mut Execution<'_>,
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        let reference = self
+            .unit
+            .methods
+            .get(usize::from(id))
+            .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        if let Some(call) = self.text_call(reference, kind) {
+            return self.invoke_text(site, call, id, args, run);
+        }
+        if reference.returns == PortableReturn::String
+            || !matches!(
+                reference.param_kind,
+                PortableParamKind::Ints | PortableParamKind::Bundle
+            )
+        {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let caller = self.reference(site.method).owner;
+        let has_receiver = kind != InvokeKind::Static;
+        if args.len() != usize::from(reference.params) + usize::from(has_receiver) {
+            return Err(Runtime("invoke arity does not match DEX prototype"));
+        }
+        if reference.bundle_param {
+            if args[usize::from(has_receiver)..] != [Value::Null] || kind != InvokeKind::Super {
+                return Err(Runtime(
+                    "Bundle is only the modeled null lifecycle argument",
+                ));
+            }
+        } else {
+            for arg in &args[usize::from(has_receiver)..] {
+                arg.int()?;
+            }
+        }
+        if kind == InvokeKind::Super
+            && reference.bundle_param
+            && reference.name == "onCreate"
+            && reference.returns == PortableReturn::Void
+        {
+            let receiver = args[0].reference()?;
+            let object = run.object(receiver)?;
+            let parent = self
+                .class(caller)
+                .ok_or(Runtime("super call outside owned class"))?
+                .super_type;
+            let caller_ref = self.reference(site.method);
+            if run.lifecycle != Some(receiver)
+                || run.activity_super_created
+                || object.status != Status::Ready
+                || !self.is_subtype(object.class, caller)
+                || !caller_ref.bundle_param
+                || caller_ref.name != "onCreate"
+                || !self.is_subtype(parent, reference.owner)
+            {
+                return Err(Runtime("invalid modeled Activity super call or receiver"));
+            }
+            if let Some(actual) = self.find_member(parent, reference, true) {
+                let def = self
+                    .member(actual)
+                    .ok_or(Runtime("missing owned superclass method"))?;
+                if def.kind != PortableMethodKind::Virtual
+                    || def.flags & (PUBLIC | PROTECTED) == 0
+                    || Some(reference.owner) == self.activity
+                {
+                    return Err(Runtime("invalid owned onCreate superclass dispatch"));
+                }
+                self.accessor(caller, reference.owner, actual, Some(object.class))?;
+                self.record(
+                    run,
+                    site,
+                    DispatchKind::Virtual,
+                    id,
+                    actual,
+                    Some(object.class),
+                );
+                return self.execute(actual, args, run, depth + 1);
+            }
+            if Some(reference.owner) == self.activity {
+                self.record(run, site, DispatchKind::Virtual, id, id, Some(object.class));
+                run.activity_super_created = true;
+                return Ok(None);
+            }
+            return Err(Runtime("unresolved owned onCreate superclass call"));
+        }
+        let owned = self.class(reference.owner).is_some();
+        let root_ctor = (Some(reference.owner) == self.root
+            || Some(reference.owner) == self.activity)
+            && kind == InvokeKind::Direct
+            && reference.name == "<init>"
+            && reference.params == 0
+            && reference.returns == PortableReturn::Void;
+        if !owned && !root_ctor {
+            return Err(self.unsupported(
+                site,
+                UnsupportedReason::ExternalMethod(Box::new(self.name(id))),
+            ));
+        }
+        match kind {
+            InvokeKind::Static => {
+                let actual = self
+                    .find_member(reference.owner, reference, true)
+                    .ok_or(Runtime("unresolved owned static method"))?;
+                if self
+                    .member(actual)
+                    .ok_or(Runtime("missing static target"))?
+                    .kind
+                    != PortableMethodKind::Static
+                {
+                    return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+                }
+                self.accessor(caller, reference.owner, actual, None)?;
+                self.record(run, site, DispatchKind::Static, id, actual, None);
+                self.execute(actual, args, run, depth + 1)
+            }
+            InvokeKind::Virtual => {
+                let object = run.object(args[0].reference()?)?;
+                if object.status != Status::Ready || !self.is_subtype(object.class, reference.owner)
+                {
+                    return Err(Runtime(
+                        "virtual receiver is uninitialized or not assignable",
+                    ));
+                }
+                let class = object.class;
+                let base = self
+                    .find_member(reference.owner, reference, true)
+                    .ok_or(Runtime("unresolved virtual declaration"))?;
+                let base_method = self
+                    .member(base)
+                    .ok_or(Runtime("missing virtual declaration"))?;
+                if base_method.kind != PortableMethodKind::Virtual
+                    || base_method.flags & PRIVATE != 0
+                {
+                    return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+                }
+                self.accessor(caller, reference.owner, base, Some(class))?;
+                let actual = self.virtual_member(class, base)?;
+                self.record(run, site, DispatchKind::Virtual, id, actual, Some(class));
+                self.execute(actual, args, run, depth + 1)
+            }
+            InvokeKind::Direct
+                if reference.name == "<init>" && reference.returns == PortableReturn::Void =>
+            {
+                let obj = args[0].reference()?;
+                let object = run.object(obj)?;
+                let object_class = object.class;
+                let first = object.status == Status::Fresh && object_class == reference.owner;
+                let super_call = object.status == Status::Constructing
+                    && caller_ctor
+                        .as_ref()
+                        .is_some_and(|c| c.object == obj && !c.super_done)
+                    && self
+                        .class(caller)
+                        .is_some_and(|c| c.super_type == reference.owner);
+                if !first && !super_call {
+                    return Err(Runtime(
+                        "constructor receiver is not fresh or the actual superclass chain",
+                    ));
+                }
+                let actual = if root_ctor {
+                    id
+                } else {
+                    let m = self
+                        .find_member(reference.owner, reference, false)
+                        .ok_or(Runtime("unresolved owned constructor"))?;
+                    if self.member(m).ok_or(Runtime("missing constructor"))?.kind
+                        != PortableMethodKind::Constructor
+                    {
+                        return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+                    }
+                    self.accessor(caller, reference.owner, m, Some(object_class))?;
+                    m
+                };
+                self.record(
+                    run,
+                    site,
+                    DispatchKind::Constructor,
+                    id,
+                    actual,
+                    Some(object_class),
+                );
+                if first {
+                    run.objects[obj].status = Status::Constructing;
+                }
+                if !root_ctor {
+                    self.execute(actual, args, run, depth + 1)?;
+                }
+                if first {
+                    run.objects[obj].status = Status::Ready;
+                }
+                if super_call {
+                    let current = caller_ctor
+                        .as_mut()
+                        .ok_or(Runtime("super receiver outside constructor"))?;
+                    current.super_done = true;
+                }
+                Ok(None)
+            }
+            _ => Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
+        }
+    }
+
+    fn record(
+        &self,
+        run: &mut Execution<'_>,
+        site: Site,
+        kind: DispatchKind,
+        declared: u16,
+        selected: u16,
+        receiver: Option<u16>,
+    ) {
+        run.trace.push(DispatchTrace {
+            caller: self.name(site.method),
+            pc: site.pc,
+            kind,
+            declared: self.name(declared),
+            selected: self.name(selected),
+            receiver: receiver.map(|id| self.ty(id).into()),
+        });
+    }
+}
+
+fn idx(r: Register) -> usize {
+    usize::from(r.index())
+}
+fn call_args(regs: &[Value], args: InvokeArgs) -> Result<[Value; 5]> {
+    let mut out = [Value::Empty; 5];
+    for (i, dst) in out.iter_mut().enumerate().take(args.len()) {
+        let r = args
+            .register(i)
+            .ok_or(Runtime("missing argument register"))?;
+        *dst = regs[idx(r)];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALPHA: &str = "Lcom/example/portablealpha/Entry;";
+    const BETA: &str = "Lcom/example/portablebeta/Launch;";
+
+    fn alpha() -> std::borrow::Cow<'static, [u8]> {
+        crate::apk::read_classes_dex(include_bytes!(
+            "../fixtures/portable_dex/portable-alpha-v2.apk"
+        ))
+        .unwrap()
+    }
+    fn beta() -> std::borrow::Cow<'static, [u8]> {
+        crate::apk::read_classes_dex(include_bytes!(
+            "../fixtures/portable_dex/portable-beta-v2.apk"
+        ))
+        .unwrap()
+    }
+    fn patch(unit: &mut PortableDexUnit, id: u16) -> &mut PortableMethod {
+        unit.classes
+            .iter_mut()
+            .flat_map(|c| c.members.iter_mut())
+            .find(|m| m.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn signed_alpha_uses_real_receiver_and_cross_owner_calls() {
+        let vm = PortableProgram::from_dex(&alpha()).unwrap();
+        for (value, expected, selected) in [
+            (-4, -12, "Times"),
+            (4, 11, "Plus"),
+            (i32::MAX, i32::MIN + 6, "Plus"),
+            (i32::MIN, i32::MIN, "Times"),
+        ] {
+            let run = vm.run(ALPHA, "run", value, 128).unwrap();
+            assert_eq!(run.value, expected);
+            assert_eq!(run.steps, if value < 0 { 16 } else { 12 });
+            let virtual_call = run
+                .trace
+                .iter()
+                .find(|t| t.kind == DispatchKind::Virtual)
+                .unwrap();
+            assert_eq!(virtual_call.pc, 13);
+            assert_eq!(
+                virtual_call.declared.class,
+                "Lcom/example/portablealpha/Transform;"
+            );
+            assert_eq!(
+                virtual_call.selected.class,
+                format!("Lcom/example/portablealpha/{selected};")
+            );
+            assert_eq!(
+                virtual_call.receiver.as_deref(),
+                Some(virtual_call.selected.class.as_str())
+            );
+            assert_eq!(
+                run.trace
+                    .iter()
+                    .filter(|t| t.kind == DispatchKind::Constructor)
+                    .count(),
+                3
+            );
+            assert_eq!(
+                run.trace.iter().any(|t| t.kind == DispatchKind::Static),
+                value < 0
+            );
+        }
+        assert!(matches!(
+            vm.run(ALPHA, "run", 4, 0),
+            Err(PortableError::Fuel { pc: 0, .. })
+        ));
+        assert!(matches!(
+            vm.run(ALPHA, "run", 4, 4),
+            Err(PortableError::Fuel { .. })
+        ));
+    }
+
+    #[test]
+    fn signed_beta_uses_inherited_override_then_two_parameter_static_call() {
+        let vm = PortableProgram::from_dex(&beta()).unwrap();
+        for (n, r) in [(4, 19), (2, 7), (-4, 19), (i32::MAX, 9), (i32::MIN, 11)] {
+            let run = vm.run(BETA, "evaluate", n, 128).unwrap();
+            assert_eq!(run.value, r);
+            let virt = run
+                .trace
+                .iter()
+                .find(|t| t.kind == DispatchKind::Virtual)
+                .unwrap();
+            assert_eq!(virt.declared.class, "Lcom/example/portablebeta/Root;");
+            assert_eq!(virt.selected.class, "Lcom/example/portablebeta/Middle;");
+            assert_eq!(
+                virt.receiver.as_deref(),
+                Some("Lcom/example/portablebeta/Tip;")
+            );
+            let stat = run.trace.last().unwrap();
+            assert_eq!(stat.kind, DispatchKind::Static);
+            assert_eq!(
+                stat.selected,
+                MethodName {
+                    class: "Lcom/example/portablebeta/Arithmetic;".into(),
+                    method: "combine".into(),
+                    params: 2,
+                    returns_int: true
+                }
+            );
+            assert_eq!(run.steps, if n < 3 { 21 } else { 20 });
+        }
+    }
+
+    #[test]
+    fn unsupported_external_method_localizes_and_valid_sibling_remains_usable() {
+        let vm = PortableProgram::from_dex(&alpha()).unwrap();
+        assert_eq!(vm.run(ALPHA, "run", 6, 128).unwrap().value, 13);
+        let err = vm.run(ALPHA, "unsupported", -6, 128).unwrap_err();
+        assert_eq!(
+            err,
+            PortableError::Unsupported(UnsupportedOp {
+                method: MethodName {
+                    class: ALPHA.into(),
+                    method: "unsupported".into(),
+                    params: 1,
+                    returns_int: true
+                },
+                pc: 0,
+                opcode: 0x71,
+                reason: UnsupportedReason::ExternalMethod(Box::new(MethodName {
+                    class: "Ljava/lang/Math;".into(),
+                    method: "abs".into(),
+                    params: 1,
+                    returns_int: true
+                }))
+            })
+        );
+    }
+
+    #[test]
+    fn wrong_typed_receiver_arguments_and_constructor_chain_fail_closed() {
+        let unit = dex::read_portable_unit(&alpha()).unwrap();
+        for (id, pc, word) in [(1, 15, 0x0011), (1, 15, 0x0000), (3, 1, 11)] {
+            let mut changed = unit.clone();
+            patch(&mut changed, id).body.code[pc] = word;
+            let vm = PortableProgram::from_unit(changed).unwrap();
+            assert!(matches!(
+                vm.run(ALPHA, "run", 6, 128),
+                Err(PortableError::Runtime(_))
+            ));
+        }
+        let mut changed = unit.clone();
+        patch(&mut changed, 3).body.code = vec![0x000e];
+        let vm = PortableProgram::from_unit(changed).unwrap();
+        assert!(matches!(
+            vm.run(ALPHA, "run", 6, 128),
+            Err(PortableError::Runtime(_))
+        ));
+        let mut changed = unit;
+        patch(&mut changed, 1).body.code[10..13].copy_from_slice(&[0x0029, 0x0003, 0x0000]);
+        let vm = PortableProgram::from_unit(changed).unwrap();
+        assert!(matches!(
+            vm.run(ALPHA, "run", 6, 128),
+            Err(PortableError::Runtime(_))
+        ));
+    }
+
+    #[test]
+    fn object_move_alias_observes_initialized_state_from_actual_constructor() {
+        let mut unit = dex::read_portable_unit(&alpha()).unwrap();
+        let body = &mut patch(&mut unit, 1).body;
+        body.registers = 3;
+        body.code = vec![
+            0x0022, 2, 0x0107, 0x1070, 3, 1, 0x206e, 9, 0x0020, 0x020a, 0x020f,
+        ];
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        assert_eq!(vm.run(ALPHA, "run", 9, 128).unwrap().value, 16);
+    }
+
+    #[test]
+    fn backward_loop_and_recursive_call_have_independent_limits() {
+        let unit = dex::read_portable_unit(&alpha()).unwrap();
+        let mut looping = unit.clone();
+        patch(&mut looping, 1).body.code = vec![0x0128, 0xff28];
+        let vm = PortableProgram::from_unit(looping).unwrap();
+        assert!(matches!(
+            vm.run(ALPHA, "run", 1, 50),
+            Err(PortableError::Fuel { .. })
+        ));
+        let mut recursive = unit;
+        patch(&mut recursive, 2).body.code[1] = 2;
+        let vm = PortableProgram::from_unit(recursive).unwrap();
+        assert!(matches!(
+            vm.run(ALPHA, "unsupported", 1, 4096),
+            Err(PortableError::Runtime("call depth exhausted"))
+        ));
+    }
+
+    #[test]
+    fn widened_virtual_override_can_be_inherited_across_packages() {
+        let mut unit = dex::read_portable_unit(&beta()).unwrap();
+        unit.types[5] = "Lother/Tip;".into();
+        patch(&mut unit, 7).flags = 0; // package-private Root.score
+        let id = unit.methods.len() as u16;
+        unit.methods.push(PortableMethodRef {
+            owner: 5,
+            name: "score".into(),
+            params: 1,
+            bundle_param: false,
+            param_kind: PortableParamKind::Ints,
+            returns: PortableReturn::Int,
+        });
+        unit.classes
+            .iter_mut()
+            .find(|c| c.type_id == 5)
+            .unwrap()
+            .members
+            .push(PortableMethod {
+                id,
+                flags: PUBLIC,
+                kind: PortableMethodKind::Virtual,
+                outgoing: 0,
+                body: dex::LifecycleMethod {
+                    registers: 2,
+                    incoming: 2,
+                    code: vec![0x010f],
+                },
+            });
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        assert_eq!(vm.virtual_member(5, 7).unwrap(), id);
+    }
+
+    #[test]
+    fn malformed_or_unimplemented_bodies_are_reported_only_when_entered() {
+        let mut unit = dex::read_portable_unit(&alpha()).unwrap();
+        patch(&mut unit, 2).body.code = vec![0x001d]; // monitor-enter
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        assert_eq!(vm.run(ALPHA, "run", 0, 128).unwrap().value, 7);
+        let err = vm.run(ALPHA, "unsupported", 0, 128).unwrap_err();
+        let PortableError::Unsupported(s) = err else {
+            panic!("wrong error: {err}")
+        };
+        assert_eq!(
+            (s.method.method.as_str(), s.pc, s.opcode, s.reason),
+            ("unsupported", 0, 0x1d, UnsupportedReason::Opcode)
+        );
+
+        let mut unit = dex::read_portable_unit(&alpha()).unwrap();
+        patch(&mut unit, 1).outgoing = 1; // invokes virtual with two words
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        let err = vm.run(ALPHA, "run", 0, 128).unwrap_err();
+        let PortableError::Unsupported(s) = err else {
+            panic!("wrong error: {err}")
+        };
+        assert_eq!(
+            (s.pc, s.opcode, s.reason),
+            (13, 0x6e, UnsupportedReason::Signature)
+        );
+    }
+
+    const FIELD_ENTRY: &str = "Lcom/example/fieldalpha/Entry;";
+    const LEDGER: &str = "Lcom/example/fieldlifecycle/LedgerScreen;";
+
+    fn field_alpha() -> std::borrow::Cow<'static, [u8]> {
+        crate::apk::read_classes_dex(include_bytes!(
+            "../fixtures/portable_fields/portable-fields-alpha-v2.apk"
+        ))
+        .unwrap()
+    }
+    fn field_activity() -> std::borrow::Cow<'static, [u8]> {
+        crate::apk::read_classes_dex(include_bytes!(
+            "../fixtures/portable_fields/portable-fields-activity-v2.apk"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn two_owned_objects_keep_shadowed_slots_and_default_integers_independent() {
+        let vm = PortableProgram::from_dex(&field_alpha()).unwrap();
+        for n in [-19_i32, 0, 4, i32::MIN, i32::MAX] {
+            let run = vm.run(FIELD_ENTRY, "run", n, 4096).unwrap();
+            assert_eq!(run.value, n.wrapping_mul(25).wrapping_add(6));
+        }
+    }
+
+    #[test]
+    fn activity_uses_same_owned_object_and_fuel_through_guest_entry() {
+        let vm = PortableProgram::from_dex(&field_activity()).unwrap();
+        let result = vm.run_activity(LEDGER, "report", 4096).unwrap();
+        assert_eq!(result.value, 21);
+        assert!(matches!(
+            vm.run_activity(LEDGER, "report", result.steps - 1),
+            Err(PortableError::Fuel { .. })
+        ));
+        assert_eq!(
+            vm.run_activity(LEDGER, "report", result.steps)
+                .unwrap()
+                .value,
+            21
+        );
+        assert!(
+            result
+                .trace
+                .iter()
+                .any(|e| e.selected.class == ACTIVITY && e.selected.method == "<init>")
+        );
+        assert!(
+            result
+                .trace
+                .iter()
+                .any(|e| e.selected.class == ACTIVITY && e.selected.method == "onCreate")
+        );
+        assert!(
+            result
+                .trace
+                .iter()
+                .any(|e| e.selected.class == "Lcom/example/fieldlifecycle/Boost;"
+                    && e.selected.method == "calculate")
+        );
+
+        // The same report body on the actually constructed object before
+        // onCreate sees the default 0, not a prefilled host result.
+        let ty = vm.reference(7).owner;
+        let mut run = Execution::new(128);
+        let receiver = run.new_object(ty).unwrap();
+        let i = receiver.reference().unwrap();
+        run.objects[i].status = Status::Constructing;
+        vm.execute(7, &[receiver], &mut run, 1).unwrap();
+        run.objects[i].status = Status::Ready;
+        assert_eq!(
+            vm.execute(9, &[receiver], &mut run, 1).unwrap(),
+            Some(Value::Int(0))
+        );
+    }
+
+    #[test]
+    fn actual_activity_guest_code_controls_alternate_result_and_null_default() {
+        let unit = dex::read_portable_unit(&field_activity()).unwrap();
+        let mut changed = unit.clone();
+        patch(&mut changed, 8).body.code[0x14] = (-17_i16) as u16;
+        let vm = PortableProgram::from_unit(changed).unwrap();
+        assert_eq!(vm.run_activity(LEDGER, "report", 128).unwrap().value, -31);
+
+        let mut changed = unit;
+        // Retain compiled super + Book ctor, then branch on Book.operation
+        // before storing anything into that reference field. Only null reaches
+        // the assignment; a fabricated nonnull default would report 0.
+        let body = &mut patch(&mut changed, 8).body.code;
+        body.truncate(8);
+        body.extend([0x2054, 0, 0x0038, 3, 0x000e, 0x0013, 77, 0x1059, 2, 0x000e]);
+        let vm = PortableProgram::from_unit(changed).unwrap();
+        assert_eq!(vm.run_activity(LEDGER, "report", 128).unwrap().value, 77);
+    }
+
+    #[test]
+    fn field_kind_owner_type_and_visibility_are_not_interchangeable() {
+        let unit = dex::read_portable_unit(&field_activity()).unwrap();
+        for (pc, word) in [
+            (13, 0x005b),
+            (13, 0x225b),
+            (13, 0x2059),
+            (14, 511),
+            (2, 0x0011),
+        ] {
+            let mut bad = unit.clone();
+            patch(&mut bad, 8).body.code[pc] = word;
+            let vm = PortableProgram::from_unit(bad).unwrap();
+            assert!(
+                vm.run_activity(LEDGER, "report", 128).is_err(),
+                "accepted mutation at {pc}"
+            );
+        }
+        let mut bad = unit.clone();
+        bad.classes
+            .iter_mut()
+            .flat_map(|c| c.fields.iter_mut())
+            .find(|f| f.id == 0)
+            .unwrap()
+            .flags = PRIVATE;
+        let vm = PortableProgram::from_unit(bad).unwrap();
+        assert_eq!(
+            vm.run_activity(LEDGER, "report", 128),
+            Err(Runtime("instance field is not accessible"))
+        );
+
+        let mut bad = unit;
+        patch(&mut bad, 8).body.code[0..3].copy_from_slice(&[0, 0, 0]);
+        let vm = PortableProgram::from_unit(bad).unwrap();
+        assert_eq!(
+            vm.run_activity(LEDGER, "report", 128),
+            Err(Runtime(
+                "onCreate omitted the real modeled Activity super call"
+            ))
+        );
+    }
+
+    #[test]
+    fn constructor_field_writes_require_super_and_final_fields_cannot_be_rewritten() {
+        let unit = dex::read_portable_unit(&field_activity()).unwrap();
+        let change = |mut unit: PortableDexUnit, words| {
+            let body = &mut patch(&mut unit, 2).body;
+            body.registers = 2;
+            body.code = words;
+            unit
+        };
+        let late = vec![0x1070, 10, 1, 0x4012, 0x1059, 1, 0x000e];
+        let early = vec![0x4012, 0x1059, 1, 0x1070, 10, 1, 0x000e];
+        let vm = PortableProgram::from_unit(change(unit.clone(), late.clone())).unwrap();
+        assert_eq!(vm.run_activity(LEDGER, "report", 128).unwrap().value, -1);
+        let vm = PortableProgram::from_unit(change(unit.clone(), early)).unwrap();
+        assert_eq!(
+            vm.run_activity(LEDGER, "report", 128),
+            Err(Runtime("field receiver is uninitialized or not assignable"))
+        );
+        let mut final_field = change(unit, late);
+        final_field
+            .classes
+            .iter_mut()
+            .flat_map(|c| c.fields.iter_mut())
+            .find(|f| f.id == 1)
+            .unwrap()
+            .flags = FINAL;
+        let vm = PortableProgram::from_unit(final_field).unwrap();
+        assert_eq!(
+            vm.run_activity(LEDGER, "report", 128),
+            Err(Runtime(
+                "final field write outside its declaring constructor"
+            ))
+        );
+    }
+
+    const MULTI_REPORT: &str = "Lcom/example/fieldmultidex/ReportScreen;";
+    const MULTI_BOOK: &str = "Lcom/example/fieldmultidex/CounterBook;";
+    const MULTI_BRANCH: &str = "Lcom/example/fieldmultidex/Branch;";
+    const MULTI_TRIPLE: &str = "Lcom/example/fieldmultidex/TripleBranch;";
+    const MULTI_MATH: &str = "Lcom/example/fieldmultidex/RoutingMath;";
+
+    fn split(apk: &[u8]) -> (std::borrow::Cow<'_, [u8]>, std::borrow::Cow<'_, [u8]>) {
+        (
+            crate::apk::read_dex_member(apk, 1).unwrap(),
+            crate::apk::read_dex_member(apk, 2).unwrap(),
+        )
+    }
+
+    #[test]
+    fn signed_multidex_orders_execute_real_cross_unit_activity_and_calls() {
+        let primary =
+            include_bytes!("../fixtures/portable_multidex/portable-multidex-primary-v2.apk");
+        let secondary =
+            include_bytes!("../fixtures/portable_multidex/portable-multidex-secondary-v2.apk");
+        for (apk, launch, model) in [(&primary[..], 1, 2), (&secondary[..], 2, 1)] {
+            let (first, second) = split(apk);
+            let vm = PortableProgram::from_dex_units(&[&first, &second]).unwrap();
+            assert_eq!(vm.class_unit(MULTI_REPORT), Some(launch));
+            assert_eq!(vm.class_unit(MULTI_TRIPLE), Some(launch));
+            for class in [MULTI_BOOK, MULTI_BRANCH, MULTI_MATH] {
+                assert_eq!(vm.class_unit(class), Some(model));
+            }
+            assert_eq!(vm.class_unit(ACTIVITY), None);
+
+            let out = vm.run_activity(MULTI_REPORT, "report", 128).unwrap();
+            assert_eq!(out.value, 59);
+            assert!(out.trace.iter().any(|edge| edge.pc == 25
+                && edge.caller.class == MULTI_REPORT
+                && edge.declared.class == MULTI_BRANCH
+                && edge.selected.class == MULTI_TRIPLE
+                && edge.receiver.as_deref() == Some(MULTI_TRIPLE)));
+            assert!(out.trace.iter().any(|edge| edge.pc == 2
+                && edge.caller.class == MULTI_TRIPLE
+                && edge.selected.class == MULTI_MATH));
+            assert!(matches!(
+                vm.run_activity(MULTI_REPORT, "report", out.steps - 1),
+                Err(PortableError::Fuel { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn multidex_never_uses_a_missing_or_duplicate_definition() {
+        let bad =
+            include_bytes!("../fixtures/portable_multidex/portable-multidex-duplicate-v2.apk");
+        let (first, second) = split(bad);
+        assert!(matches!(
+            PortableProgram::from_dex_units(&[&first, &second]),
+            Err(PortableError::Link(_))
+        ));
+        let primary =
+            include_bytes!("../fixtures/portable_multidex/portable-multidex-primary-v2.apk");
+        let (first, _) = split(primary);
+        assert!(PortableProgram::from_dex_units(&[&first]).is_err());
+        assert!(PortableProgram::from_dex_units(&[]).is_err());
+
+        let legacy = alpha();
+        let vm = PortableProgram::from_dex_units(&[&legacy]).unwrap();
+        assert_eq!(vm.class_unit(ALPHA), Some(1));
+        assert_eq!(vm.run(ALPHA, "run", -4, 128).unwrap().value, -12);
+    }
+
+    const TEXT_LITERAL: &str = "Lcom/example/portableviewliteral/UnicodeScreen;";
+    const TEXT_RESOURCE: &str = "Lcom/example/portableviewresource/ResourceScreen;";
+    const LITERAL_APK: &[u8] =
+        include_bytes!("../fixtures/portable_android_view/portable-view-literal-v2.apk");
+    const NONATTACHED_APK: &[u8] =
+        include_bytes!("../fixtures/portable_android_view/portable-view-nonattached-v2.apk");
+    const RESOURCE_A: &[u8] =
+        include_bytes!("../fixtures/portable_android_view/portable-view-resource-a-v2.apk");
+    const RESOURCE_B: &[u8] =
+        include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
+    const WRONG_RESOURCE: &[u8] =
+        include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    #[test]
+    fn signed_text_actual_activity_and_each_sdk_call_are_executed() {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let vm = PortableProgram::from_dex(&dex).unwrap();
+        let out = vm.run_text_activity(TEXT_LITERAL, None, 9).unwrap();
+        assert_eq!(
+            out.text,
+            "Ch\u{e0}o th\u{1ebf} gi\u{1edb}i \u{2600} <tag>& \"7R\""
+        );
+        assert_eq!(out.steps, 9);
+        let names: Vec<_> = out
+            .trace
+            .iter()
+            .map(|edge| (edge.pc, edge.selected.method.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (0, "<init>"),
+                (0, "onCreate"),
+                (5, "<init>"),
+                (10, "setText"),
+                (13, "setContentView")
+            ]
+        );
+        assert!(matches!(
+            vm.run_text_activity(TEXT_LITERAL, None, 8),
+            Err(PortableError::Fuel { .. })
+        ));
+    }
+
+    #[test]
+    fn resource_selected_by_actual_guest_id_and_typed_move_result() {
+        let dex = crate::apk::read_classes_dex(RESOURCE_A).unwrap();
+        assert_eq!(dex, crate::apk::read_classes_dex(RESOURCE_B).unwrap());
+        let vm = PortableProgram::from_dex(&dex).unwrap();
+        for (apk, expected) in [
+            (RESOURCE_A, "Caf\u{e9} 58 \u{2600} <a>& A"),
+            (RESOURCE_B, "Ch\u{e0}o 73 \u{2602} <b>& B"),
+        ] {
+            let table = crate::apk::read_resource_table(apk).unwrap();
+            let out = vm
+                .run_text_activity(TEXT_RESOURCE, Some(table), 11)
+                .unwrap();
+            assert_eq!(out.text, expected);
+            assert_eq!(out.steps, 11);
+            assert!(
+                out.trace
+                    .iter()
+                    .any(|e| e.pc == 11 && e.selected.method == "getString")
+            );
+        }
+        assert_eq!(
+            vm.run_text_activity(TEXT_RESOURCE, None, 11),
+            Err(PortableError::Text(PortableTextError::MissingResourceTable))
+        );
+        let table = crate::apk::read_resource_table(WRONG_RESOURCE).unwrap();
+        assert_eq!(
+            vm.run_text_activity(TEXT_RESOURCE, Some(table), 11),
+            Err(PortableError::Text(PortableTextError::InvalidResource(
+                0x7f010001
+            )))
+        );
+
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        patch(&mut unit, 6).body.code[14] = 0x000a; // scalar move-result cannot copy String
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        assert!(
+            vm.run_text_activity(
+                TEXT_RESOURCE,
+                Some(crate::apk::read_resource_table(RESOURCE_A).unwrap()),
+                128
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn uninitialized_misbound_detached_or_unset_text_cannot_publish() {
+        let unmounted = crate::apk::read_classes_dex(NONATTACHED_APK).unwrap();
+        let vm = PortableProgram::from_dex(&unmounted).unwrap();
+        assert_eq!(
+            vm.run_text_activity(TEXT_LITERAL, None, 128),
+            Err(PortableError::Text(PortableTextError::MissingAttachment))
+        );
+
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let u = dex::read_portable_unit(&dex).unwrap();
+        for (pc, word) in [
+            (7, 0x0022),
+            (11, 6),
+            (12, 0x0020),
+            (15, 0x0022),
+            (9, 0xffff),
+        ] {
+            let mut u = u.clone();
+            patch(&mut u, 5).body.code[pc] = word;
+            let vm = PortableProgram::from_unit(u).unwrap();
+            assert!(
+                vm.run_text_activity(TEXT_LITERAL, None, 128).is_err(),
+                "accepted mutation at {pc}"
+            );
+        }
+        let mut no_constructor = u.clone();
+        patch(&mut no_constructor, 5).body.code[5..8].fill(0);
+        let vm = PortableProgram::from_unit(no_constructor).unwrap();
+        assert!(vm.run_text_activity(TEXT_LITERAL, None, 128).is_err());
+
+        let mut missing = u;
+        patch(&mut missing, 5).body.code[10..13].fill(0);
+        let vm = PortableProgram::from_unit(missing).unwrap();
+        assert_eq!(
+            vm.run_text_activity(TEXT_LITERAL, None, 128),
+            Err(PortableError::Text(PortableTextError::MissingText))
+        );
+    }
+
+    #[test]
+    fn literal_pool_and_jumbo_provenance_and_xml_limits() {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let mut u = dex::read_portable_unit(&dex).unwrap();
+        patch(&mut u, 5).body.code.splice(8..10, [0x001b, 1, 0]);
+        u.strings[1] = "literal from adjusted pool".into();
+        let vm = PortableProgram::from_unit(u.clone()).unwrap();
+        assert_eq!(
+            vm.run_text_activity(TEXT_LITERAL, None, 128).unwrap().text,
+            "literal from adjusted pool"
+        );
+
+        for (text, err) in [
+            ("nul\0text".into(), PortableTextError::InvalidText),
+            ("h".repeat(MAX_TEXT_BYTES + 1), PortableTextError::TextLimit),
+        ] {
+            let mut u = u.clone();
+            u.strings[1] = text;
+            let vm = PortableProgram::from_unit(u).unwrap();
+            assert_eq!(
+                vm.run_text_activity(TEXT_LITERAL, None, 128),
+                Err(PortableError::Text(err))
+            );
+        }
+    }
+
+    const TAP_SCREEN: &str = "Lcom/example/portablebutton/TapScreen;";
+    const TAP_APK: &[u8] =
+        include_bytes!("../fixtures/portable_button/portable-button-taps-v2.apk");
+    const NO_LISTENER_APK: &[u8] =
+        include_bytes!("../fixtures/portable_button/portable-button-no-listener-v2.apk");
+    const DETACHED_APK: &[u8] =
+        include_bytes!("../fixtures/portable_button/portable-button-detached-v2.apk");
+    const BEFORE: &str = "0 \u{b7} Ch\u{1edd} <tap>&";
+    const FIRST: &str = "1 \u{b7} Ch\u{1ea1}m \u{2600} <one>&";
+    const SECOND: &str = "2 \u{b7} Xong \u{2602} <two>&";
+
+    fn input_program(apk: &[u8]) -> PortableProgram {
+        let dex = crate::apk::read_classes_dex(apk).unwrap();
+        PortableProgram::from_dex(&dex).unwrap()
+    }
+
+    #[test]
+    fn actual_signed_button_callback_uses_persistent_owned_fields() {
+        let vm = input_program(TAP_APK);
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 13).unwrap();
+        assert_eq!(session.start_steps(), 13);
+        assert!(
+            session
+                .start_trace()
+                .iter()
+                .any(|e| e.pc == 0x11 && e.selected.method == "setOnClickListener")
+        );
+        assert_eq!(session.frame(), BEFORE);
+        let h = session.handle().unwrap();
+        for (expected, steps) in [(FIRST, 13), (SECOND, 12), (SECOND, 8)] {
+            let got = session.click(h, steps).unwrap();
+            assert_eq!((got.text.as_str(), got.steps), (expected, steps));
+            assert_eq!(session.frame(), expected);
+            assert_eq!(session.handle(), Some(h));
+            if steps > 8 {
+                assert!(got.trace.iter().any(|e| e.pc == 0x16
+                    && e.caller.method == "onClick"
+                    && e.selected.method == "setText"));
+            } else {
+                assert!(got.trace.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn session_scoping_view_identity_and_close_do_not_forge_input() {
+        let vm = input_program(TAP_APK);
+        let mut one = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let two = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let h = one.handle().unwrap();
+        for bad in [
+            two.handle().unwrap(),
+            PortableViewHandle {
+                view: h.view + 1,
+                ..h
+            },
+            PortableViewHandle {
+                generation: h.generation + 1,
+                ..h
+            },
+        ] {
+            assert_eq!(
+                one.click(bad, 128),
+                Err(Input(PortableInputError::InvalidHandle))
+            );
+            assert_eq!(one.frame(), BEFORE);
+        }
+        assert_eq!(two.frame(), BEFORE);
+        // The registered callback tests the field against the actual host
+        // delivered Button; a distinct null/foreign field cannot match.
+        one.run.objects[one.activity].fields.insert(0, Value::Null);
+        let ignored = one.click(h, 128).unwrap();
+        assert_eq!((ignored.text.as_str(), ignored.steps), (BEFORE, 3));
+        one.close();
+        assert_eq!(one.handle(), None);
+        assert_eq!(one.click(h, 128), Err(Input(PortableInputError::Closed)));
+        assert_eq!(one.frame(), BEFORE);
+    }
+
+    #[test]
+    fn rejected_click_rolls_back_field_and_text_even_after_guest_writes() {
+        let vm = input_program(TAP_APK);
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let h = session.handle().unwrap();
+        assert!(matches!(
+            session.click(h, 12),
+            Err(PortableError::Fuel { .. })
+        ));
+        assert_eq!(session.frame(), BEFORE);
+        assert_eq!(session.click(h, 13).unwrap().text, FIRST);
+
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        unit.strings[1] =
+            "a".repeat(crate::text_frame::MAX_LINE_CHARS * (crate::text_frame::MAX_LINES + 2));
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let h = session.handle().unwrap();
+        for _ in 0..2 {
+            // If iput were not rolled back, the second click would choose and
+            // publish the independent legal SECOND literal.
+            assert_eq!(
+                session.click(h, 128),
+                Err(Input(PortableInputError::FrameRejected))
+            );
+            assert_eq!(session.frame(), BEFORE);
+        }
+    }
+
+    #[test]
+    fn no_listener_and_no_attachment_have_distinct_verified_failures() {
+        let vm = input_program(NO_LISTENER_APK);
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let h = session.handle().unwrap();
+        assert_eq!(session.frame(), BEFORE);
+        assert_eq!(
+            session.click(h, 128),
+            Err(Input(PortableInputError::NoListener))
+        );
+        assert_eq!(session.frame(), BEFORE);
+
+        let vm = input_program(DETACHED_APK);
+        assert!(matches!(
+            vm.start_input_activity(TAP_SCREEN, None, 128),
+            Err(PortableError::Text(PortableTextError::MissingAttachment))
+        ));
+    }
+
+    #[test]
+    fn button_context_field_and_typed_listener_are_not_interchangeable() {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let u = dex::read_portable_unit(&dex).unwrap();
+        for (pc, word) in [(7, 0x0022), (8, 0x1259), (19, 0x0022), (24, 0x0011)] {
+            let mut u = u.clone();
+            patch(&mut u, 7).body.code[pc] = word;
+            let vm = PortableProgram::from_unit(u).unwrap();
+            assert!(
+                vm.start_input_activity(TAP_SCREEN, None, 128).is_err(),
+                "accepted mutation at {pc}"
+            );
+        }
+        let mut no_implementation = u;
+        no_implementation.classes[0].interface = None;
+        assert!(PortableProgram::from_unit(no_implementation).is_err());
+    }
+}

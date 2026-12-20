@@ -1,0 +1,58 @@
+{
+  "guest": false,
+  "gl_version": "OpenGL ES 3.0.0 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+  "gl_vendor": "Google Inc. (Intel)",
+  "gl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.9664)",
+  "glsl": "OpenGL ES GLSL ES 3.00 (ANGLE 2.1.0 git hash: f2280c0c5f93+krita_qt5)",
+  "gl_numeric_version": [
+    3,
+    0
+  ],
+  "pbuffer": [
+    32,
+    32
+  ],
+  "clear_rgba": [
+    255,
+    0,
+    255,
+    255
+  ],
+  "verified_pixels": 1024,
+  "rgba_sha256": "f244dc2a7a61960cbad1f603961e4f324ec4f444367ca589744b3e60531f22e9",
+  "quadrants_bottom_left_then_row_major": [
+    [
+      255,
+      0,
+      0,
+      255
+    ],
+    [
+      0,
+      255,
+      0,
+      255
+    ],
+    [
+      0,
+      0,
+      255,
+      255
+    ],
+    [
+      255,
+      255,
+      0,
+      255
+    ]
+  ],
+  "egl": [
+    1,
+    5
+  ],
+  "requested_backend": "ANGLE D3D11 hardware",
+  "angle_sha256": {
+    "libEGL.dll": "6f97ae71033b17e8a8c93d5981bb44d69b441250fdf08320516e2197eee3694b",
+    "libGLESv2.dll": "4a25ec1cdc5d99965e6db125c5f7d047c1ebc484c754a2d022c5249ea5efb9e9"
+  }
+}

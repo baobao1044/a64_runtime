@@ -1,0 +1,767 @@
+{
+  "scope": "Two fixed signed two-DEX APK layouts; guest interpreter on ordinary Windows processes; not Android ART, framework UI, APK install, or vendor apps.",
+  "completed_utc": "2026-12-19T02:30:46.415500+00:00",
+  "release_sha256": "597834e273be991e4c8be0056ede3ac43f7764ee3e5e39411ac778d8b6cb9f09",
+  "command": "apk-run-dex-multidex-verified",
+  "fixture_sha256": {
+    "primary": "3477f38c631216ef29ec5dd7de7050b94de4461dfaff6b6ba8f7bfc246a90562",
+    "secondary": "9918df8487d1304ecc3229a07db22a6de4b9b03fc7086f6280e5be8b05112136",
+    "duplicate": "7948083242d2c694cc31ec919858e9502cd6126fcaa46a5b3735b5ce13619761",
+    "unsigned_primary": "65a1046ae7532eecc0f9d33a661f5914bd8e09f0b86773647f5afd5e1f36be43",
+    "unsigned_secondary": "adb77b90ffc1c7e4f6ef2bfa0b466d9c880d570c29ea2d90be58ed807f30593c"
+  },
+  "binary_manifest_sha256": "af5d0c4e4ffad01a0fe872b2fa9febc45eb1ace78917787b814d08d25e8bca07",
+  "public_tools": {
+    "aapt2_sha256": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+    "apksig_sha256": "468ee1852fa12461c6629608fe47be70e50f60be7c4744bb7f62ca48e85c0a6c",
+    "signed_input_verification": {
+      "primary": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0",
+      "secondary": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0",
+      "duplicate": "v2-only rsa2048 cert_sha256=d2aeb6f9281e700b647e70e35c34afee36fef5a043265559b6f264907237d859 warnings=0"
+    },
+    "binary_manifest_xmltree": "N: android=http://schemas.android.com/apk/res/android (line=2)\r\n  E: manifest (line=2)\r\n    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=1\r\n    A: http://schemas.android.com/apk/res/android:versionName(0x0101021c)=\"1.0\" (Raw: \"1.0\")\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersion(0x01010572)=34\r\n    A: http://schemas.android.com/apk/res/android:compileSdkVersionCodename(0x01010573)=\"14\" (Raw: \"14\")\r\n    A: package=\"com.example.fieldmultidex\" (Raw: \"com.example.fieldmultidex\")\r\n    A: platformBuildVersionCode=34\r\n    A: platformBuildVersionName=14\r\n      E: uses-sdk (line=4)\r\n        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=24\r\n        A: http://schemas.android.com/apk/res/android:targetSdkVersion(0x01010270)=28\r\n      E: application (line=5)\r\n        A: http://schemas.android.com/apk/res/android:label(0x01010001)=\"Multidex Report\" (Raw: \"Multidex Report\")\r\n          E: activity (line=6)\r\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)=\".ReportScreen\" (Raw: \".ReportScreen\")\r\n            A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true\r\n              E: intent-filter (line=7)\r\n                  E: action (line=8)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\r\n                  E: category (line=9)\r\n                    A: http://schemas.android.com/apk/res/android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")"
+  },
+  "jvm": {
+    "scope": "Separately recompiled exact owned source under local JVM with minimal test stubs, not Android",
+    "java_mode": "-Xint",
+    "java_version": "openjdk version \"25.0.5\" 2026-10-20 LTS\r\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\r\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)",
+    "javac_version": "javac 25.0.5",
+    "verified_jdk_sha256": {
+      "bin/java.exe": "f961fb8db73c7c546821bc6d30fdaa8ce2458da460a5e75e2c39189cd107e6ba",
+      "bin/javac.exe": "02160baa324a6a778e01962f14c748155c3172c37821df201bb201df110985c0",
+      "bin/server/jvm.dll": "3db3f5cf8ea1a5798783731fb9ad36d8b425b9d69d676ef07d0b40d709cbde1c"
+    },
+    "recompiled_source_sha256": {
+      "src/CounterBook.java": "f9c9bd043fec8321079bd4640cb3f36879592eeca420b932c2af99298bec4794",
+      "src/ReportScreen.java": "239759a82111eef35edff2d29c19de012a0214548735ca49612b258a4a324999",
+      "oracle/android/app/Activity.java": "5711483e01f50575d014e99f8a8b2c023bd3a7e419f2e6e518f3e59c390d3d20",
+      "oracle/android/os/Bundle.java": "a791e3952f665809f7e587277282111ccb7b3c3bbcb3bd63791513d9e187214a"
+    },
+    "harness_sha256": "d35fde79068beb5171adb902aed3cf13702f57af7ce55e8743320fbc10d08403",
+    "stdout": "before=0 after=59 untouched=0 fresh_after=59",
+    "reference": {
+      "before": 0,
+      "after": 59,
+      "untouched": 0,
+      "fresh_after": 59
+    }
+  },
+  "layouts": {
+    "primary": {
+      "positive": {
+        "oracle_value": 59,
+        "observed_steps": 31,
+        "receipt": [
+          "launcher=Lcom/example/fieldmultidex/ReportScreen; unit=1 dex_units=2",
+          "dex-def class=Lcom/example/fieldmultidex/Branch; unit=2",
+          "dex-def class=Lcom/example/fieldmultidex/CounterBook; unit=2",
+          "dex-def class=Lcom/example/fieldmultidex/ReportScreen; unit=1",
+          "dex-def class=Lcom/example/fieldmultidex/RoutingMath; unit=2",
+          "dex-def class=Lcom/example/fieldmultidex/TripleBranch; unit=1",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/example/fieldmultidex/ReportScreen;",
+          "dispatch kind=virtual caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/example/fieldmultidex/ReportScreen;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=5 declared=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void selected=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void receiver=Lcom/example/fieldmultidex/CounterBook;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldmultidex/CounterBook;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=10 declared=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void selected=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void pc=0 declared=Lcom/example/fieldmultidex/Branch;::<init>/0->void selected=Lcom/example/fieldmultidex/Branch;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/Branch;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=virtual caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=25 declared=Lcom/example/fieldmultidex/Branch;::score/1->int selected=Lcom/example/fieldmultidex/TripleBranch;::score/1->int receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=static caller=Lcom/example/fieldmultidex/TripleBranch;::score/1->int pc=2 declared=Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int selected=Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int receiver=-",
+          "value=59 steps=31"
+        ],
+        "resolved_dispatch": [
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void",
+            "pc": 0,
+            "declared": "Landroid/app/Activity;::<init>/0->void",
+            "selected": "Landroid/app/Activity;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/ReportScreen;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 0,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "virtual",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 0,
+            "declared": "Landroid/app/Activity;::onCreate/1->void",
+            "selected": "Landroid/app/Activity;::onCreate/1->void",
+            "receiver": "Lcom/example/fieldmultidex/ReportScreen;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 1,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 5,
+            "declared": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/CounterBook;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 4,
+            "declared_definition": {
+              "unit": 2,
+              "local_method_id": 2
+            },
+            "selected_definition": {
+              "unit": 2,
+              "local_method_id": 2
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "pc": 0,
+            "declared": "Ljava/lang/Object;::<init>/0->void",
+            "selected": "Ljava/lang/Object;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/CounterBook;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 5,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 10,
+            "declared": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 9,
+            "declared_definition": {
+              "unit": 1,
+              "local_method_id": 9
+            },
+            "selected_definition": {
+              "unit": 1,
+              "local_method_id": 9
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "pc": 0,
+            "declared": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 2,
+            "declared_definition": {
+              "unit": 2,
+              "local_method_id": 0
+            },
+            "selected_definition": {
+              "unit": 2,
+              "local_method_id": 0
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "pc": 0,
+            "declared": "Ljava/lang/Object;::<init>/0->void",
+            "selected": "Ljava/lang/Object;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 5,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "virtual",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 25,
+            "declared": "Lcom/example/fieldmultidex/Branch;::score/1->int",
+            "selected": "Lcom/example/fieldmultidex/TripleBranch;::score/1->int",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 3,
+            "declared_definition": {
+              "unit": 2,
+              "local_method_id": 1
+            },
+            "selected_definition": {
+              "unit": 1,
+              "local_method_id": 10
+            }
+          },
+          {
+            "kind": "static",
+            "caller": "Lcom/example/fieldmultidex/TripleBranch;::score/1->int",
+            "pc": 2,
+            "declared": "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int",
+            "selected": "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int",
+            "receiver": "-",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 8,
+            "declared_definition": {
+              "unit": 2,
+              "local_method_id": 4
+            },
+            "selected_definition": {
+              "unit": 2,
+              "local_method_id": 4
+            }
+          }
+        ],
+        "expected_method_pc_paths": {
+          "Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void": [
+            0,
+            3,
+            5,
+            8,
+            10,
+            13,
+            15,
+            17,
+            19,
+            21,
+            23,
+            25,
+            28,
+            29,
+            31
+          ],
+          "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/Branch;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/TripleBranch;::score/1->int": [
+            0,
+            2,
+            5,
+            6
+          ],
+          "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int": [
+            0,
+            2
+          ],
+          "Lcom/example/fieldmultidex/ReportScreen;::report/0->int": [
+            0,
+            2
+          ]
+        }
+      },
+      "exact_fuel": 31,
+      "package_metadata": {
+        "per_dex_sha256": {
+          "classes.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a",
+          "classes2.dex": "bc602aa99d592d6bbd5707fbee08f95f8f510ccb730171caf46a4e2d7bbe104b"
+        },
+        "definition_owners": {
+          "Lcom/example/fieldmultidex/ReportScreen;": 1,
+          "Lcom/example/fieldmultidex/TripleBranch;": 1,
+          "Lcom/example/fieldmultidex/Branch;": 2,
+          "Lcom/example/fieldmultidex/CounterBook;": 2,
+          "Lcom/example/fieldmultidex/RoutingMath;": 2
+        },
+        "unit_local_class_defs": {
+          "1": {
+            "Lcom/example/fieldmultidex/ReportScreen;": {
+              "class_def_idx": 0,
+              "class_idx": 5,
+              "base_class": "Landroid/app/Activity;"
+            },
+            "Lcom/example/fieldmultidex/TripleBranch;": {
+              "class_def_idx": 1,
+              "class_idx": 7,
+              "base_class": "Lcom/example/fieldmultidex/Branch;"
+            }
+          },
+          "2": {
+            "Lcom/example/fieldmultidex/Branch;": {
+              "class_def_idx": 0,
+              "class_idx": 1,
+              "base_class": "Ljava/lang/Object;"
+            },
+            "Lcom/example/fieldmultidex/CounterBook;": {
+              "class_def_idx": 1,
+              "class_idx": 2,
+              "base_class": "Ljava/lang/Object;"
+            },
+            "Lcom/example/fieldmultidex/RoutingMath;": {
+              "class_def_idx": 2,
+              "class_idx": 3,
+              "base_class": "Ljava/lang/Object;"
+            }
+          }
+        },
+        "unit_local_field_definitions": {
+          "1": {
+            "Lcom/example/fieldmultidex/ReportScreen;->result:I": 2
+          },
+          "2": {
+            "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;": 0,
+            "Lcom/example/fieldmultidex/CounterBook;->count:I": 1
+          }
+        },
+        "cross_checked_field_sites": [
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 13,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 0,
+            "definition_unit": 2,
+            "definition_local_field_id": 0
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 15,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 1,
+            "definition_unit": 2,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 19,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 1,
+            "definition_unit": 2,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 21,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 0,
+            "definition_unit": 2,
+            "definition_local_field_id": 0
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 23,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 1,
+            "definition_unit": 2,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 29,
+            "field": "Lcom/example/fieldmultidex/ReportScreen;->result:I",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 2,
+            "definition_unit": 1,
+            "definition_local_field_id": 2
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::report/0->int",
+            "pc": 0,
+            "field": "Lcom/example/fieldmultidex/ReportScreen;->result:I",
+            "callsite_unit": 1,
+            "callsite_local_field_id": 2,
+            "definition_unit": 1,
+            "definition_local_field_id": 2
+          }
+        ]
+      }
+    },
+    "secondary": {
+      "positive": {
+        "oracle_value": 59,
+        "observed_steps": 31,
+        "receipt": [
+          "launcher=Lcom/example/fieldmultidex/ReportScreen; unit=2 dex_units=2",
+          "dex-def class=Lcom/example/fieldmultidex/Branch; unit=1",
+          "dex-def class=Lcom/example/fieldmultidex/CounterBook; unit=1",
+          "dex-def class=Lcom/example/fieldmultidex/ReportScreen; unit=2",
+          "dex-def class=Lcom/example/fieldmultidex/RoutingMath; unit=1",
+          "dex-def class=Lcom/example/fieldmultidex/TripleBranch; unit=2",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void pc=0 declared=Landroid/app/Activity;::<init>/0->void selected=Landroid/app/Activity;::<init>/0->void receiver=Lcom/example/fieldmultidex/ReportScreen;",
+          "dispatch kind=virtual caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=0 declared=Landroid/app/Activity;::onCreate/1->void selected=Landroid/app/Activity;::onCreate/1->void receiver=Lcom/example/fieldmultidex/ReportScreen;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=5 declared=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void selected=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void receiver=Lcom/example/fieldmultidex/CounterBook;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/CounterBook;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldmultidex/CounterBook;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=10 declared=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void selected=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void pc=0 declared=Lcom/example/fieldmultidex/Branch;::<init>/0->void selected=Lcom/example/fieldmultidex/Branch;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=constructor caller=Lcom/example/fieldmultidex/Branch;::<init>/0->void pc=0 declared=Ljava/lang/Object;::<init>/0->void selected=Ljava/lang/Object;::<init>/0->void receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=virtual caller=Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void pc=25 declared=Lcom/example/fieldmultidex/Branch;::score/1->int selected=Lcom/example/fieldmultidex/TripleBranch;::score/1->int receiver=Lcom/example/fieldmultidex/TripleBranch;",
+          "dispatch kind=static caller=Lcom/example/fieldmultidex/TripleBranch;::score/1->int pc=2 declared=Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int selected=Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int receiver=-",
+          "value=59 steps=31"
+        ],
+        "resolved_dispatch": [
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void",
+            "pc": 0,
+            "declared": "Landroid/app/Activity;::<init>/0->void",
+            "selected": "Landroid/app/Activity;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/ReportScreen;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 0,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "virtual",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 0,
+            "declared": "Landroid/app/Activity;::onCreate/1->void",
+            "selected": "Landroid/app/Activity;::onCreate/1->void",
+            "receiver": "Lcom/example/fieldmultidex/ReportScreen;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 1,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 5,
+            "declared": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/CounterBook;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 4,
+            "declared_definition": {
+              "unit": 1,
+              "local_method_id": 2
+            },
+            "selected_definition": {
+              "unit": 1,
+              "local_method_id": 2
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void",
+            "pc": 0,
+            "declared": "Ljava/lang/Object;::<init>/0->void",
+            "selected": "Ljava/lang/Object;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/CounterBook;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 5,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 10,
+            "declared": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 9,
+            "declared_definition": {
+              "unit": 2,
+              "local_method_id": 9
+            },
+            "selected_definition": {
+              "unit": 2,
+              "local_method_id": 9
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void",
+            "pc": 0,
+            "declared": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "selected": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 2,
+            "declared_definition": {
+              "unit": 1,
+              "local_method_id": 0
+            },
+            "selected_definition": {
+              "unit": 1,
+              "local_method_id": 0
+            }
+          },
+          {
+            "kind": "constructor",
+            "caller": "Lcom/example/fieldmultidex/Branch;::<init>/0->void",
+            "pc": 0,
+            "declared": "Ljava/lang/Object;::<init>/0->void",
+            "selected": "Ljava/lang/Object;::<init>/0->void",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 1,
+            "original_callsite_method_id": 5,
+            "declared_definition": null,
+            "selected_definition": null
+          },
+          {
+            "kind": "virtual",
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 25,
+            "declared": "Lcom/example/fieldmultidex/Branch;::score/1->int",
+            "selected": "Lcom/example/fieldmultidex/TripleBranch;::score/1->int",
+            "receiver": "Lcom/example/fieldmultidex/TripleBranch;",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 3,
+            "declared_definition": {
+              "unit": 1,
+              "local_method_id": 1
+            },
+            "selected_definition": {
+              "unit": 2,
+              "local_method_id": 10
+            }
+          },
+          {
+            "kind": "static",
+            "caller": "Lcom/example/fieldmultidex/TripleBranch;::score/1->int",
+            "pc": 2,
+            "declared": "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int",
+            "selected": "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int",
+            "receiver": "-",
+            "original_callsite_unit": 2,
+            "original_callsite_method_id": 8,
+            "declared_definition": {
+              "unit": 1,
+              "local_method_id": 4
+            },
+            "selected_definition": {
+              "unit": 1,
+              "local_method_id": 4
+            }
+          }
+        ],
+        "expected_method_pc_paths": {
+          "Lcom/example/fieldmultidex/ReportScreen;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void": [
+            0,
+            3,
+            5,
+            8,
+            10,
+            13,
+            15,
+            17,
+            19,
+            21,
+            23,
+            25,
+            28,
+            29,
+            31
+          ],
+          "Lcom/example/fieldmultidex/CounterBook;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/TripleBranch;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/Branch;::<init>/0->void": [
+            0,
+            3
+          ],
+          "Lcom/example/fieldmultidex/TripleBranch;::score/1->int": [
+            0,
+            2,
+            5,
+            6
+          ],
+          "Lcom/example/fieldmultidex/RoutingMath;::adjust/1->int": [
+            0,
+            2
+          ],
+          "Lcom/example/fieldmultidex/ReportScreen;::report/0->int": [
+            0,
+            2
+          ]
+        }
+      },
+      "exact_fuel": 31,
+      "package_metadata": {
+        "per_dex_sha256": {
+          "classes.dex": "bc602aa99d592d6bbd5707fbee08f95f8f510ccb730171caf46a4e2d7bbe104b",
+          "classes2.dex": "f65630b6c999e959e5a0e54b64cb8c802c41184b16661fb2301456518cff157a"
+        },
+        "definition_owners": {
+          "Lcom/example/fieldmultidex/Branch;": 1,
+          "Lcom/example/fieldmultidex/CounterBook;": 1,
+          "Lcom/example/fieldmultidex/RoutingMath;": 1,
+          "Lcom/example/fieldmultidex/ReportScreen;": 2,
+          "Lcom/example/fieldmultidex/TripleBranch;": 2
+        },
+        "unit_local_class_defs": {
+          "1": {
+            "Lcom/example/fieldmultidex/Branch;": {
+              "class_def_idx": 0,
+              "class_idx": 1,
+              "base_class": "Ljava/lang/Object;"
+            },
+            "Lcom/example/fieldmultidex/CounterBook;": {
+              "class_def_idx": 1,
+              "class_idx": 2,
+              "base_class": "Ljava/lang/Object;"
+            },
+            "Lcom/example/fieldmultidex/RoutingMath;": {
+              "class_def_idx": 2,
+              "class_idx": 3,
+              "base_class": "Ljava/lang/Object;"
+            }
+          },
+          "2": {
+            "Lcom/example/fieldmultidex/ReportScreen;": {
+              "class_def_idx": 0,
+              "class_idx": 5,
+              "base_class": "Landroid/app/Activity;"
+            },
+            "Lcom/example/fieldmultidex/TripleBranch;": {
+              "class_def_idx": 1,
+              "class_idx": 7,
+              "base_class": "Lcom/example/fieldmultidex/Branch;"
+            }
+          }
+        },
+        "unit_local_field_definitions": {
+          "1": {
+            "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;": 0,
+            "Lcom/example/fieldmultidex/CounterBook;->count:I": 1
+          },
+          "2": {
+            "Lcom/example/fieldmultidex/ReportScreen;->result:I": 2
+          }
+        },
+        "cross_checked_field_sites": [
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 13,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 0,
+            "definition_unit": 1,
+            "definition_local_field_id": 0
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 15,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 1,
+            "definition_unit": 1,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 19,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 1,
+            "definition_unit": 1,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 21,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->branch:Lcom/example/fieldmultidex/Branch;",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 0,
+            "definition_unit": 1,
+            "definition_local_field_id": 0
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 23,
+            "field": "Lcom/example/fieldmultidex/CounterBook;->count:I",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 1,
+            "definition_unit": 1,
+            "definition_local_field_id": 1
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::onCreate/1->void",
+            "pc": 29,
+            "field": "Lcom/example/fieldmultidex/ReportScreen;->result:I",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 2,
+            "definition_unit": 2,
+            "definition_local_field_id": 2
+          },
+          {
+            "caller": "Lcom/example/fieldmultidex/ReportScreen;::report/0->int",
+            "pc": 0,
+            "field": "Lcom/example/fieldmultidex/ReportScreen;->result:I",
+            "callsite_unit": 2,
+            "callsite_local_field_id": 2,
+            "definition_unit": 2,
+            "definition_local_field_id": 2
+          }
+        ]
+      }
+    }
+  },
+  "duplicate_class_collision_map": {
+    "Lcom/example/fieldmultidex/ReportScreen;": [
+      1,
+      2
+    ],
+    "Lcom/example/fieldmultidex/TripleBranch;": [
+      1,
+      2
+    ]
+  },
+  "negative_controls": [
+    {
+      "control": "primary fuel one step short",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable multi-DEX lifecycle: Fuel { method: MethodName { class: \\\"Lcom/example/fieldmultidex/ReportScreen;\\\", method: \\\"report\\\", params: 0, returns_int: true }, pc: 2 }\""
+    },
+    {
+      "control": "primary unsigned",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "control": "secondary fuel one step short",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable multi-DEX lifecycle: Fuel { method: MethodName { class: \\\"Lcom/example/fieldmultidex/ReportScreen;\\\", method: \\\"report\\\", params: 0, returns_int: true }, pc: 2 }\""
+    },
+    {
+      "control": "secondary unsigned",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: PartInvalid { index: 0, detail: \\\"APK v2: NoSigningBlock\\\" }\""
+    },
+    {
+      "control": "signed duplicate classes",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"portable multi-DEX link: Link(DuplicateClass { class: \\\"Lcom/example/fieldmultidex/ReportScreen;\\\", first: 1, second: 2 })\""
+    },
+    {
+      "control": "secondary one-byte mutated DEX",
+      "exit": 1,
+      "stdout": [],
+      "stderr": "Error: \"signature verification: DigestMismatch { index: 0 }\"",
+      "changed_byte_offset": 3000,
+      "tampered_sha256": "63a9b5aeb4383afa468934c6ab51c4e09a0835fc6b4850b340efecbfb883b968"
+    }
+  ],
+  "android_reference": "NOT RUN: no authorized booted Android target, no adb/install/settings/device actions",
+  "all_subprocesses_completed_synchronously": true
+}

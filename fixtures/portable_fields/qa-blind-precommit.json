@@ -1,0 +1,8 @@
+{
+  "receipt_status": "before core RLIB freeze",
+  "known_to_engine_team": "hash and public scope only",
+  "scope": "one owned signed single-DEX Activity, manifest cold lifecycle typed fields, no framework outside agreed stubs",
+  "version": 1,
+  "recorded_time": "2026-12-18T18:19:18.1209629-08:00",
+  "owned_signed_apk_sha256": "774477314abd90026f82c8495cbb4aa3d3f22ebdbeb7bb518877f0bf4ee7bd63"
+}

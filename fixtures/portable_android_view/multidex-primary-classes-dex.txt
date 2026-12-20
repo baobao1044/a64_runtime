@@ -1,0 +1,8 @@
+class Lcom/example/portableviewresource/ArchiveMarker; extends Ljava/lang/Object;
+method@0 Lcom/example/portableviewresource/ArchiveMarker;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0002 0000     invoke-direct {v0}, method@2 Ljava/lang/Object;-><init>()V
+  0003: 000e               return-void
+  bounds: code_units=4 dalvik_instructions=2
+method@1 Lcom/example/portableviewresource/ArchiveMarker;->identity(I)I (flags=0x9, registers=1, ins=1, outs=0)
+  0000: 000f               return v0
+  bounds: code_units=1 dalvik_instructions=1

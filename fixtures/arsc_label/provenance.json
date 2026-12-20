@@ -1,0 +1,64 @@
+{
+  "aapt2_version": "",
+  "aapt2_exe_sha256": "6bd8298aeca3597acdfa1cb971c013a53f6015746e25041d5e8b1c58f0cb21ff",
+  "aapt2_google_jar_sha256": "accc1e00e028708576dd207ffce67425d55779db3b824918d70302b2a2a3664b",
+  "platform_zip_google_sha1": "1f2e9478d6a7601425ceaa553311dc43191f103d",
+  "android_jar_sha256": "6cea1df3efb77103ac3e2beb9bf4718964b0e0869ab16d39d29d5cbae1c147ad",
+  "package": "com.example.arscfixture",
+  "archives": {
+    "label-A.apk": {
+      "apk_sha256": "e558f782bd775a71e71319addf8e5ac2834e785ed0a55575f259f99d826672d2",
+      "manifest_sha256": "baad0fabea73ce1c06a540a67d0938c6ae63a12b00544b6d6523a619df5eefcd",
+      "resources_sha256": "6ad26091fcb473a94804a01b6807ca185d81dab111a5784dff2190426c8ca5ec",
+      "resource_id": "0x7f010001",
+      "value": "Café 42 ☀",
+      "utf8_hex": "436166c3a920343220e29880",
+      "table": {
+        "top_level_chunks": [
+          "0x0001",
+          "0x0200"
+        ],
+        "types": [
+          {
+            "id": 1,
+            "flags": 0,
+            "entry_count": 2,
+            "entries_start": 92,
+            "header_bytes": 84,
+            "config_bytes": 64,
+            "config_payload_all_zero": true
+          }
+        ],
+        "package_header_bytes": 288,
+        "package_id": 127
+      }
+    },
+    "label-B.apk": {
+      "apk_sha256": "d55a2113e756f04112f8fe4c913d65874173c1c59f99d4868535c3611067422f",
+      "manifest_sha256": "baad0fabea73ce1c06a540a67d0938c6ae63a12b00544b6d6523a619df5eefcd",
+      "resources_sha256": "c536038fd395fa502588ad1ce61c9edbeee9b33a6a95a9344ad1781335305a69",
+      "resource_id": "0x7f010001",
+      "value": "Chào 99 ☂",
+      "utf8_hex": "4368c3a06f20393920e29882",
+      "table": {
+        "top_level_chunks": [
+          "0x0001",
+          "0x0200"
+        ],
+        "types": [
+          {
+            "id": 1,
+            "flags": 0,
+            "entry_count": 2,
+            "entries_start": 92,
+            "header_bytes": 84,
+            "config_bytes": 64,
+            "config_payload_all_zero": true
+          }
+        ],
+        "package_header_bytes": 288,
+        "package_id": 127
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+class Lcom/example/portablebutton/TapScreen; extends Landroid/app/Activity; implements Landroid/view/View$OnClickListener;
+field@0 Lcom/example/portablebutton/TapScreen;->button:Landroid/widget/Button; (flags=0x2)
+field@1 Lcom/example/portablebutton/TapScreen;->count:I (flags=0x2)
+method@4 Lcom/example/portablebutton/TapScreen;-><init>()V (flags=0x10001, registers=1, ins=1, outs=1)
+  0000: 1070 0000 0000     invoke-direct {v0}, method@0 Landroid/app/Activity;-><init>()V
+  0003: 000e               return-void
+  bounds: code_units=4 dalvik_instructions=2
+method@5 Lcom/example/portablebutton/TapScreen;->onClick(Landroid/view/View;)V (flags=0x1, registers=5, ins=2, outs=2)
+  0000: 3054 0000          iget-object v0, v3, field@0 Lcom/example/portablebutton/TapScreen;->button:Landroid/widget/Button;
+  0002: 0432 0003          if-eq v4, v0, 0005
+  0004: 000e               return-void
+  0005: 3452 0001          iget v4, v3, field@1 Lcom/example/portablebutton/TapScreen;->count:I
+  0007: 1112               const/4 v1, #1
+  0008: 14b0               add-int/2addr v4, v1
+  0009: 2212               const/4 v2, #2
+  000a: 2437 0003          if-le v4, v2, 000d
+  000c: 000e               return-void
+  000d: 3459 0001          iput v4, v3, field@1 Lcom/example/portablebutton/TapScreen;->count:I
+  000f: 1433 0005          if-ne v4, v1, 0014
+  0011: 041a 0001          const-string v4, string@1 "1 · Chạm ☀ <one>&"
+  0013: 0328               goto 0016
+  0014: 041a 0002          const-string v4, string@2 "2 · Xong ☂ <two>&"
+  0016: 206e 0003 0040     invoke-virtual {v0,v4}, method@3 Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V
+  0019: 000e               return-void
+  bounds: code_units=26 dalvik_instructions=16
+method@6 Lcom/example/portablebutton/TapScreen;->onCreate(Landroid/os/Bundle;)V (flags=0x1, registers=3, ins=2, outs=2)
+  0000: 206f 0001 0021     invoke-super {v1,v2}, method@1 Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+  0003: 0222 0006          new-instance v2, type@6 Landroid/widget/Button;
+  0005: 2070 0002 0012     invoke-direct {v2,v1}, method@2 Landroid/widget/Button;-><init>(Landroid/content/Context;)V
+  0008: 125b 0000          iput-object v2, v1, field@0 Lcom/example/portablebutton/TapScreen;->button:Landroid/widget/Button;
+  000a: 001a 0000          const-string v0, string@0 "0 · Chờ <tap>&"
+  000c: 206e 0003 0002     invoke-virtual {v2,v0}, method@3 Landroid/widget/Button;->setText(Ljava/lang/CharSequence;)V
+  000f: 1254 0000          iget-object v2, v1, field@0 Lcom/example/portablebutton/TapScreen;->button:Landroid/widget/Button;
+  0011: 206e 0007 0021     invoke-virtual {v1,v2}, method@7 Lcom/example/portablebutton/TapScreen;->setContentView(Landroid/view/View;)V
+  0014: 000e               return-void
+  bounds: code_units=21 dalvik_instructions=9
