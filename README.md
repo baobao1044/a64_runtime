@@ -104,16 +104,27 @@ See [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) for all verified subcommand
 
 ### Running Tests
 
-```powershell
-# Fast single-suite checks
-cargo test --offline --locked --release --test stage1b_dex_runtime
-cargo test --offline --locked --release --test stage2b_dbt_isa
-cargo test --offline --locked --release --test stage2b_native_bionic
-cargo test --offline --locked --release --test stage4_gles_angle
+Run these commands from the checkout root on Windows x86-64. The full library
+gate exercises Windows-backed signature and digest verification and is not a
+portable Linux gate. The library suite does not include integration tests; the
+separate label suite runs on Linux too and uses only checked-in fixtures.
 
-# Full library + regression tests (serialize; avoid parallel heavy cargo builds)
+```powershell
 cargo test --offline --locked --release --lib
+cargo test --offline --locked --release --test apk_label_resource
 ```
+
+To check the actual Windows Release executable with the same two owned label
+fixtures, build it and run the read-only PowerShell gate:
+
+```powershell
+cargo build --offline --locked --release --bin a64_runtime
+pwsh -NoProfile -File scripts/check-runtime-targets.ps1
+```
+
+The gate checks static resource-label output, not app launch or rendering.
+Some stage integration suites include optional probes for local third-party APKs;
+they are not part of this owned-fixture baseline.
 
 > **Toolchain notes (`rustc 1.100.0` GNU on Windows):** Full-crate `cargo clippy` can stall on this toolchain; run per-file `rustfmt --edition 2024 --check` and isolated `clippy-driver --edition 2024 --test -D warnings`. Live ANGLE D3D11 tests expect Krita's bundled ANGLE DLLs (`C:\Program Files\Krita (x64)\bin`) and serialize access via `ANGLE_TEST_LOCK`.
 
