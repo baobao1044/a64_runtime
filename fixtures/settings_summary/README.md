@@ -78,3 +78,11 @@ explicitly supplied, VM-local Intent for each Activity instance; there is no
 global default or synthesized Intent for unbound starts. A verified public
 guest override takes precedence over the inherited framework method.
 This does not implement Activity navigation or change signed APK admission.
+
+## Wave 7: bounded portable StringBuilder
+
+The same untouched Wave 3 APK is compared against Wave 6 in Windows Release.
+The new component tests exercise actual guest builder allocation, exact
+append overloads, fluent identity, UTF-16 bounds, and immutable String
+snapshots. The component's expected `Summary: 2` value is not a rendering
+or navigation result from the signed two-screen app.

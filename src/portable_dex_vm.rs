@@ -29,6 +29,8 @@ const CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
 const STRING: &str = "Ljava/lang/String;";
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_TEXT_VALUES: usize = 64;
+const MAX_BUILDER_UTF16: usize = 1024;
+const STRING_BUILDER: &str = dex::PORTABLE_STRING_BUILDER;
 const MAX_FIELDS: usize = 512;
 const PUBLIC: u32 = 1;
 const PRIVATE: u32 = 2;
@@ -180,7 +182,7 @@ pub struct PortableProgram {
     activity: Option<u16>,
     field_flags: Vec<Option<u32>>,
     static_initializers: BTreeMap<u16, i32>,
-    intent_string_keys: bool,
+    sdk_string_inputs: bool,
     classes: Vec<Option<usize>>,
     class_units: Vec<Option<u32>>,
     definitions: Vec<Option<Def>>,
@@ -289,6 +291,7 @@ impl PortableProgram {
                     TEXT_VIEW,
                     BUTTON,
                     INTENT,
+                    STRING_BUILDER,
                     CLICK_LISTENER,
                     CHAR_SEQUENCE,
                     STRING,
@@ -359,7 +362,7 @@ impl PortableProgram {
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
                 ) && !click_def)
-                    || r.returns == PortableReturn::String
+                    || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder)
                     || (r.returns == PortableReturn::Intent && !launch_override)
                 {
                     return Err(InvalidUnit(
@@ -400,11 +403,14 @@ impl PortableProgram {
         {
             return Err(InvalidUnit("invalid class provenance map"));
         }
-        let intent_string_keys = unit.methods.iter().any(|r| {
-            !r.bundle_param && r.param_kind == PortableParamKind::StringInt
-                && dex::portable_intent_reference(
-                    &unit.types[usize::from(r.owner)], &r.name, r.params, r.returns, r.param_kind,
-                )
+        let sdk_string_inputs = unit.methods.iter().any(|r| {
+            let owner = &unit.types[usize::from(r.owner)];
+            !r.bundle_param && (
+                (r.param_kind == PortableParamKind::StringInt
+                    && dex::portable_intent_reference(owner, &r.name, r.params, r.returns, r.param_kind))
+                || (r.param_kind == PortableParamKind::String
+                    && dex::portable_string_builder_reference(owner, &r.name, r.params, r.returns, r.param_kind))
+            )
         });
         let mut program = Self {
             unit,
@@ -412,7 +418,7 @@ impl PortableProgram {
             activity,
             field_flags,
             static_initializers,
-            intent_string_keys,
+            sdk_string_inputs,
             classes,
             class_units,
             definitions,
@@ -1004,6 +1010,7 @@ enum Value {
     Ref(usize),
     TextView(usize),
     Intent(usize),
+    StringBuilder(usize),
     LiteralString(u32),
     ResolvedString(usize),
 }
@@ -1018,7 +1025,7 @@ impl Value {
     fn object_value(self) -> Result<Self> {
         match self {
             Self::Null | Self::Zero => Ok(Self::Null),
-            Self::Ref(_) | Self::Intent(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(self)
             }
             _ => Err(Runtime("expected initialized reference or null")),
@@ -1027,7 +1034,7 @@ impl Value {
     fn is_zero(self) -> Result<bool> {
         match self {
             Self::Null | Self::Zero => Ok(true),
-            Self::Ref(_) | Self::Intent(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(false)
             }
             _ => Ok(self.int()? == 0),
@@ -1040,6 +1047,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::StringBuilder(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) || matches!(
@@ -1048,6 +1056,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::StringBuilder(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) {
@@ -1092,12 +1101,32 @@ struct GuestIntent {
     extras: BTreeMap<String, IntentExtra>,
 }
 
+#[derive(Clone, Default)]
+struct GuestStringBuilder {
+    initialized: bool,
+    text: String,
+    utf16_len: usize,
+}
+
+impl GuestStringBuilder {
+    fn append(&mut self, piece: &str) -> Result<()> {
+        let len = self.utf16_len.checked_add(piece.encode_utf16().count())
+            .filter(|&len| len <= MAX_BUILDER_UTF16)
+            .ok_or(Runtime("StringBuilder UTF-16 budget exhausted"))?;
+        self.text.push_str(piece);
+        self.utf16_len = len;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Execution<'a> {
     limit: u64,
     left: u64,
     objects: Vec<Object>,
     intents: Vec<GuestIntent>,
+    builders: Vec<GuestStringBuilder>,
+    strings: Vec<String>,
     static_ints: BTreeMap<u16, i32>,
     lifecycle: Option<usize>,
     click_activity: Option<usize>,
@@ -1113,6 +1142,8 @@ impl Execution<'_> {
             left: limit,
             objects: Vec::new(),
             intents: Vec::new(),
+            builders: Vec::new(),
+            strings: Vec::new(),
             static_ints: static_initializers.clone(),
             lifecycle: None,
             click_activity: None,
@@ -1125,7 +1156,7 @@ impl Execution<'_> {
         self.lifecycle.or(self.click_activity)
     }
     fn at_object_limit(&self) -> bool {
-        self.objects.len() + self.intents.len()
+        self.objects.len() + self.intents.len() + self.builders.len()
             + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
     }
     fn initialized_intent(&self, value: Value) -> Result<usize> {
@@ -1154,6 +1185,15 @@ impl Execution<'_> {
         self.intents[id] = GuestIntent { initialized: true, extras: entries };
         Ok(value)
     }
+    fn new_builder(&mut self) -> Result<Value> {
+        if self.at_object_limit() {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = self.builders.len();
+        self.builders.push(GuestStringBuilder::default());
+        Ok(Value::StringBuilder(id))
+    }
+
     fn new_intent(&mut self) -> Result<Value> {
         if self.at_object_limit() {
             return Err(Runtime("object budget exhausted"));
@@ -1206,7 +1246,6 @@ struct TextScene<'a> {
     allow_input: bool,
     views: Vec<TextView>,
     attached: Option<usize>,
-    strings: Vec<String>,
 }
 
 impl<'a> TextScene<'a> {
@@ -1216,7 +1255,6 @@ impl<'a> TextScene<'a> {
             allow_input,
             views: Vec::new(),
             attached: None,
-            strings: Vec::new(),
         }
     }
 }
@@ -1267,11 +1305,9 @@ impl PortableInputSession<'_> {
         candidate.left = candidate.limit;
         candidate.trace.clear();
         candidate.click_activity = Some(self.activity);
-        if let Some(scene) = &mut candidate.text {
-            // No guest register survives this method and typed strings cannot
-            // enter fields. Retain view text, not old scratch string handles.
-            scene.strings.clear();
-        }
+        // No guest register survives callbacks, and framework strings cannot
+        // enter fields. Retain view text, not old scratch string handles.
+        candidate.strings.clear();
         self.program.execute(
             callback,
             &[Value::Ref(listener), Value::TextView(id)],
@@ -1297,6 +1333,8 @@ impl PortableInputSession<'_> {
         self.handle = None;
         self.run.objects.clear();
         self.run.intents.clear();
+        self.run.builders.clear();
+        self.run.strings.clear();
         self.run.text = None;
     }
 }
@@ -1546,7 +1584,7 @@ impl PortableProgram {
                     }
                 }
                 Op::ConstString { dst, string } => {
-                    if !self.intent_string_keys && (run.text_activity().is_none() || run.text.is_none()) {
+                    if !self.sdk_string_inputs && (run.text_activity().is_none() || run.text.is_none()) {
                         return Err(Runtime("const-string only supported in modeled text lifecycle"));
                     }
                     let val = self
@@ -1565,6 +1603,10 @@ impl PortableProgram {
                     };
                 }
                 Op::NewInstance { dst, ty } => {
+                    if self.unit.types.get(usize::from(ty.0)).is_some_and(|ty| ty == STRING_BUILDER) {
+                        regs[idx(dst)] = run.new_builder()?;
+                        continue;
+                    }
                     if self.unit.types.get(usize::from(ty.0)).is_some_and(|ty| ty == INTENT) {
                         regs[idx(dst)] = run.new_intent()?;
                         continue;
@@ -1793,7 +1835,7 @@ impl PortableProgram {
                     dst,
                 } => {
                     let val = result.ok_or(Runtime("missing immediately pending object result"))?;
-                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_)) {
+                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_) | Value::StringBuilder(_)) {
                         return Err(Runtime("move-result-object received an unsupported value"));
                     }
                     regs[idx(dst)] = val;
@@ -1967,7 +2009,7 @@ impl PortableProgram {
             (TextCall::SetText, [Value::TextView(view), string]) => {
                 let value = match string {
                     Value::LiteralString(i) => self.unit.strings.get(*i as usize),
-                    Value::ResolvedString(i) => scene.strings.get(*i),
+                    Value::ResolvedString(i) => run.strings.get(*i),
                     _ => None,
                 }
                 .ok_or(Runtime("setText requires a real guest CharSequence"))?;
@@ -2018,19 +2060,73 @@ impl PortableProgram {
                 let table = scene
                     .resources
                     .ok_or(PortableError::Text(PortableTextError::MissingResourceTable))?;
-                if scene.strings.len() == MAX_TEXT_VALUES {
+                if run.strings.len() == MAX_TEXT_VALUES {
                     return Err(PortableError::Text(PortableTextError::TextLimit));
                 }
                 let value = crate::arsc_label::resolve_string(table, res_id)
                     .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(res_id)))?;
                 validate_text(&value)?;
-                result = Some(Value::ResolvedString(scene.strings.len()));
-                scene.strings.push(value);
+                result = Some(Value::ResolvedString(run.strings.len()));
+                run.strings.push(value);
                 (DispatchKind::Virtual, class)
             }
             _ => return Err(Runtime("wrong modeled text receiver or typed arguments")),
         };
         self.record(run, site, dispatch, id, id, Some(receiver_type));
+        Ok(result)
+    }
+
+    fn invoke_builder(
+        &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
+    ) -> Result<Option<Value>> {
+        let symbol = self.reference(id);
+        if symbol.bundle_param || !dex::portable_string_builder_reference(
+            self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
+        ) {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let result = match (kind, symbol.name.as_str(), args) {
+            (InvokeKind::Direct, "<init>", [Value::StringBuilder(obj)]) => {
+                let builder = run.builders.get_mut(*obj).ok_or(Runtime("missing guest StringBuilder"))?;
+                if builder.initialized {
+                    return Err(Runtime("StringBuilder initialized more than once"));
+                }
+                builder.initialized = true;
+                None
+            }
+            (InvokeKind::Virtual, "append", [Value::StringBuilder(obj), piece]) => {
+                let piece = match symbol.param_kind {
+                    PortableParamKind::Ints => piece.int()?.to_string(),
+                    PortableParamKind::String => match piece {
+                        Value::Null | Value::Zero => "null".to_owned(),
+                        Value::LiteralString(i) => self.unit.strings.get(*i as usize)
+                            .ok_or(Runtime("missing guest String literal"))?.clone(),
+                        Value::ResolvedString(i) => run.strings.get(*i)
+                            .ok_or(Runtime("missing guest String snapshot"))?.clone(),
+                        _ => return Err(Runtime("StringBuilder append requires a guest String")),
+                    },
+                    _ => return Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
+                };
+                validate_text(&piece)?;
+                let builder = run.builders.get_mut(*obj).filter(|b| b.initialized)
+                    .ok_or(Runtime("expected initialized guest StringBuilder"))?;
+                builder.append(&piece)?;
+                Some(Value::StringBuilder(*obj))
+            }
+            (InvokeKind::Virtual, "toString", [Value::StringBuilder(obj)]) => {
+                let builder = run.builders.get(*obj).filter(|b| b.initialized)
+                    .ok_or(Runtime("expected initialized guest StringBuilder"))?;
+                if run.strings.len() >= MAX_TEXT_VALUES {
+                    return Err(PortableError::Text(PortableTextError::TextLimit));
+                }
+                let result = Value::ResolvedString(run.strings.len());
+                run.strings.push(builder.text.clone());
+                Some(result)
+            }
+            _ => return Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
+        };
+        let dispatch = if kind == InvokeKind::Direct { DispatchKind::Constructor } else { DispatchKind::Virtual };
+        self.record(run, site, dispatch, id, id, Some(symbol.owner));
         Ok(result)
     }
 
@@ -2087,7 +2183,7 @@ impl PortableProgram {
     fn intent_key<'a>(&'a self, key: Value, run: &'a Execution<'_>) -> Result<&'a str> {
         let value = match key {
             Value::LiteralString(i) => self.unit.strings.get(i as usize),
-            Value::ResolvedString(i) => run.text.as_ref().and_then(|scene| scene.strings.get(i)),
+            Value::ResolvedString(i) => run.strings.get(i),
             _ => None,
         }.ok_or(Runtime("Intent extra key requires a guest string"))?;
         if value.len() > MAX_INTENT_KEY_BYTES {
@@ -2155,6 +2251,9 @@ impl PortableProgram {
             .methods
             .get(usize::from(id))
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        if self.ty(reference.owner) == STRING_BUILDER {
+            return self.invoke_builder(site, kind, id, args, run);
+        }
         if self.ty(reference.owner) == INTENT {
             return self.invoke_intent(site, kind, id, args, run);
         }
@@ -2164,7 +2263,7 @@ impl PortableProgram {
         if let Some(call) = self.text_call(reference, kind) {
             return self.invoke_text(site, call, id, args, run);
         }
-        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent)
+        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder)
             || !matches!(
                 reference.param_kind,
                 PortableParamKind::Ints | PortableParamKind::Bundle
@@ -2414,6 +2513,101 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_string_builder_program() -> (PortableProgram, u16) {
+        let mut unit = dex::read_portable_unit(&alpha()).unwrap();
+        let owner = unit.types.iter().position(|ty| ty == ALPHA).unwrap() as u16;
+        let builder = unit.types.len() as u16;
+        unit.types.push(STRING_BUILDER.into());
+        let prefix = unit.strings.len() as u16;
+        unit.strings.push("Summary: ".into());
+        let ctor = unit.methods.len() as u16;
+        let append_string = ctor + 1;
+        let append_int = ctor + 2;
+        let snapshot = ctor + 3;
+        let entry = ctor + 4;
+        for (owner, name, params, param_kind, returns) in [
+            (builder, "<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+            (builder, "append", 1, PortableParamKind::String, PortableReturn::StringBuilder),
+            (builder, "append", 1, PortableParamKind::Ints, PortableReturn::StringBuilder),
+            (builder, "toString", 0, PortableParamKind::Ints, PortableReturn::String),
+            (owner, "builderProbe", 1, PortableParamKind::Ints, PortableReturn::Int),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params, param_kind, returns, bundle_param: false,
+            });
+        }
+        unit.classes.iter_mut().find(|c| c.type_id == owner).unwrap().members.push(
+            dex::PortableMethod {
+                id: entry, flags: 0x09, kind: PortableMethodKind::Static, outgoing: 2,
+                body: dex::LifecycleMethod {
+                    registers: 4, incoming: 1,
+                    code: vec![
+                        0x011a, prefix, // v1 literal before construction
+                        0x0022, builder,
+                        0x1070, ctor, 0,
+                        0x206e, append_string, 0x0010, 0x020c,
+                        0x2032, 3, 0x000f, // Fluent result must equal v0; mismatches error.
+                        0x206e, append_int, 0x0032, 0x020c,
+                        0x2032, 3, 0x000f,
+                        0x106e, snapshot, 0, 0x020c, // v2 = immutable first snapshot
+                        0x0112,
+                        0x206e, append_string, 0x0010, // Append null to first builder.
+                        0x106e, snapshot, 0, 0x000c,
+                        0x0122, builder, // independent builder v1
+                        0x1070, ctor, 1,
+                        0x206e, append_string, 0x0021, // append original snapshot
+                        0x106e, snapshot, 1, 0x010c,
+                        0x030f,
+                    ],
+                },
+            },
+        );
+        (PortableProgram::from_unit(unit).unwrap(), entry)
+    }
+
+    #[test]
+    fn portable_string_builder_guest_bytecode_produces_immutable_summary_snapshots() {
+        let (vm, entry) = portable_string_builder_program();
+        for (input, expected) in [(2, "Summary: 2"), (0, "Summary: 0"), (i32::MIN, "Summary: -2147483648")] {
+            let mut run = Execution::new(64, &vm.static_initializers);
+            assert_eq!(vm.execute(entry, &[Value::Int(input)], &mut run, 1).unwrap(), Some(Value::Int(input)));
+            assert_eq!(run.strings, [expected.to_owned(), format!("{expected}null"), expected.to_owned()]);
+            assert_eq!(run.builders[0].text, format!("{expected}null"));
+            assert_eq!(run.builders[1].text, expected);
+        }
+    }
+
+    #[test]
+    fn portable_string_builder_checks_receivers_calls_and_budgets() {
+        let (vm, entry) = portable_string_builder_program();
+        let ctor = entry - 4;
+        let append = entry - 3;
+        let snapshot = entry - 1;
+        let mut run = Execution::new(64, &vm.static_initializers);
+        let site = Site { method: entry, pc: 0, opcode: 0x6e };
+        let builder = run.new_builder().unwrap();
+        assert!(vm.invoke_builder(site, InvokeKind::Virtual, snapshot, &[builder], &mut run).is_err());
+        assert!(vm.invoke_builder(site, InvokeKind::Virtual, snapshot, &[Value::Null], &mut run).is_err());
+        vm.invoke_builder(site, InvokeKind::Direct, ctor, &[builder], &mut run).unwrap();
+        assert!(vm.invoke_builder(site, InvokeKind::Direct, ctor, &[builder], &mut run).is_err());
+        assert!(vm.invoke_builder(site, InvokeKind::Direct, snapshot, &[builder], &mut run).is_err());
+        assert!(vm.invoke_builder(site, InvokeKind::Virtual, append, &[builder, Value::Int(0)], &mut run).is_err());
+        let limit = "😀".repeat(MAX_BUILDER_UTF16 / 2);
+        run.strings.push(limit.clone());
+        vm.invoke_builder(site, InvokeKind::Virtual, append, &[builder, Value::ResolvedString(0)], &mut run).unwrap();
+        assert!(vm.invoke_builder(site, InvokeKind::Virtual, append, &[builder, Value::Null], &mut run).is_err());
+        assert_eq!(run.builders[0].text, limit);
+        for _ in 1..MAX_TEXT_VALUES {
+            vm.invoke_builder(site, InvokeKind::Virtual, snapshot, &[builder], &mut run).unwrap();
+        }
+        assert!(vm.invoke_builder(site, InvokeKind::Virtual, snapshot, &[builder], &mut run).is_err());
+        for _ in 1..MAX_OBJECTS {
+            run.new_intent().unwrap();
+        }
+        assert!(run.new_builder().is_err());
+        assert!(run.new_object(0).is_err());
     }
 
     fn portable_launch_intent_vm(override_getter: bool) -> (PortableProgram, u16, u16) {

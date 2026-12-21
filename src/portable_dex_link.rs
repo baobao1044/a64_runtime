@@ -6,7 +6,8 @@ use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
-        portable_activity_get_intent, portable_intent_reference,
+        PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_intent_reference,
+        portable_string_builder_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -577,6 +578,19 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if owner == PORTABLE_STRING_BUILDER
+        || method.param_kind == PortableParamKind::String
+        || method.returns == PortableReturn::StringBuilder
+        || (method.returns == PortableReturn::String && method.params == 0)
+    {
+        return portable_string_builder_reference(
+            owner,
+            &method.name,
+            method.params,
+            method.returns,
+            method.param_kind,
+        );
+    }
     if portable_activity_get_intent(
         &method.name,
         method.params,
@@ -599,7 +613,7 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
         );
     }
     match method.param_kind {
-        PortableParamKind::StringInt => false,
+        PortableParamKind::String | PortableParamKind::StringInt => false,
         Bundle => {
             method.name == "onCreate"
                 && method.returns == PortableReturn::Void
@@ -653,7 +667,10 @@ fn valid_declaration(
             && definition.flags & 1 != 0
             && definition.flags & !0x11 == 0;
     }
-    if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent)
+    if matches!(
+        reference.returns,
+        PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder
+    )
         || !matches!(
             reference.param_kind,
             PortableParamKind::Ints | PortableParamKind::Bundle
@@ -760,6 +777,14 @@ fn validate_linked(
         );
         // The signature has already been checked, so every case is exact.
         let framework = match key.param_kind {
+            _ if owner_desc == PORTABLE_STRING_BUILDER => portable_string_builder_reference(
+                owner_desc,
+                key.name,
+                key.params,
+                key.returns,
+                key.param_kind,
+            ),
+            PortableParamKind::String => false,
             PortableParamKind::StringInt => portable_intent_reference(
                 owner_desc,
                 key.name,
@@ -1134,6 +1159,51 @@ mod string_tests {
                 reason: UnsupportedReason::Opcode,
             })
         );
+    }
+
+    #[test]
+    fn portable_string_builder_links_only_exact_framework_signatures() {
+        let mut unit = literal();
+        let owner = unit.types.len() as u16;
+        unit.types.push(PORTABLE_STRING_BUILDER.into());
+        let first = unit.methods.len();
+        for (name, params, returns, param_kind) in [
+            ("<init>", 0, PortableReturn::Void, PortableParamKind::Ints),
+            ("append", 1, PortableReturn::StringBuilder, PortableParamKind::Ints),
+            ("append", 1, PortableReturn::StringBuilder, PortableParamKind::String),
+            ("toString", 0, PortableReturn::String, PortableParamKind::Ints),
+        ] {
+            unit.methods.push(PortableMethodRef {
+                owner,
+                name: name.into(),
+                params,
+                returns,
+                param_kind,
+                bundle_param: false,
+            });
+        }
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+
+        for i in first + 1..unit.methods.len() {
+            let mut wrong_owner = unit.clone();
+            wrong_owner.methods[i].owner = wrong_owner.classes[0].type_id;
+            assert!(link_portable_units(&[(1, wrong_owner)]).is_err());
+        }
+        let mut wrong_return = unit.clone();
+        wrong_return.methods[first + 1].returns = PortableReturn::String;
+        assert!(link_portable_units(&[(1, wrong_return)]).is_err());
+
+        let mut wrong_arg = unit.clone();
+        wrong_arg.methods[first + 2].param_kind = PortableParamKind::CharSequence;
+        assert!(link_portable_units(&[(1, wrong_arg)]).is_err());
+
+        let mut wrong_name = unit.clone();
+        wrong_name.methods[first + 3].name = "getString".into();
+        assert!(link_portable_units(&[(1, wrong_name)]).is_err());
+
+        unit.methods[first].params = 1;
+        unit.methods[first].param_kind = PortableParamKind::String;
+        assert!(link_portable_units(&[(1, unit)]).is_err());
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

@@ -24,6 +24,11 @@ COMPARISONS = {
         "unsupported portable Intent return prototype",
         "unsupported portable reference return prototype",
     ),
+    "wave7-string-builder": (
+        "9a663f5ac30bfcc17a54a0052028138feb81b314",
+        "unsupported portable reference return prototype",
+        "unsupported portable parameter type",
+    ),
 }
 
 

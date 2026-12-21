@@ -5807,11 +5807,13 @@ pub enum PortableReturn {
     Int,
     String,
     Intent,
+    StringBuilder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PortableParamKind {
     Ints,
+    String,
     StringInt,
     Bundle,
     Context,
@@ -5887,6 +5889,25 @@ const PORTABLE_VIEW: &str = "Landroid/view/View;";
 const PORTABLE_CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
 const PORTABLE_BUTTON: &str = "Landroid/widget/Button;";
 const PORTABLE_CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
+pub(crate) const PORTABLE_STRING_BUILDER: &str = "Ljava/lang/StringBuilder;";
+
+pub(crate) fn portable_string_builder_reference(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == PORTABLE_STRING_BUILDER
+        && matches!(
+            (name, params, returns, kind),
+            ("<init>", 0, PortableReturn::Void, PortableParamKind::Ints)
+                | ("toString", 0, PortableReturn::String, PortableParamKind::Ints)
+                | ("append", 1, PortableReturn::StringBuilder, PortableParamKind::Ints)
+                | ("append", 1, PortableReturn::StringBuilder, PortableParamKind::String)
+        )
+}
+
 pub(crate) const PORTABLE_INTENT: &str = "Landroid/content/Intent;";
 
 pub(crate) fn portable_activity_get_intent(
@@ -6032,6 +6053,16 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || get_intent,
             "unsupported portable Intent method reference",
         )?;
+        let string_builder =
+            portable_string_builder_reference(owner_type, name, params, returns, param_kind);
+        check(
+            (owner_type != PORTABLE_STRING_BUILDER
+                && param_kind != PortableParamKind::String
+                && returns != PortableReturn::StringBuilder
+                && !(returns == PortableReturn::String && params == 0))
+                || string_builder,
+            "unsupported portable StringBuilder method reference",
+        )?;
         let text_ctor = name == "<init>"
             && params == 1
             && returns == PortableReturn::Void
@@ -6088,6 +6119,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || text_ctor
                 || text_set
                 || get_string
+                || string_builder
                 || set_content
                 || register_listener
                 || on_click,
@@ -6404,6 +6436,7 @@ impl<'a> Reader<'a> {
             "V" => PortableReturn::Void,
             PORTABLE_STRING => PortableReturn::String,
             PORTABLE_INTENT => PortableReturn::Intent,
+            PORTABLE_STRING_BUILDER => PortableReturn::StringBuilder,
             _ => return Err(DexError("unsupported portable return type")),
         };
         let off = word(self.b, row + 8)?;
@@ -6423,6 +6456,21 @@ impl<'a> Reader<'a> {
                 "portable shorty does not match prototype",
             )?;
             return Ok((2, returns, PortableParamKind::StringInt));
+        }
+        if returns == PortableReturn::StringBuilder {
+            let Some([parameter]) = type_lists.get(&off).map(Vec::as_slice) else {
+                return Err(DexError("unsupported portable StringBuilder return prototype"));
+            };
+            let (kind, shorty) = match portable_type(types, usize::from(*parameter))? {
+                "I" => (PortableParamKind::Ints, "LI"),
+                PORTABLE_STRING => (PortableParamKind::String, "LL"),
+                _ => return Err(DexError("unsupported portable StringBuilder parameter type")),
+            };
+            check(
+                self.same_string(word(self.b, row)?, shorty)?,
+                "portable shorty does not match prototype",
+            )?;
+            return Ok((1, returns, kind));
         }
         if returns == PortableReturn::Intent && off == 0 {
             check(
@@ -6464,7 +6512,7 @@ impl<'a> Reader<'a> {
             count
         };
         check(
-            returns != PortableReturn::String || params == 1,
+            returns != PortableReturn::String || params <= 1,
             "unsupported portable reference return prototype",
         )?;
         let mut shorty = [b'I'; 4];
@@ -6699,7 +6747,9 @@ impl<'a> Reader<'a> {
                             ))
                             && !matches!(
                                 reference.returns,
-                                PortableReturn::String | PortableReturn::Intent
+                                PortableReturn::String
+                                    | PortableReturn::Intent
+                                    | PortableReturn::StringBuilder
                             )),
                     "guest definition of a modeled text method is unsupported",
                 )?;
