@@ -36,3 +36,14 @@ bytes against that build pin, and runs only the signed input worker's startup.
 An ordinary compatibility stop is valid baseline evidence, not a successful
 app run. Neither the expected navigation/Back sequence above nor any Android
 device or GUI test is run by this workflow.
+
+## Wave 3: separate AGP comparator
+
+The Wave 2 signed APK and its admission-stop evidence stay attached to
+[run 50846215728](https://github.com/baobao1044/a64_runtime/actions/runs/50846215728).
+The Wave 3 branch uses normal AGP `assembleDebug` on the unchanged app source,
+checks ZIP structure, CRCs, alignment and signing, then records a distinct
+APK hash before testing on the same unchanged Wave 1 Windows runtime.
+It does not re-create, edit, replace, or re-sign the Wave 2 artifact.
+The runner uses the SDK and license setup already present; it does not
+install SDK components or accept new terms. No debug signing key is uploaded.
