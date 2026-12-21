@@ -6,9 +6,10 @@ use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
+        PORTABLE_LINEAR_LAYOUT,
         PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_activity_start_activity,
         portable_intent_context_class_constructor, portable_intent_reference,
-        portable_string_builder_reference,
+        portable_linear_layout_reference, portable_string_builder_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -600,6 +601,15 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if owner == PORTABLE_LINEAR_LAYOUT {
+        return portable_linear_layout_reference(
+            owner,
+            &method.name,
+            method.params,
+            method.returns,
+            method.param_kind,
+        );
+    }
     if owner == PORTABLE_STRING_BUILDER
         || method.param_kind == PortableParamKind::String
         || method.returns == PortableReturn::StringBuilder
@@ -849,6 +859,13 @@ fn validate_linked(
             key.name, key.params, key.returns, key.param_kind,
         );
         let framework = match key.param_kind {
+            _ if owner_desc == PORTABLE_LINEAR_LAYOUT => portable_linear_layout_reference(
+                owner_desc,
+                key.name,
+                key.params,
+                key.returns,
+                key.param_kind,
+            ),
             _ if owner_desc == PORTABLE_STRING_BUILDER => portable_string_builder_reference(
                 owner_desc,
                 key.name,
@@ -1411,6 +1428,46 @@ mod string_tests {
             method.flags = flags;
             assert!(link_portable_units(&[(1, unit.clone())]).is_err());
         }
+    }
+
+    #[test]
+    fn portable_linear_layout_links_only_exact_framework_methods() {
+        let mut unit = literal();
+        let owner = unit.types.len() as u16;
+        unit.types.push(PORTABLE_LINEAR_LAYOUT.into());
+        let first = unit.methods.len();
+        for (name, param_kind) in [
+            ("<init>", PortableParamKind::Context),
+            ("setOrientation", PortableParamKind::Ints),
+            ("addView", PortableParamKind::View),
+        ] {
+            unit.methods.push(PortableMethodRef {
+                owner,
+                name: name.into(),
+                params: 1,
+                returns: PortableReturn::Void,
+                param_kind,
+                bundle_param: false,
+            });
+        }
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+
+        let mut wrong_owner = unit.clone();
+        wrong_owner.methods[first + 2].owner = wrong_owner.classes[0].type_id;
+        assert!(link_portable_units(&[(1, wrong_owner)]).is_err());
+
+        let mut wrong_shape = unit.clone();
+        wrong_shape.methods[first + 2].params = 2;
+        wrong_shape.methods[first + 2].param_kind = PortableParamKind::Ints;
+        assert!(link_portable_units(&[(1, wrong_shape)]).is_err());
+
+        let mut unknown_method = unit.clone();
+        unknown_method.methods[first + 1].name = "unmodeled".into();
+        assert!(link_portable_units(&[(1, unknown_method)]).is_err());
+
+        let mut guest_definition = unit;
+        guest_definition.classes[0].type_id = owner;
+        assert!(link_portable_units(&[(1, guest_definition)]).is_err());
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

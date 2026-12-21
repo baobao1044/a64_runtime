@@ -117,3 +117,19 @@ enough to launch it: the signed input path supplies only the launcher, and
 the input session has no transactional Activity stack. No admission checks
 were changed. Startup comparison does not exercise clicks, navigation, Back,
 or Android rendering.
+
+## Wave 10: bounded LinearLayout widget state
+
+The Windows Release comparison reuses the same signed Wave 3 APK, with
+Wave 9 as its baseline. Original `SettingsActivity.onCreate(Bundle)` calls
+`LinearLayout(Context)` at code-unit PC 5, `setOrientation(I)V` at PC 9,
+and `addView(View)V` at PCs 22, 45, 69 and 93.
+
+The portable model can build an in-memory LinearLayout in the current
+Activity context. It defaults to horizontal and supports both documented
+[orientation values](https://developer.android.com/reference/android/widget/LinearLayout.html#attr_android:orientation).
+Initialized views are added in order, with a shared view budget and parent
+checks. A view cannot be reparented or made its own ancestor. The existing
+single-leaf frame is not a LinearLayout renderer; attaching a layout as the
+content root is still explicitly unsupported. Navigation and signed APK
+admission are unchanged.

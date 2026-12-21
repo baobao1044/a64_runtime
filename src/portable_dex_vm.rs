@@ -30,6 +30,7 @@ const STRING: &str = "Ljava/lang/String;";
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_TEXT_VALUES: usize = 64;
 const MAX_BUILDER_UTF16: usize = 1024;
+const LINEAR_LAYOUT: &str = dex::PORTABLE_LINEAR_LAYOUT;
 const STRING_BUILDER: &str = dex::PORTABLE_STRING_BUILDER;
 const MAX_FIELDS: usize = 512;
 const PUBLIC: u32 = 1;
@@ -289,6 +290,7 @@ impl PortableProgram {
                     CONTEXT,
                     VIEW,
                     TEXT_VIEW,
+                    LINEAR_LAYOUT,
                     BUTTON,
                     INTENT,
                     STRING_BUILDER,
@@ -1253,6 +1255,21 @@ struct TextView {
     context: Option<usize>,
     listener: Option<usize>,
     text: Option<String>,
+    parent: Option<usize>,
+    layout: Option<LinearLayout>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum LayoutOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct LinearLayout {
+    orientation: LayoutOrientation,
+    children: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -1379,6 +1396,8 @@ fn validate_text(value: &str) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextCall {
     Construct,
+    SetOrientation,
+    AddView,
     SetText,
     Attach,
     GetString,
@@ -1639,7 +1658,7 @@ impl PortableProgram {
                         continue;
                     }
                     if let Some(ty_name) = self.unit.types.get(usize::from(ty.0))
-                        && matches!(ty_name.as_str(), TEXT_VIEW | BUTTON)
+                        && matches!(ty_name.as_str(), TEXT_VIEW | BUTTON | LINEAR_LAYOUT)
                     {
                         let at_limit = run.at_object_limit();
                         let scene = run
@@ -1935,6 +1954,14 @@ impl PortableProgram {
         }
         let activity_owner = self.activity.is_some_and(|a| self.is_subtype(r.owner, a));
         let ty = self.ty(r.owner);
+        if dex::portable_linear_layout_reference(ty, &r.name, r.params, r.returns, r.param_kind) {
+            return match (kind, r.name.as_str()) {
+                (InvokeKind::Direct, "<init>") => Some(TextCall::Construct),
+                (InvokeKind::Virtual, "setOrientation") => Some(TextCall::SetOrientation),
+                (InvokeKind::Virtual, "addView") => Some(TextCall::AddView),
+                _ => None,
+            };
+        }
         match (kind, r.name.as_str(), r.param_kind, r.returns) {
             (InvokeKind::Direct, "<init>", PortableParamKind::Context, PortableReturn::Void)
                 if matches!(ty, TEXT_VIEW | BUTTON) =>
@@ -2028,10 +2055,57 @@ impl PortableProgram {
                         "constructor owner does not match allocated SDK view",
                     ));
                 }
-                if v.context.replace(activity).is_some() {
+                if v.context.is_some() {
                     return Err(Runtime("SDK view initialized more than once"));
                 }
+                v.context = Some(activity);
+                if self.ty(v.type_id) == LINEAR_LAYOUT {
+                    v.layout = Some(LinearLayout::default());
+                }
                 (DispatchKind::Constructor, v.type_id)
+            }
+            (TextCall::SetOrientation, [Value::TextView(view), orientation]) => {
+                let orientation = match orientation.int()? {
+                    0 => LayoutOrientation::Horizontal,
+                    1 => LayoutOrientation::Vertical,
+                    _ => return Err(Runtime("LinearLayout orientation must be 0 or 1")),
+                };
+                let target = scene.views.get_mut(*view)
+                    .filter(|v| v.context == Some(activity) && v.type_id == symbol.owner)
+                    .ok_or(Runtime("setOrientation requires an initialized LinearLayout"))?;
+                target.layout.as_mut()
+                    .ok_or(Runtime("setOrientation requires an initialized LinearLayout"))?
+                    .orientation = orientation;
+                (DispatchKind::Virtual, target.type_id)
+            }
+            (TextCall::AddView, [Value::TextView(parent), Value::TextView(child)]) => {
+                let container = scene.views.get(*parent)
+                    .filter(|v| v.context == Some(activity) && v.type_id == symbol.owner && v.layout.is_some())
+                    .ok_or(Runtime("addView requires an initialized LinearLayout"))?;
+                let receiver = container.type_id;
+                let child_view = scene.views.get(*child)
+                    .filter(|v| v.context == Some(activity))
+                    .ok_or(Runtime("addView requires an initialized same-Context child View"))?;
+                if child_view.parent.is_some() || scene.attached == Some(*child) {
+                    return Err(Runtime("addView child already has a parent or is the attached root"));
+                }
+                let mut ancestor = Some(*parent);
+                for _ in 0..scene.views.len() {
+                    let Some(id) = ancestor else { break; };
+                    if id == *child {
+                        return Err(Runtime("addView would create a view cycle"));
+                    }
+                    ancestor = scene.views.get(id)
+                        .ok_or(Runtime("invalid view ancestry"))?.parent;
+                }
+                if ancestor.is_some() {
+                    return Err(Runtime("invalid view ancestry"));
+                }
+                scene.views[*parent].layout.as_mut()
+                    .ok_or(Runtime("addView requires an initialized LinearLayout"))?
+                    .children.push(*child);
+                scene.views[*child].parent = Some(*parent);
+                (DispatchKind::Virtual, receiver)
             }
             (TextCall::SetText, [Value::TextView(view), string]) => {
                 let value = match string {
@@ -2072,12 +2146,14 @@ impl PortableProgram {
             (TextCall::Attach, [Value::Ref(context), Value::TextView(view)])
                 if startup && *context == activity =>
             {
-                if !scene
-                    .views
-                    .get(*view)
-                    .is_some_and(|v| v.context == Some(activity))
-                {
-                    return Err(Runtime("setContentView requires the initialized SDK view"));
+                let root = scene.views.get(*view)
+                    .filter(|v| v.context == Some(activity))
+                    .ok_or(Runtime("setContentView requires the initialized SDK view"))?;
+                if root.parent.is_some() {
+                    return Err(Runtime("setContentView cannot attach a parented View"));
+                }
+                if root.layout.is_some() {
+                    return Err(Runtime("LinearLayout root rendering is not supported"));
                 }
                 scene.attached = Some(*view);
                 (DispatchKind::Virtual, class)
@@ -2627,6 +2703,146 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_linear_layout_program(attach: Option<u16>) -> (PortableProgram, [u16; 4]) {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let layout = unit.types.len() as u16;
+        unit.types.push(LINEAR_LAYOUT.into());
+        let leaf = unit.types.iter().position(|ty| ty == TEXT_VIEW).unwrap() as u16;
+        let method_id = |owner, name| unit.methods.iter().position(|r| {
+            r.name == name && unit.types[usize::from(r.owner)] == owner
+        }).unwrap() as u16;
+        let parent_ctor = method_id(ACTIVITY, "onCreate");
+        let leaf_ctor = method_id(TEXT_VIEW, "<init>");
+        let attach_id = unit.methods.iter().position(|r| r.name == "setContentView").unwrap() as u16;
+        let on_create = method_id(TEXT_LITERAL, "onCreate");
+        let ctor = unit.methods.len() as u16;
+        let orient = ctor + 1;
+        let add = ctor + 2;
+        for (name, param_kind) in [
+            ("<init>", PortableParamKind::Context),
+            ("setOrientation", PortableParamKind::Ints),
+            ("addView", PortableParamKind::View),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner: layout, name: name.into(), params: 1, param_kind,
+                returns: PortableReturn::Void, bundle_param: false,
+            });
+        }
+
+        // v4 is the real Activity Context, v5 its incoming null Bundle.
+        // v0 is the vertical root, v2 a default-horizontal nested layout.
+        let mut code = vec![
+            0x206f, parent_ctor, 0x0054,
+            0x0022, layout, 0x2070, ctor, 0x0040,
+            0x1312, 0x206e, orient, 0x0030,
+            0x0122, leaf, 0x2070, leaf_ctor, 0x0041,
+            0x206e, add, 0x0010,
+            0x0222, layout, 0x2070, ctor, 0x0042,
+            0x206e, add, 0x0020,
+            0x0322, leaf, 0x2070, leaf_ctor, 0x0043,
+            0x206e, add, 0x0032,
+            0x0322, leaf, 0x2070, leaf_ctor, 0x0043, // independent leaf
+        ];
+        if let Some(view_reg) = attach {
+            code.extend([0x206e, attach_id, (view_reg << 4) | 4]);
+        }
+        code.push(0x000e);
+        let on_create = patch(&mut unit, on_create);
+        on_create.outgoing = 2;
+        on_create.body.registers = 6;
+        on_create.body.code = code;
+        (PortableProgram::from_unit(unit).unwrap(), [ctor, orient, add, attach_id])
+    }
+
+    #[test]
+    fn portable_linear_layout_bytecode_builds_ordered_nested_view_tree_without_rendering() {
+        let (vm, _) = portable_linear_layout_program(None);
+        let mut run = Execution::new(128, &vm.static_initializers);
+        run.text = Some(TextScene::new(None, false));
+        vm.cold_activity(vm.identify_activity(TEXT_LITERAL).unwrap(), None, &mut run).unwrap();
+        let scene = run.text.as_ref().unwrap();
+        assert_eq!(scene.views.len(), 5);
+        assert_eq!(scene.views[0].layout, Some(LinearLayout {
+            orientation: LayoutOrientation::Vertical, children: vec![1, 2],
+        }));
+        assert_eq!(scene.views[2].layout, Some(LinearLayout {
+            orientation: LayoutOrientation::Horizontal, children: vec![3],
+        }));
+        assert_eq!(scene.views.iter().map(|v| v.parent).collect::<Vec<_>>(),
+            [None, Some(0), Some(0), Some(2), None]);
+        assert_eq!(scene.attached, None);
+        for (view_reg, error) in [
+            (0, "LinearLayout root rendering is not supported"),
+            (1, "setContentView cannot attach a parented View"),
+        ] {
+            let (vm, _) = portable_linear_layout_program(Some(view_reg));
+            assert_eq!(vm.run_text_activity(TEXT_LITERAL, None, 128), Err(Runtime(error)));
+        }
+    }
+
+    #[test]
+    fn portable_linear_layout_allocation_obeys_shared_object_limit() {
+        let (vm, _) = portable_linear_layout_program(None);
+        let mut run = Execution::new(128, &vm.static_initializers);
+        run.text = Some(TextScene::new(None, false));
+        for _ in 1..MAX_OBJECTS {
+            run.new_intent().unwrap();
+        }
+        assert_eq!(
+            vm.cold_activity(vm.identify_activity(TEXT_LITERAL).unwrap(), None, &mut run),
+            Err(PortableError::Text(PortableTextError::ViewLimit))
+        );
+        assert_eq!(run.objects.len() + run.intents.len(), MAX_OBJECTS);
+        assert!(run.text.as_ref().unwrap().views.is_empty());
+    }
+
+    #[test]
+    fn portable_linear_layout_rejected_operations_leave_tree_and_attachment_unchanged() {
+        let (vm, [ctor, orient, add, attach]) = portable_linear_layout_program(None);
+        let entry = vm.identify_activity(TEXT_LITERAL).unwrap();
+        let site = Site { method: entry.on_create, pc: 0, opcode: 0x6e };
+        let mut run = Execution::new(128, &vm.static_initializers);
+        run.text = Some(TextScene::new(None, false));
+        let activity = vm.cold_activity(entry, None, &mut run).unwrap();
+        run.lifecycle = Some(activity.reference().unwrap());
+        let view = Value::TextView;
+        vm.invoke_text(site, TextCall::Attach, attach, &[activity, view(4)], &mut run).unwrap();
+        let scene_snapshot = |run: &Execution<'_>| {
+            let scene = run.text.as_ref().unwrap();
+            (scene.views.iter().map(|v| (v.context, v.parent, v.layout.clone())).collect::<Vec<_>>(),
+                scene.attached, run.trace.len())
+        };
+        let before = scene_snapshot(&run);
+        for (call, method, args) in [
+            (TextCall::AddView, add, [view(0), view(0)]), // self
+            (TextCall::AddView, add, [view(2), view(0)]), // ancestor
+            (TextCall::AddView, add, [view(0), view(1)]), // duplicate
+            (TextCall::AddView, add, [view(2), view(1)]), // reparent
+            (TextCall::AddView, add, [view(0), view(4)]), // scene root
+            (TextCall::AddView, add, [view(1), view(4)]), // wrong receiver
+            (TextCall::AddView, add, [view(0), Value::Null]),
+            (TextCall::SetOrientation, orient, [view(0), Value::Int(2)]),
+            (TextCall::Construct, ctor, [view(0), activity]),
+            (TextCall::Construct, ctor, [view(0), Value::Null]),
+        ] {
+            assert!(vm.invoke_text(site, call, method, &args, &mut run).is_err());
+            assert_eq!(scene_snapshot(&run), before);
+        }
+        let mut uninitialized = TextView { type_id: vm.reference(ctor).owner, ..TextView::default() };
+        let scene = run.text.as_mut().unwrap();
+        scene.views.push(uninitialized.clone());
+        // A non-local Context has no attach/adoption authority in this scene.
+        uninitialized.context = Some(usize::MAX);
+        scene.views.push(uninitialized);
+        let before = scene_snapshot(&run);
+        for invalid_child in [5, 6] {
+            assert!(vm.invoke_text(site, TextCall::AddView, add, &[view(0), view(invalid_child)], &mut run).is_err());
+        }
+        assert!(vm.invoke_text(site, TextCall::SetOrientation, orient, &[view(5), Value::Int(1)], &mut run).is_err());
+        assert_eq!(scene_snapshot(&run), before);
     }
 
     fn portable_start_activity_program(guest_override: bool) -> (PortableProgram, u16, u16, u16) {

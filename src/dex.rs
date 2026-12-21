@@ -5891,6 +5891,26 @@ const PORTABLE_VIEW: &str = "Landroid/view/View;";
 const PORTABLE_CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
 const PORTABLE_BUTTON: &str = "Landroid/widget/Button;";
 const PORTABLE_CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
+pub(crate) const PORTABLE_LINEAR_LAYOUT: &str = "Landroid/widget/LinearLayout;";
+
+pub(crate) fn portable_linear_layout_reference(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == PORTABLE_LINEAR_LAYOUT
+        && params == 1
+        && returns == PortableReturn::Void
+        && matches!(
+            (name, kind),
+            ("<init>", PortableParamKind::Context)
+                | ("setOrientation", PortableParamKind::Ints)
+                | ("addView", PortableParamKind::View)
+        )
+}
+
 pub(crate) const PORTABLE_STRING_BUILDER: &str = "Ljava/lang/StringBuilder;";
 
 pub(crate) fn portable_string_builder_reference(
@@ -6104,6 +6124,12 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || string_builder,
             "unsupported portable StringBuilder method reference",
         )?;
+        let linear_layout =
+            portable_linear_layout_reference(owner_type, name, params, returns, param_kind);
+        check(
+            owner_type != PORTABLE_LINEAR_LAYOUT || linear_layout,
+            "unsupported portable LinearLayout method reference",
+        )?;
         let text_ctor = name == "<init>"
             && params == 1
             && returns == PortableReturn::Void
@@ -6137,6 +6163,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         check(
             if name == "<init>" {
                 text_ctor
+                    || linear_layout
                     || intent_context_class
                     || (returns == PortableReturn::Void
                         && params == 0
@@ -6159,6 +6186,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                     | PortableParamKind::OnClickListener
             ) && returns != PortableReturn::String)
                 || text_ctor
+                || linear_layout
                 || text_set
                 || get_string
                 || string_builder

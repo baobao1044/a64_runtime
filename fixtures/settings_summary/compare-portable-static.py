@@ -39,6 +39,11 @@ COMPARISONS = {
         "unsupported portable Intent parameter prototype",
         "unsupported portable method name or constructor signature",
     ),
+    "wave10-linear-layout": (
+        "01167ff1895fa5bcc493e6dcaef6873df9dc755d",
+        "unsupported portable method name or constructor signature",
+        "unsupported framework view reference",
+    ),
 }
 
 
