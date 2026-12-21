@@ -956,6 +956,7 @@ pub(crate) fn decode_portable_body(
             | 0x13
             | 0x15
             | 0x1a
+            | 0x1c
             | 0x22
             | 0x29
             | 0x32..=0x3d
@@ -1010,6 +1011,7 @@ enum Value {
     Ref(usize),
     TextView(usize),
     Intent(usize),
+    ActivityClass(u16),
     StringBuilder(usize),
     LiteralString(u32),
     ResolvedString(usize),
@@ -1025,7 +1027,7 @@ impl Value {
     fn object_value(self) -> Result<Self> {
         match self {
             Self::Null | Self::Zero => Ok(Self::Null),
-            Self::Ref(_) | Self::Intent(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(self)
             }
             _ => Err(Runtime("expected initialized reference or null")),
@@ -1034,7 +1036,7 @@ impl Value {
     fn is_zero(self) -> Result<bool> {
         match self {
             Self::Null | Self::Zero => Ok(true),
-            Self::Ref(_) | Self::Intent(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(false)
             }
             _ => Ok(self.int()? == 0),
@@ -1047,6 +1049,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
@@ -1056,6 +1059,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
@@ -1098,6 +1102,8 @@ enum IntentExtra {
 #[derive(Clone, Default)]
 struct GuestIntent {
     initialized: bool,
+    // VM-linked class identity, not a package lookup or a navigation request.
+    component: Option<u16>,
     extras: BTreeMap<String, IntentExtra>,
 }
 
@@ -1182,7 +1188,7 @@ impl Execution<'_> {
         }
         let value = self.new_intent()?;
         let Value::Intent(id) = value else { unreachable!() };
-        self.intents[id] = GuestIntent { initialized: true, extras: entries };
+        self.intents[id] = GuestIntent { initialized: true, component: None, extras: entries };
         Ok(value)
     }
     fn new_builder(&mut self) -> Result<Value> {
@@ -1601,6 +1607,13 @@ impl PortableProgram {
                         ValueKind::Object => v.object_value()?,
                         ValueKind::Scalar => Value::Int(v.int()?),
                     };
+                }
+                Op::ConstClass { dst, ty } => {
+                    let class = self.concrete_activity_component(ty.0)?;
+                    if class.flags & PUBLIC == 0 && !self.same_package(r.owner, ty.0) {
+                        return Err(Runtime("Activity class literal is inaccessible"));
+                    }
+                    regs[idx(dst)] = Value::ActivityClass(ty.0);
                 }
                 Op::NewInstance { dst, ty } => {
                     if self.unit.types.get(usize::from(ty.0)).is_some_and(|ty| ty == STRING_BUILDER) {
@@ -2130,10 +2143,45 @@ impl PortableProgram {
         Ok(result)
     }
 
+    fn concrete_activity_component(&self, ty: u16) -> Result<&dex::PortableClass> {
+        let class = self.class(ty)
+            .ok_or(Runtime("Intent component is not an owned guest class"))?;
+        if class.flags & ABSTRACT != 0
+            || !self.activity.is_some_and(|activity| self.is_subtype(ty, activity))
+        {
+            return Err(Runtime("Intent component must be a concrete guest Activity"));
+        }
+        Ok(class)
+    }
+
     fn invoke_intent(
         &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
     ) -> Result<Option<Value>> {
         let symbol = self.reference(id);
+        let explicit = dex::portable_intent_context_class_constructor(
+            self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
+        );
+        if explicit && !symbol.bundle_param {
+            let (InvokeKind::Direct, [Value::Intent(id_value), Value::Ref(context), Value::ActivityClass(component)]) =
+                (kind, args) else {
+                    return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+                };
+            let context = run.object(*context)?;
+            if context.status != Status::Ready
+                || !self.activity.is_some_and(|activity| self.is_subtype(context.class, activity))
+            {
+                return Err(Runtime("Intent Context must be an initialized guest Activity"));
+            }
+            self.concrete_activity_component(*component)?;
+            let intent = run.intents.get_mut(*id_value).ok_or(Runtime("missing guest Intent"))?;
+            if intent.initialized {
+                return Err(Runtime("Intent initialized more than once"));
+            }
+            intent.component = Some(*component);
+            intent.initialized = true;
+            self.record(run, site, DispatchKind::Constructor, id, id, Some(symbol.owner));
+            return Ok(None);
+        }
         if symbol.bundle_param || !dex::portable_intent_reference(
             self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
         ) {
@@ -2513,6 +2561,108 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_explicit_intent_program() -> (PortableProgram, [u16; 5]) {
+        let mut unit = dex::read_portable_unit(&field_activity()).unwrap();
+        let activity = unit.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        let owner = unit.methods[9].owner;
+        let target = unit.types.len() as u16;
+        let intent = target + 1;
+        let abstract_target = intent + 1;
+        unit.types.extend([
+            "Lcom/example/fieldlifecycle/SecondActivity;".into(),
+            INTENT.into(),
+            "Lcom/example/fieldlifecycle/AbstractActivity;".into(),
+        ]);
+        for (id, flags) in [(target, PUBLIC), (abstract_target, PUBLIC | ABSTRACT)] {
+            unit.classes.push(dex::PortableClass {
+                type_id: id, super_type: activity, flags, interface: None,
+                fields: Vec::new(), members: Vec::new(),
+            });
+        }
+        let key = unit.strings.len() as u16;
+        unit.strings.push("count".into());
+        let ctor = unit.methods.len() as u16;
+        let put = ctor + 1;
+        let empty = put + 1;
+        for (name, params, param_kind, returns) in [
+            ("<init>", 2, PortableParamKind::ContextClass, PortableReturn::Void),
+            ("putExtra", 2, PortableParamKind::StringInt, PortableReturn::Intent),
+            ("<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner: intent, name: name.into(), params, param_kind, returns, bundle_param: false,
+            });
+        }
+        let report = patch(&mut unit, 9);
+        report.outgoing = 3;
+        report.body.registers = 5;
+        report.body.code = vec![
+            0x0022, intent, 0x011c, owner, 0x1307, 0x3070, ctor, 0x0340,
+            0x011a, key, 0x0213, 19, 0x306e, put, 0x0210, 0x030c,
+            0x3032, 3, 0x000f, // Fluently returned the first actual Intent.
+            0x0322, intent, 0x011c, target, 0x3070, ctor, 0x0143,
+            0x0213, (-13i16) as u16, 0x011a, key, 0x306e, put, 0x0213,
+            0x020f,
+        ];
+        (PortableProgram::from_unit(unit).unwrap(), [owner, target, abstract_target, ctor, empty])
+    }
+
+    #[test]
+    fn portable_explicit_intent_bytecode_keeps_components_and_extras_per_object() {
+        let (vm, [owner, target, _, _, empty]) = portable_explicit_intent_program();
+        let class = vm.ty(owner);
+        let mut run = Execution::new(256, &vm.static_initializers);
+        let context = vm.cold_activity(vm.identify_activity(class).unwrap(), None, &mut run).unwrap();
+        assert_eq!(vm.execute(9, &[context], &mut run, 1).unwrap(), Some(Value::Int(-13)));
+        assert_eq!(run.intents.len(), 2);
+        for (object, component, count) in [(0, owner, 19), (1, target, -13)] {
+            let intent = &run.intents[object];
+            assert!(intent.initialized);
+            assert_eq!(intent.component, Some(component));
+            assert!(matches!(intent.extras.get("count"), Some(IntentExtra::Int(n)) if *n == count));
+        }
+        let intent = run.new_intent().unwrap();
+        let site = Site { method: 9, pc: 0, opcode: 0x70 };
+        vm.invoke_intent(site, InvokeKind::Direct, empty, &[intent], &mut run).unwrap();
+        assert!(run.intents[2].initialized);
+        assert_eq!(run.intents[2].component, None);
+        assert!(run.intents[2].extras.is_empty());
+        run.explicit_launch_intent(&[("count", 0)]).unwrap();
+        assert_eq!(run.intents[3].component, None);
+    }
+
+    #[test]
+    fn portable_explicit_intent_rejects_forged_target_or_invalid_context_without_mutation() {
+        let (vm, [owner, target, abstract_target, ctor, _]) = portable_explicit_intent_program();
+        let mut run = Execution::new(256, &vm.static_initializers);
+        let context = vm.cold_activity(vm.identify_activity(vm.ty(owner)).unwrap(), None, &mut run).unwrap();
+        let fresh = run.new_object(owner).unwrap();
+        let non_activity = vm.unit.classes.iter().find(|c| vm.concrete_activity_component(c.type_id).is_err()
+            && c.type_id != abstract_target).unwrap().type_id;
+        let non_activity_ref = run.new_object(non_activity).unwrap();
+        let Value::Ref(id) = non_activity_ref else { panic!("expected guest reference") };
+        run.objects[id].status = Status::Ready;
+        let intent = run.new_intent().unwrap();
+        let site = Site { method: 9, pc: 0, opcode: 0x70 };
+        for (kind, ctx, component) in [
+            (InvokeKind::Direct, Value::Null, Value::ActivityClass(target)),
+            (InvokeKind::Direct, fresh, Value::ActivityClass(target)),
+            (InvokeKind::Direct, non_activity_ref, Value::ActivityClass(target)),
+            (InvokeKind::Direct, context, Value::Int(i32::from(target))),
+            (InvokeKind::Direct, context, Value::ActivityClass(non_activity)),
+            (InvokeKind::Direct, context, Value::ActivityClass(abstract_target)),
+            (InvokeKind::Direct, context, Value::ActivityClass(u16::MAX)),
+            (InvokeKind::Virtual, context, Value::ActivityClass(target)),
+        ] {
+            assert!(vm.invoke_intent(site, kind, ctor, &[intent, ctx, component], &mut run).is_err());
+            assert!(!run.intents[0].initialized);
+            assert_eq!(run.intents[0].component, None);
+        }
+        vm.invoke_intent(site, InvokeKind::Direct, ctor, &[intent, context, Value::ActivityClass(target)], &mut run).unwrap();
+        assert!(vm.invoke_intent(site, InvokeKind::Direct, ctor, &[intent, context, Value::ActivityClass(owner)], &mut run).is_err());
+        assert_eq!(run.intents[0].component, Some(target));
     }
 
     fn portable_string_builder_program() -> (PortableProgram, u16) {

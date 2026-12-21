@@ -86,3 +86,19 @@ The new component tests exercise actual guest builder allocation, exact
 append overloads, fluent identity, UTF-16 bounds, and immutable String
 snapshots. The component's expected `Summary: 2` value is not a rendering
 or navigation result from the signed two-screen app.
+
+## Wave 8: explicit Intent target metadata
+
+The Windows Release comparison reuses the original signed Wave 3 APK at
+SHA-256 `0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9`
+and compares against Wave 7. Compiled `SettingsActivity.onClick(View)` loads
+the `SummaryActivity` class at code-unit PC 28 and invokes
+`Intent(Context, Class)` at PC 30.
+
+The portable VM supports capturing a linked guest Activity class as explicit
+destination metadata on a new Intent, with a live initialized guest Activity
+as the context. A class token is not a public reflection API, an authenticated
+manifest component, or approval to dispatch. The no-argument constructor
+still creates an Intent without a target; integer extras do not change it.
+`startActivity`, Activity transitions, and Android rendering remain outside
+this slice. The comparison tests signed startup only, not the two-screen flow.

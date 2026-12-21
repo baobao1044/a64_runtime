@@ -29,6 +29,11 @@ COMPARISONS = {
         "unsupported portable reference return prototype",
         "unsupported portable parameter type",
     ),
+    "wave8-explicit-intent": (
+        "8d02553d188f8c735483fda89e82b17314c6c7bc",
+        "unsupported portable parameter type",
+        "unsupported portable Intent parameter prototype",
+    ),
 }
 
 

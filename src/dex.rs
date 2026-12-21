@@ -5817,6 +5817,7 @@ pub enum PortableParamKind {
     StringInt,
     Bundle,
     Context,
+    ContextClass,
     CharSequence,
     View,
     OnClickListener,
@@ -5920,6 +5921,20 @@ pub(crate) fn portable_activity_get_intent(
         && params == 0
         && returns == PortableReturn::Intent
         && kind == PortableParamKind::Ints
+}
+
+pub(crate) fn portable_intent_context_class_constructor(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == PORTABLE_INTENT
+        && name == "<init>"
+        && params == 2
+        && returns == PortableReturn::Void
+        && kind == PortableParamKind::ContextClass
 }
 
 pub(crate) fn portable_intent_reference(
@@ -6045,11 +6060,17 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         let get_intent = owner_type != PORTABLE_INTENT
             && portable_activity_get_intent(name, params, returns, param_kind)
             && activity_owner();
+        let intent_context_class =
+            portable_intent_context_class_constructor(owner_type, name, params, returns, param_kind);
         check(
             (owner_type != PORTABLE_INTENT
-                && param_kind != PortableParamKind::StringInt
+                && !matches!(
+                    param_kind,
+                    PortableParamKind::StringInt | PortableParamKind::ContextClass
+                )
                 && returns != PortableReturn::Intent)
                 || portable_intent_reference(owner_type, name, params, returns, param_kind)
+                || intent_context_class
                 || get_intent,
             "unsupported portable Intent method reference",
         )?;
@@ -6096,6 +6117,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         check(
             if name == "<init>" {
                 text_ctor
+                    || intent_context_class
                     || (returns == PortableReturn::Void
                         && params == 0
                         && param_kind == PortableParamKind::Ints)
@@ -6440,6 +6462,25 @@ impl<'a> Reader<'a> {
             _ => return Err(DexError("unsupported portable return type")),
         };
         let off = word(self.b, row + 8)?;
+        if returns == PortableReturn::Void
+            && let Some(list) = type_lists.get(&off)
+            && let [context, class] = list.as_slice()
+            && portable_type(types, usize::from(*context))? == PORTABLE_CONTEXT
+            && portable_type(types, usize::from(*class))? == "Ljava/lang/Class;"
+        {
+            check(
+                self.same_string(word(self.b, row)?, "VLL")?,
+                "portable shorty does not match prototype",
+            )?;
+            return Ok((2, returns, PortableParamKind::ContextClass));
+        }
+        if returns == PortableReturn::Void
+            && let Some(list) = type_lists.get(&off)
+            && let [parameter] = list.as_slice()
+            && portable_type(types, usize::from(*parameter))? == PORTABLE_INTENT
+        {
+            return Err(DexError("unsupported portable Intent parameter prototype"));
+        }
         if matches!(returns, PortableReturn::Int | PortableReturn::Intent)
             && let Some(list) = type_lists.get(&off)
             && let [text, int] = list.as_slice()
@@ -6904,6 +6945,55 @@ mod portable_static_value_tests {
         assert_eq!(portable_static_int_values(&[1, 4, 3, 0], 1, true).unwrap(), [3]);
         assert!(portable_static_int_values(&[1, 4, 3, 1], 1, true).is_err());
         assert!(portable_static_int_values(&[1, 4, 3, 0, 0, 0, 0], 1, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod portable_explicit_intent_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn portable_explicit_intent_context_class_has_exact_proto_and_symbol() {
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&16u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&20u32.to_le_bytes());
+        bytes[16..21].copy_from_slice(b"\x03VLL\0");
+        let mut tables = [Table { n: 0, p: 0, width: 0 }; 6];
+        tables[0] = Table { n: 1, p: 0, width: 4 };
+        tables[2] = Table { n: 1, p: 4, width: 12 };
+        let reader = Reader {
+            b: &bytes,
+            tables,
+            sections: BTreeMap::from([(0x2002, Section { count: 1, start: 16, end: 21 })]),
+        };
+        let types = ["V", PORTABLE_CONTEXT, "Ljava/lang/Class;", PORTABLE_INTENT].map(str::to_owned);
+        let (params, returns, kind) = reader
+            .portable_prototype(0, &types, &BTreeMap::from([(20, vec![1, 2])]))
+            .unwrap();
+        assert_eq!(
+            (params, returns, kind),
+            (2, PortableReturn::Void, PortableParamKind::ContextClass)
+        );
+        assert!(portable_intent_context_class_constructor(
+            PORTABLE_INTENT, "<init>", params, returns, kind,
+        ));
+        for (owner, name) in [
+            ("Lexample/Intent;", "<init>"),
+            (PORTABLE_CONTEXT, "<init>"),
+            (PORTABLE_INTENT, "startActivity"),
+        ] {
+            assert!(!portable_intent_context_class_constructor(owner, name, params, returns, kind));
+        }
+        assert_eq!(
+            reader.portable_prototype(0, &types, &BTreeMap::from([(20, vec![3])])),
+            Err(DexError("unsupported portable Intent parameter prototype"))
+        );
+        for invalid in [vec![2, 1], vec![1, 3], vec![1], vec![3], vec![1, 2, 3]] {
+            assert!(!matches!(
+                reader.portable_prototype(0, &types, &BTreeMap::from([(20, invalid)])),
+                Ok((_, _, PortableParamKind::ContextClass))
+            ));
+        }
     }
 }
 

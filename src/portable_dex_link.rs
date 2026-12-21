@@ -6,7 +6,8 @@ use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
-        PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_intent_reference,
+        PORTABLE_STRING_BUILDER, portable_activity_get_intent,
+        portable_intent_context_class_constructor, portable_intent_reference,
         portable_string_builder_reference,
     },
     dex_decode::Op,
@@ -151,6 +152,13 @@ fn reserve(count: usize, rest: &mut usize, what: &'static str) -> Result<()> {
     Ok(())
 }
 
+struct ConstClassUse {
+    origin: u32,
+    method: u16,
+    pc: usize,
+    target: u16,
+}
+
 /// Link canonical units 1..=N, preserving raw guest instruction length and
 /// PCs. DEX-local symbols are interned by full descriptor and signature.
 /// Duplicate definitions are not accepted even if their bodies are identical.
@@ -258,6 +266,7 @@ pub fn link_portable_units(inputs: &[(u32, PortableDexUnit)]) -> Result<LinkedPo
         class_units: vec![None; types.len()],
     };
     let mut code_left = MAX_CODE_TOTAL;
+    let mut class_operands = Vec::new();
     for local in &locals {
         let field_ids: Vec<_> = local.fields.iter().map(|key| fields[key]).collect();
         let method_ids: Vec<_> = local.methods.iter().map(|key| methods[key]).collect();
@@ -285,6 +294,7 @@ pub fn link_portable_units(inputs: &[(u32, PortableDexUnit)]) -> Result<LinkedPo
                 &field_ids,
                 &method_ids,
                 &mut code_left,
+                &mut class_operands,
             )?);
         }
     }
@@ -292,7 +302,7 @@ pub fn link_portable_units(inputs: &[(u32, PortableDexUnit)]) -> Result<LinkedPo
         .unit
         .classes
         .sort_unstable_by_key(|class| class.type_id);
-    validate_linked(&linked.unit, &fields, &methods)?;
+    validate_linked(&linked.unit, &fields, &methods, &class_operands)?;
     Ok(linked)
 }
 
@@ -387,6 +397,7 @@ impl<'a> Local<'a> {
         fields: &[u16],
         methods: &[u16],
         budget: &mut usize,
+        class_operands: &mut Vec<ConstClassUse>,
     ) -> Result<PortableClass> {
         if class.fields.len() > fields.len() || class.members.len() > methods.len() {
             return Err(invalid(
@@ -467,7 +478,7 @@ impl<'a> Local<'a> {
             reserve(body.code.len(), budget, "aggregate code units")?;
             let mut rewritten = definition.clone();
             rewritten.id = methods[i];
-            self.relocate_body(definition, &mut rewritten, fields, methods)?;
+            self.relocate_body(definition, &mut rewritten, fields, methods, class_operands)?;
             out_methods.push(rewritten);
         }
         if interface.is_some() && !has_callback {
@@ -492,6 +503,7 @@ impl<'a> Local<'a> {
         rewritten: &mut PortableMethod,
         fields: &[u16],
         methods: &[u16],
+        class_operands: &mut Vec<ConstClassUse>,
     ) -> Result<()> {
         let decoded =
             decode_portable_body(original.body.registers, &original.body.code).map_err(|err| {
@@ -551,7 +563,9 @@ impl<'a> Local<'a> {
                 continue;
             }
             let (old, table) = match insn.op {
-                Op::NewInstance { ty, .. } => (ty.0, self.types.as_slice()),
+                Op::NewInstance { ty, .. } | Op::ConstClass { ty, .. } => {
+                    (ty.0, self.types.as_slice())
+                }
                 Op::GetField { field, .. } | Op::PutField { field, .. }
                 | Op::GetStaticInt { field, .. } => (field.0, fields),
                 Op::Invoke { method, args, .. } => {
@@ -566,6 +580,14 @@ impl<'a> Local<'a> {
             let pos = insn.pc + 1;
             if pos >= insn.next_pc || original.body.code.get(pos).copied() != Some(old) {
                 return Err(bad());
+            }
+            if matches!(insn.op, Op::ConstClass { .. }) {
+                class_operands.push(ConstClassUse {
+                    origin: self.ordinal,
+                    method: original.id,
+                    pc: insn.pc,
+                    target: replacement,
+                });
             }
             rewritten.body.code[pos] = replacement;
         }
@@ -600,6 +622,15 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
         // Link-time ancestry is checked after all owned classes are known.
         return owner != PORTABLE_INTENT;
     }
+    if method.param_kind == PortableParamKind::ContextClass {
+        return portable_intent_context_class_constructor(
+            owner,
+            &method.name,
+            method.params,
+            method.returns,
+            method.param_kind,
+        );
+    }
     if owner == PORTABLE_INTENT
         || method.param_kind == PortableParamKind::StringInt
         || method.returns == PortableReturn::Intent
@@ -614,6 +645,7 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     }
     match method.param_kind {
         PortableParamKind::String | PortableParamKind::StringInt => false,
+        PortableParamKind::ContextClass => false,
         Bundle => {
             method.name == "onCreate"
                 && method.returns == PortableReturn::Void
@@ -707,6 +739,7 @@ fn validate_linked(
     unit: &PortableDexUnit,
     fields: &BTreeMap<FieldKey<'_>, u16>,
     methods: &BTreeMap<MethodKey<'_>, u16>,
+    class_operands: &[ConstClassUse],
 ) -> Result<()> {
     let mut classes = vec![None; unit.types.len()];
     let mut field_defined = vec![false; unit.fields.len()];
@@ -723,6 +756,23 @@ fn validate_linked(
     let mut chains = vec![Vec::new(); unit.types.len()];
     for class in &unit.classes {
         chains[usize::from(class.type_id)] = lineage(class.type_id, unit, &classes)?;
+    }
+    for operand in class_operands {
+        let target = usize::from(operand.target);
+        // Only owned concrete definitions enter the class map. Implementing
+        // an allowed listener interface does not disqualify an Activity.
+        // Validated ancestry can span all input DEX units.
+        if classes[target].is_none()
+            || !chains[target]
+                .last()
+                .is_some_and(|last| unit.types[usize::from(*last)] == ACTIVITY)
+        {
+            return Err(PortableLinkError::InvalidOperand {
+                origin: operand.origin,
+                method: operand.method,
+                pc: operand.pc,
+            });
+        }
     }
     for key in fields.keys() {
         let owner = usize::from(key.owner);
@@ -793,6 +843,9 @@ fn validate_linked(
                 key.param_kind,
             ),
             PortableParamKind::Bundle => owner_desc == ACTIVITY,
+            PortableParamKind::ContextClass => portable_intent_context_class_constructor(
+                owner_desc, key.name, key.params, key.returns, key.param_kind,
+            ),
             PortableParamKind::Context | PortableParamKind::CharSequence => {
                 matches!(owner_desc.as_str(), TEXT_VIEW | BUTTON)
             }
@@ -1204,6 +1257,85 @@ mod string_tests {
         unit.methods[first].params = 1;
         unit.methods[first].param_kind = PortableParamKind::String;
         assert!(link_portable_units(&[(1, unit)]).is_err());
+    }
+
+    #[test]
+    fn portable_explicit_intent_relocates_only_owned_activity_class_literals() {
+        const TARGET: &str = "Laaa/ExplicitTarget;";
+        let mut source = literal();
+        let mut destination = source.clone();
+        let target_def = usize::from(destination.classes[0].type_id);
+        destination.types[target_def] = TARGET.into();
+        let local_target = source.types.len() as u16;
+        source.types.push(TARGET.into());
+        let local_intent = source.types.len() as u16;
+        source.types.push(PORTABLE_INTENT.into());
+        let local_ctor = source.methods.len() as u16;
+        source.methods.push(PortableMethodRef {
+            owner: local_intent,
+            name: "<init>".into(),
+            params: 2,
+            returns: PortableReturn::Void,
+            param_kind: PortableParamKind::ContextClass,
+            bundle_param: false,
+        });
+        let method = source.classes[0]
+            .members
+            .iter_mut()
+            .find(|method| method.kind == PortableMethodKind::Virtual)
+            .unwrap();
+        let local_method = method.id;
+        assert_eq!(method.body.incoming, 2);
+        method.body.registers = 4;
+        method.outgoing = 3;
+        // new-instance v0, Intent; const-class v1, Target;
+        // invoke-direct {v0, p0(v2), v1}, Intent.<init>; return-void
+        method.body.code = vec![
+            0x0022, local_intent, 0x011c, local_target, 0x3070, local_ctor, 0x0120, 0x000e,
+        ];
+        let linked = link_portable_units(&[(1, source.clone()), (2, destination.clone())]).unwrap();
+        let global_type = linked.unit.types.iter().position(|ty| ty == TARGET).unwrap();
+        assert_ne!(usize::from(local_target), global_type);
+        assert_eq!(linked.class_units[global_type], Some(2));
+        let global_intent = linked.unit.types.iter().position(|ty| ty == PORTABLE_INTENT).unwrap();
+        let global_ctor = linked.unit.methods.iter().position(|method| {
+            usize::from(method.owner) == global_intent
+                && portable_intent_context_class_constructor(
+                    PORTABLE_INTENT,
+                    &method.name,
+                    method.params,
+                    method.returns,
+                    method.param_kind,
+                )
+        }).unwrap();
+        assert!(linked.unit.classes.iter().any(|class| class.members.iter().any(|method| {
+            method.body.code.as_slice()
+                == [
+                    0x0022, global_intent as u16, 0x011c, global_type as u16, 0x3070,
+                    global_ctor as u16, 0x0120, 0x000e,
+                ]
+        })));
+
+        let mut wrong_owner = source.clone();
+        wrong_owner.methods[usize::from(local_ctor)].owner = wrong_owner.classes[0].type_id;
+        assert!(link_portable_units(&[(1, wrong_owner), (2, destination.clone())]).is_err());
+
+        let expected = Err(PortableLinkError::InvalidOperand {
+            origin: 1,
+            method: local_method,
+            pc: 2,
+        });
+        assert_eq!(link_portable_units(&[(1, source.clone())]), expected);
+        let root = destination.types.iter().position(|ty| ty == ROOT).unwrap_or_else(|| {
+            destination.types.push(ROOT.into());
+            destination.types.len() - 1
+        });
+        destination.classes[0].super_type = root as u16;
+        assert_eq!(link_portable_units(&[(1, source.clone()), (2, destination)]), expected);
+        let framework = source.types.iter().position(|ty| ty == ACTIVITY).unwrap();
+        source.classes[0].members.iter_mut().find(|m| m.id == local_method).unwrap()
+            .body.code[3] = framework as u16;
+        assert_eq!(link_portable_units(&[(1, source)]), expected);
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

@@ -131,6 +131,10 @@ pub enum Op {
         dst: Register,
         ty: TypeId,
     },
+    ConstClass {
+        dst: Register,
+        ty: TypeId,
+    },
     GetField {
         kind: ValueKind,
         dst: Register,
@@ -450,6 +454,13 @@ fn decode_with_profile(
                     width,
                 )
             }
+            0x1c if profile == DecodeProfile::Portable => (
+                Op::ConstClass {
+                    dst: reg(u16::from(a))?,
+                    ty: TypeId(read(1)?),
+                },
+                2,
+            ),
             0x22 => {
                 let ty = TypeId(read(1)?);
                 (
@@ -977,6 +988,22 @@ mod tests {
                 Err(DecodeError::Unsupported { pc: 0, opcode })
             );
         }
+    }
+
+    #[test]
+    fn portable_explicit_intent_const_class_is_portable_only() {
+        let code = [0x011c, 0x1234, 0x000e];
+        let decoded = decode_portable(2, &code).unwrap();
+        assert_eq!(
+            decoded.instructions()[0].op,
+            Op::ConstClass { dst: Register(1), ty: TypeId(0x1234) }
+        );
+        assert_eq!(decoded.instructions()[0].next_pc, 2);
+        assert_eq!(decode(2, &code), Err(DecodeError::Unsupported { pc: 0, opcode: 0x1c }));
+        assert_eq!(
+            decode_legacy_integer(2, &code),
+            Err(DecodeError::Unsupported { pc: 0, opcode: 0x1c })
+        );
     }
 
     #[test]
