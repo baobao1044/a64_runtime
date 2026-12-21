@@ -5891,6 +5891,20 @@ const PORTABLE_VIEW: &str = "Landroid/view/View;";
 const PORTABLE_CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
 const PORTABLE_BUTTON: &str = "Landroid/widget/Button;";
 const PORTABLE_CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
+pub(crate) fn portable_set_text_resource(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == TEXT_VIEW
+        && name == "setText"
+        && params == 1
+        && returns == PortableReturn::Void
+        && kind == PortableParamKind::Ints
+}
+
 pub(crate) const PORTABLE_LINEAR_LAYOUT: &str = "Landroid/widget/LinearLayout;";
 
 pub(crate) fn portable_linear_layout_reference(
@@ -6135,6 +6149,8 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             && returns == PortableReturn::Void
             && param_kind == PortableParamKind::Context
             && matches!(owner_type, TEXT_VIEW | PORTABLE_BUTTON);
+        let text_set_resource =
+            portable_set_text_resource(owner_type, name, params, returns, param_kind);
         let text_set = name == "setText"
             && params == 1
             && returns == PortableReturn::Void
@@ -6209,6 +6225,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             !matches!(owner_type, TEXT_VIEW | PORTABLE_BUTTON | PORTABLE_VIEW)
                 || text_ctor
                 || text_set
+                || text_set_resource
                 || register_listener,
             "unsupported framework view reference",
         )?;
@@ -7468,6 +7485,27 @@ mod portable_text_metadata_tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-literal-v2.apk");
     const RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-a-v2.apk");
+
+    #[test]
+    fn portable_text_resource_requires_exact_textview_integer_overload() {
+        use super::{PortableParamKind, PortableReturn, portable_set_text_resource};
+        assert!(portable_set_text_resource(
+            "Landroid/widget/TextView;",
+            "setText",
+            1,
+            PortableReturn::Void,
+            PortableParamKind::Ints,
+        ));
+        for (owner, name, count, returns, kind) in [
+            ("Landroid/widget/Button;", "setText", 1, PortableReturn::Void, PortableParamKind::Ints),
+            ("Landroid/widget/TextView;", "setText", 2, PortableReturn::Void, PortableParamKind::Ints),
+            ("Landroid/widget/TextView;", "setText", 1, PortableReturn::Int, PortableParamKind::Ints),
+            ("Landroid/widget/TextView;", "setText", 1, PortableReturn::Void, PortableParamKind::CharSequence),
+            ("Landroid/widget/TextView;", "other", 1, PortableReturn::Void, PortableParamKind::Ints),
+        ] {
+            assert!(!portable_set_text_resource(owner, name, count, returns, kind));
+        }
+    }
 
     #[test]
     fn mutf8_preserves_nul_and_astral_guest_literal_without_accepting_utf8_or_overlong_sequences() {

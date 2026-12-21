@@ -44,6 +44,11 @@ COMPARISONS = {
         "unsupported portable method name or constructor signature",
         "unsupported framework view reference",
     ),
+    "wave11-text-resource": (
+        "92996cedc8f46cf7bb01d8de8f5dea5904109f1a",
+        "unsupported framework view reference",
+        "unsupported portable text method reference",
+    ),
 }
 
 

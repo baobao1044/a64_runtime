@@ -9,7 +9,7 @@ use crate::{
         PORTABLE_LINEAR_LAYOUT,
         PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_activity_start_activity,
         portable_intent_context_class_constructor, portable_intent_reference,
-        portable_linear_layout_reference, portable_string_builder_reference,
+        portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -896,6 +896,9 @@ fn validate_linked(
             PortableParamKind::Ints if key.returns == PortableReturn::String || get_intent => {
                 activity_owner
             }
+            PortableParamKind::Ints if portable_set_text_resource(
+                owner_desc, key.name, key.params, key.returns, key.param_kind,
+            ) => true,
             PortableParamKind::Ints => {
                 key.name == "<init>"
                     && matches!(owner_desc.as_str(), ROOT | ACTIVITY | PORTABLE_INTENT)
@@ -1468,6 +1471,41 @@ mod string_tests {
         let mut guest_definition = unit;
         guest_definition.classes[0].type_id = owner;
         assert!(link_portable_units(&[(1, guest_definition)]).is_err());
+    }
+
+    #[test]
+    fn portable_text_resource_links_exact_framework_signature() {
+        let mut unit = literal();
+        let owner = unit.types.iter().position(|ty| ty == TEXT_VIEW).unwrap() as u16;
+        let index = unit.methods.len();
+        unit.methods.push(PortableMethodRef {
+            owner,
+            name: "setText".into(),
+            params: 1,
+            returns: PortableReturn::Void,
+            param_kind: PortableParamKind::Ints,
+            bundle_param: false,
+        });
+        // The literal fixture's existing CharSequence overload also remains linked.
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+
+        let mut bad_owner = unit.clone();
+        let button = match bad_owner.types.iter().position(|ty| ty == BUTTON) {
+            Some(existing) => existing as u16,
+            None => {
+                bad_owner.types.push(BUTTON.into());
+                (bad_owner.types.len() - 1) as u16
+            }
+        };
+        bad_owner.methods[index].owner = button;
+        assert!(link_portable_units(&[(1, bad_owner)]).is_err());
+
+        let mut bad_return = unit.clone();
+        bad_return.methods[index].returns = PortableReturn::Int;
+        assert!(link_portable_units(&[(1, bad_return)]).is_err());
+
+        unit.methods[index].params = 2;
+        assert!(link_portable_units(&[(1, unit)]).is_err());
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

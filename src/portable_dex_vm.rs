@@ -29,6 +29,7 @@ const CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
 const STRING: &str = "Ljava/lang/String;";
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_TEXT_VALUES: usize = 64;
+const MAX_TEXT_RESOURCE_SETS: usize = 64;
 const MAX_BUILDER_UTF16: usize = 1024;
 const LINEAR_LAYOUT: &str = dex::PORTABLE_LINEAR_LAYOUT;
 const STRING_BUILDER: &str = dex::PORTABLE_STRING_BUILDER;
@@ -1144,6 +1145,7 @@ struct Execution<'a> {
     intents: Vec<GuestIntent>,
     builders: Vec<GuestStringBuilder>,
     strings: Vec<String>,
+    resource_text_sets: usize,
     static_ints: BTreeMap<u16, i32>,
     lifecycle: Option<usize>,
     click_activity: Option<usize>,
@@ -1161,6 +1163,7 @@ impl Execution<'_> {
             intents: Vec::new(),
             builders: Vec::new(),
             strings: Vec::new(),
+            resource_text_sets: 0,
             static_ints: static_initializers.clone(),
             lifecycle: None,
             click_activity: None,
@@ -1340,6 +1343,7 @@ impl PortableInputSession<'_> {
         // No guest register survives callbacks, and framework strings cannot
         // enter fields. Retain view text, not old scratch string handles.
         candidate.strings.clear();
+        candidate.resource_text_sets = 0;
         self.program.execute(
             callback,
             &[Value::Ref(listener), Value::TextView(id)],
@@ -1393,12 +1397,20 @@ fn validate_text(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolve_text_resource(table: &[u8], id: u32) -> Result<String> {
+    let value = crate::arsc_label::resolve_string(table, id)
+        .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(id)))?;
+    validate_text(&value)?;
+    Ok(value)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextCall {
     Construct,
     SetOrientation,
     AddView,
     SetText,
+    SetTextResource,
     Attach,
     GetString,
     SetListener,
@@ -1954,6 +1966,11 @@ impl PortableProgram {
         }
         let activity_owner = self.activity.is_some_and(|a| self.is_subtype(r.owner, a));
         let ty = self.ty(r.owner);
+        if kind == InvokeKind::Virtual
+            && dex::portable_set_text_resource(ty, &r.name, r.params, r.returns, r.param_kind)
+        {
+            return Some(TextCall::SetTextResource);
+        }
         if dex::portable_linear_layout_reference(ty, &r.name, r.params, r.returns, r.param_kind) {
             return match (kind, r.name.as_str()) {
                 (InvokeKind::Direct, "<init>") => Some(TextCall::Construct),
@@ -2127,6 +2144,22 @@ impl PortableProgram {
                 v.text = Some(value.clone());
                 (DispatchKind::Virtual, v.type_id)
             }
+            (TextCall::SetTextResource, [Value::TextView(view), number]) => {
+                let v = scene.views.get_mut(*view)
+                    .filter(|v| v.context == Some(activity)
+                        && self.view_assignable(v.type_id, symbol.owner))
+                    .ok_or(Runtime("setText resource requires the initialized, assignable SDK view"))?;
+                let res_id = number.int()? as u32;
+                let table = scene.resources
+                    .ok_or(PortableError::Text(PortableTextError::MissingResourceTable))?;
+                if run.resource_text_sets >= MAX_TEXT_RESOURCE_SETS {
+                    return Err(PortableError::Text(PortableTextError::TextLimit));
+                }
+                let value = resolve_text_resource(table, res_id)?;
+                run.resource_text_sets += 1;
+                v.text = Some(value);
+                (DispatchKind::Virtual, v.type_id)
+            }
             (TextCall::SetListener, [Value::TextView(view), _]) if startup && scene.allow_input => {
                 let listener = listener_id.ok_or(Input(PortableInputError::InvalidListener))?;
                 let v = scene
@@ -2166,9 +2199,7 @@ impl PortableProgram {
                 if run.strings.len() == MAX_TEXT_VALUES {
                     return Err(PortableError::Text(PortableTextError::TextLimit));
                 }
-                let value = crate::arsc_label::resolve_string(table, res_id)
-                    .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(res_id)))?;
-                validate_text(&value)?;
+                let value = resolve_text_resource(table, res_id)?;
                 result = Some(Value::ResolvedString(run.strings.len()));
                 run.strings.push(value);
                 (DispatchKind::Virtual, class)
@@ -3896,6 +3927,123 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
     const WRONG_RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    fn portable_text_resource_method(unit: &mut PortableDexUnit) -> u16 {
+        let owner = unit.types.iter().position(|ty| ty == TEXT_VIEW)
+            .unwrap_or_else(|| {
+                unit.types.push(TEXT_VIEW.into());
+                unit.types.len() - 1
+            }) as u16;
+        let id = unit.methods.len() as u16;
+        unit.methods.push(dex::PortableMethodRef {
+            owner, name: "setText".into(), params: 1, returns: PortableReturn::Void,
+            param_kind: PortableParamKind::Ints, bundle_param: false,
+        });
+        id
+    }
+
+    #[test]
+    fn portable_text_resource_bytecode_uses_same_id_in_real_owned_tables() {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let method = portable_text_resource_method(&mut unit);
+        let body = &mut patch(&mut unit, 5).body.code;
+        body[11] = method;
+        body.splice(8..10, [0x0014, 0x0001, 0x7f01]); // const v0, 0x7f010001
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        for (apk, expected) in [
+            (RESOURCE_A, "Café 58 ☀ <a>& A"),
+            (RESOURCE_B, "Chào 73 ☂ <b>& B"),
+        ] {
+            let table = crate::apk::read_resource_table(apk).unwrap();
+            let out = vm.run_text_activity(TEXT_LITERAL, Some(table), 128).unwrap();
+            assert_eq!(out.text, expected);
+            assert!(out.trace.iter().any(|edge| edge.selected.method == "setText"
+                && edge.selected.class == TEXT_VIEW));
+            assert!(!out.trace.iter().any(|edge| edge.selected.method == "getString"));
+        }
+        // Original CharSequence-only bytecode still works without any table.
+        let original = PortableProgram::from_dex(&dex).unwrap();
+        assert!(original.run_text_activity(TEXT_LITERAL, None, 128).is_ok());
+    }
+
+    fn portable_text_resource_callback(resource: u32) -> PortableProgram {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let method = portable_text_resource_method(&mut unit);
+        let callback = &mut patch(&mut unit, 6).body.code;
+        let end = callback.len() - 1;
+        // The original callback first writes both its count and CharSequence;
+        // resource setText now runs on that same Button through TextView owner.
+        callback.splice(end..end, [
+            0x0414, resource as u16, (resource >> 16) as u16,
+            0x206e, method, 0x0040,
+        ]);
+        PortableProgram::from_unit(unit).unwrap()
+    }
+
+    #[test]
+    fn portable_text_resource_invalid_missing_or_wrong_type_rolls_back_guest_callback() {
+        const ID: u32 = 0x7f010001;
+        let table = crate::apk::read_resource_table(RESOURCE_A).unwrap();
+        let mut wrong_type = table.to_vec();
+        let string_type: Vec<_> = "string".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let layout_type: Vec<_> = "layout".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let pos = wrong_type.windows(string_type.len()).position(|bytes| bytes == string_type)
+            .expect("fixture type-name pool contains UTF-16 string type");
+        wrong_type[pos..pos + string_type.len()].copy_from_slice(&layout_type);
+
+        for (id, resources, expected) in [
+            (ID, None, PortableTextError::MissingResourceTable),
+            (0x7f01007f, Some(table), PortableTextError::InvalidResource(0x7f01007f)),
+            (ID, Some(wrong_type.as_slice()), PortableTextError::InvalidResource(ID)),
+        ] {
+            let vm = portable_text_resource_callback(id);
+            let mut session = vm.start_input_activity(TAP_SCREEN, resources, 128).unwrap();
+            let handle = session.handle().unwrap();
+            let fields = session.run.objects[session.activity].fields.clone();
+            for _ in 0..2 {
+                assert_eq!(session.click(handle, 128), Err(PortableError::Text(expected.clone())));
+                assert_eq!(session.frame(), BEFORE);
+                assert_eq!(session.run.objects[session.activity].fields, fields);
+                let scene = session.run.text.as_ref().unwrap();
+                assert_eq!(scene.views[scene.attached.unwrap()].text.as_deref(), Some(BEFORE));
+                assert_eq!(session.handle(), Some(handle));
+            }
+        }
+
+        let vm = portable_text_resource_callback(ID);
+        let mut session = vm.start_input_activity(TAP_SCREEN, Some(table), 128).unwrap();
+        let handle = session.handle().unwrap();
+        assert_eq!(session.click(handle, 128).unwrap().text, "Café 58 ☀ <a>& A");
+    }
+
+    #[test]
+    fn portable_text_resource_setter_budget_does_not_replace_text_on_rejection() {
+        let vm = portable_text_resource_callback(0x7f010001);
+        let table = crate::apk::read_resource_table(RESOURCE_A).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, Some(table), 128).unwrap();
+        session.run.click_activity = Some(session.activity);
+        let view = session.run.text.as_ref().unwrap().attached.unwrap();
+        let site = Site { method: 6, pc: 28, opcode: 0x6e };
+        let method = (vm.unit.methods.len() - 1) as u16;
+        for _ in 0..MAX_TEXT_RESOURCE_SETS {
+            vm.invoke_text(site, TextCall::SetTextResource, method,
+                &[Value::TextView(view), Value::Int(0x7f010001)], &mut session.run).unwrap();
+        }
+        assert_eq!(
+            vm.invoke_text(site, TextCall::SetTextResource, method,
+                &[Value::TextView(view), Value::Int(0x7f010000)], &mut session.run),
+            Err(PortableError::Text(PortableTextError::TextLimit))
+        );
+        assert_eq!(session.run.text.as_ref().unwrap().views[view].text.as_deref(), Some("Café 58 ☀ <a>& A"));
+        assert_eq!(session.run.resource_text_sets, MAX_TEXT_RESOURCE_SETS);
+        assert!(session.run.strings.is_empty());
+        // A new event gets its own budget; it doesn't inherit scratch work.
+        let handle = session.handle().unwrap();
+        assert_eq!(session.click(handle, 128).unwrap().text, "Café 58 ☀ <a>& A");
+        assert_eq!(session.run.resource_text_sets, 1);
+    }
 
     #[test]
     fn signed_text_actual_activity_and_each_sdk_call_are_executed() {

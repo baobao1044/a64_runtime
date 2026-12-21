@@ -133,3 +133,20 @@ checks. A view cannot be reparented or made its own ancestor. The existing
 single-leaf frame is not a LinearLayout renderer; attaching a layout as the
 content root is still explicitly unsupported. Navigation and signed APK
 admission are unchanged.
+
+## Wave 11: resource-backed TextView.setText(int)
+
+The Windows Release comparison uses the original signed Wave 3 APK and
+Wave 10 as the baseline. In the original `SettingsActivity.onCreate(Bundle)`,
+the `sget` at code-unit PC 17 loads `R.string.settings` (0x7f010000), which
+`TextView.setText(I)V` consumes at PC 19.
+
+The portable model treats the int as an exact resource ID, not decimal text,
+as specified by [TextView.setText(int)](https://developer.android.com/reference/android/widget/TextView#setText(int)).
+The signed worker supplies the authenticated package table through its
+existing path. Lookup uses the existing bounded default-string and alias
+rules, caps direct resource writes at 64 per event, and changes text only
+after successful lookup and validation. A missing table, missing ID or
+wrong resource value type fails without
+changing the current view. The `CharSequence` overload, layout rendering
+limits, Activity navigation and APK admission are unchanged.
