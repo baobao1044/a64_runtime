@@ -6,7 +6,7 @@ use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
-        PORTABLE_STRING_BUILDER, portable_activity_get_intent,
+        PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_activity_start_activity,
         portable_intent_context_class_constructor, portable_intent_reference,
         portable_string_builder_reference,
     },
@@ -613,6 +613,15 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
             method.param_kind,
         );
     }
+    if method.param_kind == PortableParamKind::Intent {
+        return owner != PORTABLE_INTENT
+            && portable_activity_start_activity(
+                &method.name,
+                method.params,
+                method.returns,
+                method.param_kind,
+            );
+    }
     if portable_activity_get_intent(
         &method.name,
         method.params,
@@ -645,7 +654,7 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     }
     match method.param_kind {
         PortableParamKind::String | PortableParamKind::StringInt => false,
-        PortableParamKind::ContextClass => false,
+        PortableParamKind::ContextClass | PortableParamKind::Intent => false,
         Bundle => {
             method.name == "onCreate"
                 && method.returns == PortableReturn::Void
@@ -683,6 +692,16 @@ fn valid_declaration(
     listener: bool,
 ) -> bool {
     if portable_activity_get_intent(
+        &reference.name,
+        reference.params,
+        reference.returns,
+        reference.param_kind,
+    ) {
+        return definition.kind == PortableMethodKind::Virtual
+            && definition.flags & 1 != 0
+            && definition.flags & !0x11 == 0;
+    }
+    if portable_activity_start_activity(
         &reference.name,
         reference.params,
         reference.returns,
@@ -826,6 +845,9 @@ fn validate_linked(
             key.name, key.params, key.returns, key.param_kind,
         );
         // The signature has already been checked, so every case is exact.
+        let start_activity = portable_activity_start_activity(
+            key.name, key.params, key.returns, key.param_kind,
+        );
         let framework = match key.param_kind {
             _ if owner_desc == PORTABLE_STRING_BUILDER => portable_string_builder_reference(
                 owner_desc,
@@ -842,6 +864,7 @@ fn validate_linked(
                 key.returns,
                 key.param_kind,
             ),
+            PortableParamKind::Intent => start_activity && activity_owner,
             PortableParamKind::Bundle => owner_desc == ACTIVITY,
             PortableParamKind::ContextClass => portable_intent_context_class_constructor(
                 owner_desc, key.name, key.params, key.returns, key.param_kind,
@@ -861,7 +884,7 @@ fn validate_linked(
                     && matches!(owner_desc.as_str(), ROOT | ACTIVITY | PORTABLE_INTENT)
             }
         };
-        if !(framework || (!get_intent && bundle_ok && callback_ok && resolution)) {
+        if !(framework || (!get_intent && !start_activity && bundle_ok && callback_ok && resolution)) {
             return Err(PortableLinkError::UnresolvedMethod {
                 owner: owner_desc.clone(),
                 name: key.name.to_owned(),
@@ -1336,6 +1359,58 @@ mod string_tests {
         source.classes[0].members.iter_mut().find(|m| m.id == local_method).unwrap()
             .body.code[3] = framework as u16;
         assert_eq!(link_portable_units(&[(1, source)]), expected);
+    }
+
+    #[test]
+    fn portable_start_activity_requires_activity_ancestry_and_public_virtual_override() {
+        let mut unit = literal();
+        let owner = unit.classes[0].type_id;
+        let activity = unit.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        let id = unit.methods.len() as u16;
+        unit.methods.push(PortableMethodRef {
+            owner,
+            name: "startActivity".into(),
+            params: 1,
+            returns: PortableReturn::Void,
+            param_kind: PortableParamKind::Intent,
+            bundle_param: false,
+        });
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+        let mut framework = unit.clone();
+        framework.methods[usize::from(id)].owner = activity;
+        link_portable_units(&[(1, framework)]).unwrap();
+
+        for ty in ["Lexample/Other;", PORTABLE_INTENT] {
+            let mut wrong_owner = unit.clone();
+            wrong_owner.methods[usize::from(id)].owner = wrong_owner.types.len() as u16;
+            wrong_owner.types.push(ty.into());
+            assert!(link_portable_units(&[(1, wrong_owner)]).is_err());
+        }
+        let mut wrong_name = unit.clone();
+        wrong_name.methods[usize::from(id)].name = "otherMethod".into();
+        assert!(link_portable_units(&[(1, wrong_name)]).is_err());
+
+        let mut method = unit.classes[0].members[0].clone();
+        method.id = id;
+        method.flags = 1;
+        method.kind = PortableMethodKind::Virtual;
+        method.body.incoming = 2;
+        method.body.registers = 2;
+        method.body.code = vec![0x000e];
+        method.outgoing = 0;
+        unit.classes[0].members.push(method);
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+
+        for (kind, flags) in [
+            (PortableMethodKind::Virtual, 2),
+            (PortableMethodKind::Virtual, 4),
+            (PortableMethodKind::Static, 9),
+        ] {
+            let method = unit.classes[0].members.last_mut().unwrap();
+            method.kind = kind;
+            method.flags = flags;
+            assert!(link_portable_units(&[(1, unit.clone())]).is_err());
+        }
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

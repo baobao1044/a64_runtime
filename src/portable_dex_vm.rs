@@ -358,10 +358,14 @@ impl PortableProgram {
                     && method.kind == PortableMethodKind::Virtual
                     && method.flags & PUBLIC != 0
                     && method.flags & !(PUBLIC | FINAL) == 0;
+                let start_override = is_start_activity(r)
+                    && method.kind == PortableMethodKind::Virtual
+                    && method.flags & PUBLIC != 0
+                    && method.flags & !(PUBLIC | FINAL) == 0;
                 if (!matches!(
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
-                ) && !click_def)
+                ) && !click_def && !start_override)
                     || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder)
                     || (r.returns == PortableReturn::Intent && !launch_override)
                 {
@@ -464,6 +468,11 @@ impl PortableProgram {
                 && !self.activity.is_some_and(|activity| self.is_subtype(class.type_id, activity))
             {
                 return Err(InvalidUnit("getIntent override requires Activity ancestry"));
+            }
+            if class.members.iter().any(|method| is_start_activity(self.reference(method.id)))
+                && !self.activity.is_some_and(|activity| self.is_subtype(class.type_id, activity))
+            {
+                return Err(InvalidUnit("startActivity override requires Activity ancestry"));
             }
             for method in class
                 .members
@@ -1382,6 +1391,11 @@ struct ActivityEntry {
     on_create: u16,
 }
 
+fn is_start_activity(r: &PortableMethodRef) -> bool {
+    !r.bundle_param
+        && dex::portable_activity_start_activity(&r.name, r.params, r.returns, r.param_kind)
+}
+
 fn is_launch_getter(r: &PortableMethodRef) -> bool {
     !r.bundle_param && dex::portable_activity_get_intent(&r.name, r.params, r.returns, r.param_kind)
 }
@@ -2283,6 +2297,55 @@ impl PortableProgram {
         Ok(Some(launch))
     }
 
+    fn invoke_start_activity(
+        &self,
+        site: Site,
+        kind: InvokeKind,
+        id: u16,
+        args: &[Value],
+        run: &mut Execution<'_>,
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        let reference = self.reference(id);
+        if kind != InvokeKind::Virtual
+            || !is_start_activity(reference)
+            || !self.activity.is_some_and(|activity| self.is_subtype(reference.owner, activity))
+        {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let [receiver, intent] = args else {
+            return Err(Runtime("startActivity expects a receiver and one Intent"));
+        };
+        let object = run.object(receiver.reference()?)?;
+        let class = object.class;
+        if object.status != Status::Ready || !self.is_subtype(class, reference.owner) {
+            return Err(Runtime("startActivity receiver is uninitialized or not assignable"));
+        }
+        let caller = self.reference(site.method).owner;
+        if self.class(reference.owner).is_some_and(|owner| owner.flags & PUBLIC == 0)
+            && !self.same_package(caller, reference.owner)
+        {
+            return Err(Runtime("startActivity reference owner is not accessible"));
+        }
+        let intent = run.initialized_intent(*intent)?;
+        if let Some(selected) = self.find_member(class, reference, true) {
+            let target = self.member(selected).ok_or(Runtime("missing startActivity override"))?;
+            if target.kind != PortableMethodKind::Virtual || target.flags & PUBLIC == 0 {
+                return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+            }
+            self.record(run, site, DispatchKind::Virtual, id, selected, Some(class));
+            return self.execute(selected, args, run, depth + 1);
+        }
+
+        // A concrete linked class is not an authenticated manifest destination.
+        // The DEX-only program has neither that authority nor a retained Activity
+        // transition. Do not dispatch a successful SDK call or mutate state here.
+        let component = run.intents[intent].component
+            .ok_or(Runtime("inherited startActivity requires an explicit Activity component"))?;
+        self.concrete_activity_component(component)?;
+        Err(Runtime("inherited startActivity requires an authenticated manifest destination and retained Activity transition"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke(
         &self,
@@ -2304,6 +2367,9 @@ impl PortableProgram {
         }
         if self.ty(reference.owner) == INTENT {
             return self.invoke_intent(site, kind, id, args, run);
+        }
+        if is_start_activity(reference) {
+            return self.invoke_start_activity(site, kind, id, args, run, depth);
         }
         if is_launch_getter(reference) {
             return self.invoke_launch_getter(site, kind, id, args, run, depth);
@@ -2561,6 +2627,104 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_start_activity_program(guest_override: bool) -> (PortableProgram, u16, u16, u16) {
+        let (program, [owner, target, _, ctor, _]) = portable_explicit_intent_program();
+        let mut unit = program.unit;
+        let activity = unit.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        let sdk = unit.methods.len() as u16;
+        let authored = sdk + 1;
+        let put = ctor + 1;
+        // The inherited case uses a guest-owned method reference like the
+        // original APK. The override case starts from the SDK declaration.
+        let code = &mut patch(&mut unit, 9).body.code;
+        let last = code.len() - 1;
+        code.splice(last..last, [0x206e, if guest_override { sdk } else { authored }, 0x0034]);
+        for owner in [activity, owner] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner,
+                name: "startActivity".into(),
+                params: 1,
+                param_kind: PortableParamKind::Intent,
+                returns: PortableReturn::Void,
+                bundle_param: false,
+            });
+        }
+        if guest_override {
+            let key = unit.strings.len() as u16;
+            unit.strings.push("override".into());
+            let class = unit.classes.iter_mut().find(|class| class.type_id == owner).unwrap();
+            class.members.push(dex::PortableMethod {
+                id: authored,
+                flags: PUBLIC,
+                kind: PortableMethodKind::Virtual,
+                outgoing: 3,
+                body: dex::LifecycleMethod {
+                    registers: 4,
+                    incoming: 2,
+                    code: vec![0x001a, key, 0x0113, 73, 0x306e, put, 0x0103, 0x000e],
+                },
+            });
+        }
+        (PortableProgram::from_unit(unit).unwrap(), owner, target, sdk)
+    }
+
+    #[test]
+    fn portable_start_activity_inherited_fails_closed_without_manifest_authority() {
+        let (vm, owner, target, sdk) = portable_start_activity_program(false);
+        let mut run = Execution::new(256, &vm.static_initializers);
+        let source = vm.cold_activity(vm.identify_activity(vm.ty(owner)).unwrap(), None, &mut run).unwrap();
+        let blocked = Runtime("inherited startActivity requires an authenticated manifest destination and retained Activity transition");
+        assert_eq!(vm.execute(9, &[source], &mut run, 1), Err(blocked));
+        assert_eq!(run.intents.len(), 2);
+        assert_eq!(run.intents[1].component, Some(target));
+        assert!(!run.trace.iter().any(|edge| edge.selected.method == "startActivity"));
+        let site = Site { method: 9, pc: 0, opcode: 0x6e };
+        let before = (run.objects.len(), run.intents.len(), run.trace.len(), run.left, run.lifecycle);
+        assert!(matches!(
+            vm.invoke_start_activity(site, InvokeKind::Virtual, sdk, &[source, Value::Intent(1)], &mut run, 1),
+            Err(Runtime("inherited startActivity requires an authenticated manifest destination and retained Activity transition"))
+        ));
+        assert_eq!((run.objects.len(), run.intents.len(), run.trace.len(), run.left, run.lifecycle), before);
+        assert_eq!(run.intents[1].component, Some(target));
+        assert!(matches!(run.intents[1].extras.get("count"), Some(IntentExtra::Int(-13))));
+
+        let implicit = run.explicit_launch_intent(&[]).unwrap();
+        assert!(matches!(
+            vm.invoke_start_activity(site, InvokeKind::Virtual, sdk, &[source, implicit], &mut run, 1),
+            Err(Runtime("inherited startActivity requires an explicit Activity component"))
+        ));
+    }
+
+    #[test]
+    fn portable_start_activity_guest_override_executes_with_same_live_intent() {
+        let (vm, owner, target, sdk) = portable_start_activity_program(true);
+        let mut run = Execution::new(256, &vm.static_initializers);
+        let source = vm.cold_activity(vm.identify_activity(vm.ty(owner)).unwrap(), None, &mut run).unwrap();
+        let objects = run.objects.len();
+        assert_eq!(vm.execute(9, &[source], &mut run, 1).unwrap(), Some(Value::Int(-13)));
+        assert_eq!(run.objects.len(), objects); // No launched destination.
+        assert_eq!(run.intents.len(), 2);
+        assert_eq!(run.intents[1].component, Some(target));
+        assert!(matches!(run.intents[1].extras.get("override"), Some(IntentExtra::Int(73))));
+        assert!(!run.intents[0].extras.contains_key("override"));
+        assert!(run.trace.iter().any(|edge| edge.declared.class == ACTIVITY
+            && edge.declared.method == "startActivity" && edge.selected.class == vm.ty(owner)));
+
+        let fresh = run.new_intent().unwrap();
+        let site = Site { method: 9, pc: 0, opcode: 0x6e };
+        let trace_len = run.trace.len();
+        for (kind, receiver, arg) in [
+            (InvokeKind::Virtual, source, fresh),
+            (InvokeKind::Virtual, source, Value::Null),
+            (InvokeKind::Virtual, Value::Null, Value::Intent(1)),
+            (InvokeKind::Direct, source, Value::Intent(1)),
+            (InvokeKind::Super, source, Value::Intent(1)),
+        ] {
+            assert!(vm.invoke_start_activity(site, kind, sdk, &[receiver, arg], &mut run, 1).is_err());
+        }
+        assert_eq!(run.trace.len(), trace_len);
     }
 
     fn portable_explicit_intent_program() -> (PortableProgram, [u16; 5]) {

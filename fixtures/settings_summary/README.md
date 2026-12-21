@@ -102,3 +102,18 @@ manifest component, or approval to dispatch. The no-argument constructor
 still creates an Intent without a target; integer extras do not change it.
 `startActivity`, Activity transitions, and Android rendering remain outside
 this slice. The comparison tests signed startup only, not the two-screen flow.
+
+## Wave 9: scoped Activity.startActivity dispatch
+
+The Windows Release comparison reuses the same signed Wave 3 APK and checks
+Wave 8 against the Wave 9 candidate. In the original DEX, the compiled
+`SettingsActivity.onClick(View)` invokes inherited
+`startActivity(Intent):void` at code-unit PC 40.
+
+The portable model recognizes only the exact Activity method and checks the
+guest receiver and Intent kind. A genuine public guest override can run; the
+inherited framework call still fails closed. A DEX-linked destination is not
+enough to launch it: the signed input path supplies only the launcher, and
+the input session has no transactional Activity stack. No admission checks
+were changed. Startup comparison does not exercise clicks, navigation, Back,
+or Android rendering.

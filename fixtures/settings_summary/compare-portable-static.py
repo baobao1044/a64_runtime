@@ -34,6 +34,11 @@ COMPARISONS = {
         "unsupported portable parameter type",
         "unsupported portable Intent parameter prototype",
     ),
+    "wave9-start-activity": (
+        "6a718c5159b1662d52094e2d44bc840246e17f96",
+        "unsupported portable Intent parameter prototype",
+        "unsupported portable method name or constructor signature",
+    ),
 }
 
 

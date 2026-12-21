@@ -5818,6 +5818,7 @@ pub enum PortableParamKind {
     Bundle,
     Context,
     ContextClass,
+    Intent,
     CharSequence,
     View,
     OnClickListener,
@@ -5910,6 +5911,18 @@ pub(crate) fn portable_string_builder_reference(
 }
 
 pub(crate) const PORTABLE_INTENT: &str = "Landroid/content/Intent;";
+
+pub(crate) fn portable_activity_start_activity(
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    name == "startActivity"
+        && params == 1
+        && returns == PortableReturn::Void
+        && kind == PortableParamKind::Intent
+}
 
 pub(crate) fn portable_activity_get_intent(
     name: &str,
@@ -6060,6 +6073,13 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         let get_intent = owner_type != PORTABLE_INTENT
             && portable_activity_get_intent(name, params, returns, param_kind)
             && activity_owner();
+        let start_activity = owner_type != PORTABLE_INTENT
+            && portable_activity_start_activity(name, params, returns, param_kind)
+            && activity_owner();
+        check(
+            param_kind != PortableParamKind::Intent || start_activity,
+            "unsupported portable startActivity method reference",
+        )?;
         let intent_context_class =
             portable_intent_context_class_constructor(owner_type, name, params, returns, param_kind);
         check(
@@ -6153,7 +6173,8 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || bundle_param
                 || get_string
                 || set_content
-                || get_intent,
+                || get_intent
+                || start_activity,
             "unsupported framework Activity reference",
         )?;
         check(
@@ -6479,7 +6500,11 @@ impl<'a> Reader<'a> {
             && let [parameter] = list.as_slice()
             && portable_type(types, usize::from(*parameter))? == PORTABLE_INTENT
         {
-            return Err(DexError("unsupported portable Intent parameter prototype"));
+            check(
+                self.same_string(word(self.b, row)?, "VL")?,
+                "portable shorty does not match prototype",
+            )?;
+            return Ok((1, returns, PortableParamKind::Intent));
         }
         if matches!(returns, PortableReturn::Int | PortableReturn::Intent)
             && let Some(list) = type_lists.get(&off)
@@ -6779,8 +6804,15 @@ impl<'a> Reader<'a> {
                     reference.returns,
                     reference.param_kind,
                 );
+                let is_start_activity = portable_activity_start_activity(
+                    &reference.name,
+                    reference.params,
+                    reference.returns,
+                    reference.param_kind,
+                );
                 check(
                     is_get_intent
+                        || is_start_activity
                         || ((is_callback
                             || matches!(
                                 reference.param_kind,
@@ -6797,6 +6829,10 @@ impl<'a> Reader<'a> {
                 check(
                     !is_get_intent || (!direct && flags & 1 != 0 && flags & !0x11 == 0),
                     "portable getIntent override must be public virtual",
+                )?;
+                check(
+                    !is_start_activity || (!direct && flags & 1 != 0 && flags & !0x11 == 0),
+                    "portable startActivity override must be public virtual",
                 )?;
                 let ctor = reference.name == "<init>";
                 check(
@@ -6953,6 +6989,29 @@ mod portable_explicit_intent_metadata_tests {
     use super::*;
 
     #[test]
+    fn portable_start_activity_requires_exact_typed_intent_prototype() {
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&16u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&20u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(b"\x02VL\0");
+        let mut tables = [Table { n: 0, p: 0, width: 0 }; 6];
+        tables[0] = Table { n: 1, p: 0, width: 4 };
+        tables[2] = Table { n: 1, p: 4, width: 12 };
+        let reader = Reader {
+            b: &bytes,
+            tables,
+            sections: BTreeMap::from([(0x2002, Section { count: 1, start: 16, end: 20 })]),
+        };
+        let types = ["V", PORTABLE_INTENT].map(str::to_owned);
+        let (params, returns, kind) = reader
+            .portable_prototype(0, &types, &BTreeMap::from([(20, vec![1])]))
+            .unwrap();
+        assert!(portable_activity_start_activity("startActivity", params, returns, kind));
+        assert!(!portable_activity_start_activity("otherMethod", params, returns, kind));
+        assert!(reader.portable_prototype(0, &types, &BTreeMap::from([(20, vec![1, 1])])).is_err());
+    }
+
+    #[test]
     fn portable_explicit_intent_context_class_has_exact_proto_and_symbol() {
         let mut bytes = [0; 24];
         bytes[..4].copy_from_slice(&16u32.to_le_bytes());
@@ -6986,7 +7045,7 @@ mod portable_explicit_intent_metadata_tests {
         }
         assert_eq!(
             reader.portable_prototype(0, &types, &BTreeMap::from([(20, vec![3])])),
-            Err(DexError("unsupported portable Intent parameter prototype"))
+            Err(DexError("portable shorty does not match prototype"))
         );
         for invalid in [vec![2, 1], vec![1, 3], vec![1], vec![3], vec![1, 2, 3]] {
             assert!(!matches!(
