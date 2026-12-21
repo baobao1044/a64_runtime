@@ -11043,8 +11043,16 @@ pub fn run_apk_probe(archive: &[u8], fuel: u64) -> Result<ProbeReport, ProbeErro
             };
             let app_on_create_out = match app_attach_out {
                 CallOutcome::Returned(_) => {
+                    // Resolve guest overrides first; a framework declaration reaches
+                    // the modeled base implementation when the guest inherits it.
                     let sig = MethodSig {
-                        class: app_desc.clone(),
+                        class: if vm.is_assignable_to(&app_desc, "Landroid/app/Application;")
+                            && vm.resolve_virtual(&app_desc, "onCreate", "()V")?.is_none()
+                        {
+                            "Landroid/app/Application;".into()
+                        } else {
+                            app_desc.clone()
+                        },
                         name: "onCreate".into(),
                         proto: "()V".into(),
                     };

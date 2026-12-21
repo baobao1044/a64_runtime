@@ -440,7 +440,15 @@ fn axml_end_elem(ns: u32, name: u32) -> Vec<u8> {
 }
 
 fn build_manifest_xml(package: &str, launcher: &str) -> Vec<u8> {
-    let strings = [
+    build_manifest_xml_with_application(package, launcher, None)
+}
+
+fn build_manifest_xml_with_application(
+    package: &str,
+    launcher: &str,
+    application: Option<&str>,
+) -> Vec<u8> {
+    let mut strings = vec![
         "package",
         "name",
         "android",
@@ -456,6 +464,9 @@ fn build_manifest_xml(package: &str, launcher: &str) -> Vec<u8> {
         "android.intent.action.MAIN",
         "android.intent.category.LAUNCHER",
     ];
+    if let Some(application) = application {
+        strings.push(application);
+    }
     let mut node_hdr = Vec::new();
     node_hdr.extend_from_slice(&1u32.to_le_bytes());
     node_hdr.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -471,7 +482,16 @@ fn build_manifest_xml(package: &str, launcher: &str) -> Vec<u8> {
     body.extend(axml_chunk(0x0180, &[], &res_map));
     body.extend(axml_chunk(0x0100, &node_hdr, &ns_b));
     body.extend(axml_start_elem(no, 4, &[(no, 0, 10, 3, 10)]));
-    body.extend(axml_start_elem(no, 5, &[]));
+    let application_attrs = [(3, 1, 14, 3, 14)];
+    body.extend(axml_start_elem(
+        no,
+        5,
+        if application.is_some() {
+            &application_attrs
+        } else {
+            &[]
+        },
+    ));
     body.extend(axml_start_elem(no, 6, &[(3, 1, 11, 3, 11)]));
     body.extend(axml_start_elem(no, 7, &[]));
     body.extend(axml_start_elem(no, 8, &[(3, 1, 12, 3, 12)]));
@@ -5716,4 +5736,91 @@ fn wave17_native_settings_stub_and_class_new_instance() {
             .iter()
             .any(|c| c.contains("nativeSetRobloxChannel") && c.contains("[native-stub]"))
     );
+}
+
+#[test]
+fn application_lifecycle_precedes_activity_in_probe_cli() {
+    const APP: &str = "Lcom/example/lifecycle/OwnedApp;";
+    const ACT: &str = "Lcom/example/lifecycle/MainActivity;";
+    const APP_BASE: &str = "Landroid/app/Application;";
+    const ACT_BASE: &str = "Landroid/app/Activity;";
+    let mut b = DexBuilder::new();
+    let base_app_init = b.method_id(APP_BASE, "<init>", "V", &[]);
+    let app_init = b.method_id(APP, "<init>", "V", &[]);
+    let base_act_init = b.method_id(ACT_BASE, "<init>", "V", &[]);
+    let act_init = b.method_id(ACT, "<init>", "V", &[]);
+    let act_on_create = b.method_id(ACT, "onCreate", "V", &["Landroid/os/Bundle;"]);
+    let get_application = b.method_id(ACT_BASE, "getApplication", APP_BASE, &[]);
+
+    let mut app_ctor = inv(0x70, base_app_init, &[0]).to_vec();
+    app_ctor.push(0x000e);
+    let mut act_ctor = inv(0x70, base_act_init, &[0]).to_vec();
+    act_ctor.push(0x000e);
+    let mut act_body = inv(0x6e, get_application, &[1]).to_vec();
+    // Read the returned application's runtime class; a null receiver stops the probe.
+    act_body.push(0x000c);
+    let get_class = b.method_id("Ljava/lang/Object;", "getClass", "Ljava/lang/Class;", &[]);
+    act_body.extend_from_slice(&inv(0x6e, get_class, &[0]));
+    act_body.push(0x000e);
+    let dex = b.build(&[
+        DexClassSpec {
+            desc: APP,
+            super_desc: APP_BASE,
+            direct_methods: vec![DexMethodSpec {
+                mid: app_init,
+                registers: 1,
+                ins: 1,
+                insns: &app_ctor,
+                tries: vec![],
+            }],
+            virtual_methods: vec![],
+        },
+        DexClassSpec {
+            desc: ACT,
+            super_desc: ACT_BASE,
+            direct_methods: vec![DexMethodSpec {
+                mid: act_init,
+                registers: 1,
+                ins: 1,
+                insns: &act_ctor,
+                tries: vec![],
+            }],
+            virtual_methods: vec![DexMethodSpec {
+                mid: act_on_create,
+                registers: 3,
+                ins: 2,
+                insns: &act_body,
+                tries: vec![],
+            }],
+        },
+    ]);
+    let manifest = build_manifest_xml_with_application(
+        "com.example.lifecycle",
+        ".MainActivity",
+        Some(".OwnedApp"),
+    );
+    let apk = build_zip(&[("AndroidManifest.xml", &manifest), ("classes.dex", &dex)]);
+    let path = std::env::temp_dir().join(format!("a64-owned-lifecycle-{}.apk", std::process::id()));
+    std::fs::write(&path, apk).unwrap();
+    let outcome = std::process::Command::new(env!("CARGO_BIN_EXE_a64_runtime"))
+        .arg("apk-run-probe")
+        .arg(&path)
+        .output();
+    std::fs::remove_file(&path).unwrap();
+    let output = outcome.unwrap();
+    let trace = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(trace.contains("status=COMPLETED"), "{trace}");
+    let app = trace
+        .find("hook android.app.Application.onCreate()")
+        .unwrap_or_else(|| panic!("{trace}"));
+    let act = trace
+        .find("MainActivity;-><init>")
+        .unwrap_or_else(|| panic!("{trace}"));
+    assert!(app < act, "{trace}");
+    assert!(trace.contains(&format!("hook Object.getClass -> {APP}")), "{trace}");
 }
