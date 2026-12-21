@@ -1,0 +1,65 @@
+name: Owned Activity launch Intent comparison
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-6
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pinned-comparison:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d1ab1945b75c9bf11e1e5e6d958bae1a6586d6e8
+          path: wave5
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wave6
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-apk
+      - name: Install and verify the shared standard Rust compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+      - name: Build the unchanged Wave 5 runtime
+        working-directory: wave5
+        shell: pwsh
+        run: cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+      - name: Build and test the Wave 6 runtime
+        working-directory: wave6
+        shell: pwsh
+        run: |
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --lib portable_launch_intent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test portable_input
+      - name: Compare same owned signed APK before and after
+        shell: pwsh
+        run: |
+          python -B wave6/fixtures/settings_summary/compare-portable-static.py --comparison wave6-launch-intent --before wave5 --after wave6 --after-commit "$env:GITHUB_SHA" --fixture pinned-apk --out comparison-proof
+      - name: Preserve comparison evidence
+        if: ${{ always() && hashFiles('comparison-proof/comparison.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: settings-summary-launch-intent-comparison
+          path: comparison-proof/comparison.json
+          retention-days: 30
+          if-no-files-found: error

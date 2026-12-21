@@ -5889,6 +5889,18 @@ const PORTABLE_BUTTON: &str = "Landroid/widget/Button;";
 const PORTABLE_CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
 pub(crate) const PORTABLE_INTENT: &str = "Landroid/content/Intent;";
 
+pub(crate) fn portable_activity_get_intent(
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    name == "getIntent"
+        && params == 0
+        && returns == PortableReturn::Intent
+        && kind == PortableParamKind::Ints
+}
+
 pub(crate) fn portable_intent_reference(
     owner: &str,
     name: &str,
@@ -6003,19 +6015,23 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             .get(proto)
             .ok_or(DexError("portable prototype index outside table"))?;
         let name = r.linked_name(word(dex, row + 4)?)?;
-        check(
-            (owner_type != PORTABLE_INTENT
-                && param_kind != PortableParamKind::StringInt
-                && returns != PortableReturn::Intent)
-                || portable_intent_reference(owner_type, name, params, returns, param_kind),
-            "unsupported portable Intent method reference",
-        )?;
         let bundle_param = param_kind == PortableParamKind::Bundle;
         let activity_owner = || {
             cross_unit
                 || owner_type == ACTIVITY
                 || portable_activity_owner(owner, &class_rows, &types)
         };
+        let get_intent = owner_type != PORTABLE_INTENT
+            && portable_activity_get_intent(name, params, returns, param_kind)
+            && activity_owner();
+        check(
+            (owner_type != PORTABLE_INTENT
+                && param_kind != PortableParamKind::StringInt
+                && returns != PortableReturn::Intent)
+                || portable_intent_reference(owner_type, name, params, returns, param_kind)
+                || get_intent,
+            "unsupported portable Intent method reference",
+        )?;
         let text_ctor = name == "<init>"
             && params == 1
             && returns == PortableReturn::Void
@@ -6078,7 +6094,12 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             "unsupported portable text method reference",
         )?;
         check(
-            owner_type != ACTIVITY || name == "<init>" || bundle_param || get_string || set_content,
+            owner_type != ACTIVITY
+                || name == "<init>"
+                || bundle_param
+                || get_string
+                || set_content
+                || get_intent,
             "unsupported framework Activity reference",
         )?;
         check(
@@ -6403,6 +6424,13 @@ impl<'a> Reader<'a> {
             )?;
             return Ok((2, returns, PortableParamKind::StringInt));
         }
+        if returns == PortableReturn::Intent && off == 0 {
+            check(
+                self.same_string(word(self.b, row)?, "L")?,
+                "portable shorty does not match prototype",
+            )?;
+            return Ok((0, returns, PortableParamKind::Ints));
+        }
         check(
             returns != PortableReturn::Intent,
             "unsupported portable Intent return prototype",
@@ -6656,17 +6684,28 @@ impl<'a> Reader<'a> {
                 let code = uleb(item, &mut p)? as usize;
                 let is_callback =
                     reference.param_kind == PortableParamKind::View && reference.name == "onClick";
+                let is_get_intent = portable_activity_get_intent(
+                    &reference.name,
+                    reference.params,
+                    reference.returns,
+                    reference.param_kind,
+                );
                 check(
-                    (is_callback
-                        || matches!(
-                            reference.param_kind,
-                            PortableParamKind::Ints | PortableParamKind::Bundle
-                        ))
-                        && !matches!(
-                            reference.returns,
-                            PortableReturn::String | PortableReturn::Intent
-                        ),
+                    is_get_intent
+                        || ((is_callback
+                            || matches!(
+                                reference.param_kind,
+                                PortableParamKind::Ints | PortableParamKind::Bundle
+                            ))
+                            && !matches!(
+                                reference.returns,
+                                PortableReturn::String | PortableReturn::Intent
+                            )),
                     "guest definition of a modeled text method is unsupported",
+                )?;
+                check(
+                    !is_get_intent || (!direct && flags & 1 != 0 && flags & !0x11 == 0),
+                    "portable getIntent override must be public virtual",
                 )?;
                 let ctor = reference.name == "<init>";
                 check(

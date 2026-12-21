@@ -19,6 +19,11 @@ COMPARISONS = {
         NEXT_STOP,
         "unsupported portable Intent return prototype",
     ),
+    "wave6-launch-intent": (
+        "d1ab1945b75c9bf11e1e5e6d958bae1a6586d6e8",
+        "unsupported portable Intent return prototype",
+        "unsupported portable reference return prototype",
+    ),
 }
 
 

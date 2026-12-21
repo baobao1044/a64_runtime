@@ -6,7 +6,7 @@ use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
-        portable_intent_reference,
+        portable_activity_get_intent, portable_intent_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -502,7 +502,23 @@ impl<'a> Local<'a> {
                     reason: err.reason,
                 }
             })?;
+        let reference = &self.unit.methods[usize::from(original.id)];
+        let allows_object_return = portable_activity_get_intent(
+            &reference.name,
+            reference.params,
+            reference.returns,
+            reference.param_kind,
+        );
         for insn in decoded.instructions() {
+            if insn.opcode == 0x11 && !allows_object_return {
+                return Err(PortableLinkError::UnsupportedBody {
+                    origin: self.ordinal,
+                    method: original.id,
+                    pc: insn.pc,
+                    opcode: insn.opcode,
+                    reason: UnsupportedReason::Opcode,
+                });
+            }
             let bad = || PortableLinkError::InvalidOperand {
                 origin: self.ordinal,
                 method: original.id,
@@ -561,6 +577,15 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if portable_activity_get_intent(
+        &method.name,
+        method.params,
+        method.returns,
+        method.param_kind,
+    ) {
+        // Link-time ancestry is checked after all owned classes are known.
+        return owner != PORTABLE_INTENT;
+    }
     if owner == PORTABLE_INTENT
         || method.param_kind == PortableParamKind::StringInt
         || method.returns == PortableReturn::Intent
@@ -611,6 +636,16 @@ fn valid_declaration(
     definition: &PortableMethod,
     listener: bool,
 ) -> bool {
+    if portable_activity_get_intent(
+        &reference.name,
+        reference.params,
+        reference.returns,
+        reference.param_kind,
+    ) {
+        return definition.kind == PortableMethodKind::Virtual
+            && definition.flags & 1 != 0
+            && definition.flags & !0x11 == 0;
+    }
     if reference.param_kind == PortableParamKind::View {
         return listener
             && reference.name == "onClick"
@@ -720,6 +755,9 @@ fn validate_linked(
                     .is_some_and(|id| method_defined[usize::from(*id)])
             })
         };
+        let get_intent = portable_activity_get_intent(
+            key.name, key.params, key.returns, key.param_kind,
+        );
         // The signature has already been checked, so every case is exact.
         let framework = match key.param_kind {
             PortableParamKind::StringInt => portable_intent_reference(
@@ -737,13 +775,15 @@ fn validate_linked(
             PortableParamKind::OnClickListener => {
                 matches!(owner_desc.as_str(), VIEW | TEXT_VIEW | BUTTON)
             }
-            PortableParamKind::Ints if key.returns == PortableReturn::String => activity_owner,
+            PortableParamKind::Ints if key.returns == PortableReturn::String || get_intent => {
+                activity_owner
+            }
             PortableParamKind::Ints => {
                 key.name == "<init>"
                     && matches!(owner_desc.as_str(), ROOT | ACTIVITY | PORTABLE_INTENT)
             }
         };
-        if !(framework || (bundle_ok && callback_ok && resolution)) {
+        if !(framework || (!get_intent && bundle_ok && callback_ok && resolution)) {
             return Err(PortableLinkError::UnresolvedMethod {
                 owner: owner_desc.clone(),
                 name: key.name.to_owned(),
@@ -1005,6 +1045,95 @@ mod string_tests {
         method.params = 0;
         method.param_kind = PortableParamKind::Ints;
         assert!(link_portable_units(&[(1, unit)]).is_err());
+    }
+
+    #[test]
+    fn portable_launch_intent_requires_activity_ancestry_and_public_virtual_override() {
+        let mut unit = literal();
+        let owner = unit.classes[0].type_id;
+        let id = unit.methods.len() as u16;
+        let activity = unit.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        unit.methods.push(PortableMethodRef {
+            owner,
+            name: "getIntent".into(),
+            params: 0,
+            returns: PortableReturn::Intent,
+            param_kind: PortableParamKind::Ints,
+            bundle_param: false,
+        });
+        let mut framework = unit.clone();
+        framework.methods[usize::from(id)].owner = activity;
+        assert!(link_portable_units(&[(1, framework)]).is_ok());
+        assert!(link_portable_units(&[(1, unit.clone())]).is_ok());
+
+        let mut external = unit.clone();
+        external.methods[usize::from(id)].owner = external.types.len() as u16;
+        external.types.push("Lexample/unowned/Screen;".into());
+        assert!(matches!(
+            link_portable_units(&[(1, external)]),
+            Err(PortableLinkError::UnresolvedMethod { name, .. }) if name == "getIntent"
+        ));
+
+        let mut lookalike = unit.clone();
+        lookalike.methods[usize::from(id)].name = "otherIntent".into();
+        assert!(link_portable_units(&[(1, lookalike)]).is_err());
+
+        let class = &mut unit.classes[0];
+        let mut method = class.members[0].clone();
+        method.id = id;
+        method.flags = 1;
+        method.kind = PortableMethodKind::Virtual;
+        method.body.incoming = 1;
+        method.body.registers = 2;
+        // Linker-only body marker. The VM's separate tests exercise the
+        // checked return-object semantics and reject return-void here.
+        method.body.code = vec![0x000e];
+        method.outgoing = 0;
+        let index = class.members.len();
+        class.members.push(method);
+        assert!(link_portable_units(&[(1, unit.clone())]).is_ok());
+
+        let mut forged = unit.clone();
+        let root = forged.types.iter().position(|ty| ty == ROOT).unwrap_or_else(|| {
+            forged.types.push(ROOT.into());
+            forged.types.len() - 1
+        });
+        forged.classes[0].super_type = root as u16;
+        assert!(link_portable_units(&[(1, forged)]).is_err());
+
+        for (kind, flags) in [
+            (PortableMethodKind::Virtual, 2),
+            (PortableMethodKind::Virtual, 4),
+            (PortableMethodKind::Static, 9),
+            (PortableMethodKind::Constructor, 0x10001),
+        ] {
+            let method = &mut unit.classes[0].members[index];
+            method.kind = kind;
+            method.flags = flags;
+            assert!(link_portable_units(&[(1, unit.clone())]).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_launch_intent_leaves_unrelated_return_object_unsupported() {
+        let mut unit = literal();
+        let method = unit.classes[0]
+            .members
+            .iter_mut()
+            .find(|method| method.kind == PortableMethodKind::Virtual)
+            .unwrap();
+        let id = method.id;
+        method.body.code = vec![0x0012, 0x0011]; // const/4 v0,#0; return-object v0
+        assert_eq!(
+            link_portable_units(&[(1, unit)]),
+            Err(PortableLinkError::UnsupportedBody {
+                origin: 1,
+                method: id,
+                pc: 1,
+                opcode: 0x11,
+                reason: UnsupportedReason::Opcode,
+            })
+        );
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {

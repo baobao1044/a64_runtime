@@ -351,11 +351,16 @@ impl PortableProgram {
                     && method.kind == PortableMethodKind::Virtual
                     && method.flags & PUBLIC != 0
                     && class.interface.is_some();
+                let launch_override = is_launch_getter(r)
+                    && method.kind == PortableMethodKind::Virtual
+                    && method.flags & PUBLIC != 0
+                    && method.flags & !(PUBLIC | FINAL) == 0;
                 if (!matches!(
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
                 ) && !click_def)
-                    || matches!(r.returns, PortableReturn::String | PortableReturn::Intent)
+                    || r.returns == PortableReturn::String
+                    || (r.returns == PortableReturn::Intent && !launch_override)
                 {
                     return Err(InvalidUnit(
                         "framework-only prototype has a guest definition",
@@ -421,7 +426,10 @@ impl PortableProgram {
             .map(|(id, d)| {
                 d.map(|d| {
                     let method = &program.unit.classes[d.class_index].members[d.member_index];
-                    compile_body(program.name(id as u16), method, program.unit.methods.len())
+                    compile_body(
+                        program.name(id as u16), method, program.unit.methods.len(),
+                        is_launch_getter(program.reference(id as u16)),
+                    )
                 })
             })
             .collect();
@@ -445,6 +453,11 @@ impl PortableProgram {
                     return Err(InvalidUnit("inherits from final class"));
                 }
                 node = def.super_type;
+            }
+            if class.members.iter().any(|method| is_launch_getter(self.reference(method.id)))
+                && !self.activity.is_some_and(|activity| self.is_subtype(class.type_id, activity))
+            {
+                return Err(InvalidUnit("getIntent override requires Activity ancestry"));
             }
             for method in class
                 .members
@@ -660,25 +673,51 @@ impl PortableProgram {
         })
     }
 
-    fn cold_activity(&self, entry: ActivityEntry, run: &mut Execution<'_>) -> Result<Value> {
+    fn cold_activity(
+        &self, entry: ActivityEntry, launch: Option<Value>, run: &mut Execution<'_>,
+    ) -> Result<Value> {
+        let launch = launch.map(|value| run.initialized_intent(value)).transpose()?;
+        if launch.is_some() && run.objects.iter().any(|object| object.launch_intent == launch) {
+            return Err(Runtime("launch Intent is already bound to another Activity"));
+        }
+        if run.lifecycle.is_some() {
+            return Err(Runtime("nested cold Activity launch is unsupported"));
+        }
         let instance = run.new_object(entry.class)?;
         let object = instance.reference()?;
         run.objects[object].status = Status::Constructing;
         self.execute(entry.constructor, &[instance], run, 1)?;
         run.objects[object].status = Status::Ready;
+        run.objects[object].launch_intent = launch;
+        run.activity_super_created = false;
         run.lifecycle = Some(object);
-        self.execute(entry.on_create, &[instance, Value::Null], run, 1)?;
+        let created = self.execute(entry.on_create, &[instance, Value::Null], run, 1);
+        run.lifecycle = None;
+        created?;
         if !run.activity_super_created {
             return Err(Runtime(
                 "onCreate omitted the real modeled Activity super call",
             ));
         }
-        run.lifecycle = None;
         Ok(instance)
     }
 
     /// Modeled cold launch. The wrapper independently authenticates the APK.
     pub fn run_activity(&self, class: &str, report: &str, fuel: u64) -> Result<PortableRun> {
+        self.run_activity_inner(class, report, None, fuel)
+    }
+
+    /// Model an explicit host-supplied launch for this parsed Activity. This
+    /// does not resolve components, start another Activity, or authenticate APKs.
+    pub fn run_activity_with_int_extras(
+        &self, class: &str, report: &str, extras: &[(&str, i32)], fuel: u64,
+    ) -> Result<PortableRun> {
+        self.run_activity_inner(class, report, Some(extras), fuel)
+    }
+
+    fn run_activity_inner(
+        &self, class: &str, report: &str, extras: Option<&[(&str, i32)]>, fuel: u64,
+    ) -> Result<PortableRun> {
         let entry = self.identify_activity(class)?;
         let report = self
             .find_member(
@@ -693,7 +732,8 @@ impl PortableProgram {
             .ok_or(PortableError::Entry("public instance report()I missing"))?;
 
         let mut run = Execution::new(fuel, &self.static_initializers);
-        let instance = self.cold_activity(entry, &mut run)?;
+        let launch = extras.map(|extras| run.explicit_launch_intent(extras)).transpose()?;
+        let instance = self.cold_activity(entry, launch, &mut run)?;
         let value = self
             .execute(report, &[instance], &mut run, 1)?
             .ok_or(Runtime("activity report returned void"))?
@@ -716,7 +756,7 @@ impl PortableProgram {
         let entry = self.identify_activity(class)?;
         let mut run = Execution::new(fuel, &self.static_initializers);
         run.text = Some(TextScene::new(resource_table, false));
-        let owner = self.cold_activity(entry, &mut run)?.reference()?;
+        let owner = self.cold_activity(entry, None, &mut run)?.reference()?;
         let text = run
             .text
             .take()
@@ -751,7 +791,7 @@ impl PortableProgram {
         let entry = self.identify_activity(class)?;
         let mut run = Execution::new(fuel, &self.static_initializers);
         run.text = Some(TextScene::new(resource_table, true));
-        let activity = self.cold_activity(entry, &mut run)?.reference()?;
+        let activity = self.cold_activity(entry, None, &mut run)?.reference()?;
         let (view, label) = self.input_view(&run, activity)?;
         let frame = checked_input_frame(label.text.as_deref())?;
         let session = NEXT_INPUT_SESSION
@@ -856,6 +896,7 @@ fn compile_body(
     name: MethodName,
     body: &PortableMethod,
     method_count: usize,
+    allow_intent_return: bool,
 ) -> std::result::Result<Body, UnsupportedOp> {
     let code = &body.body.code;
     let pin = |fault: PortableDecodeError| UnsupportedOp {
@@ -866,6 +907,13 @@ fn compile_body(
     };
     let method = decode_portable_body(body.body.registers, code).map_err(&pin)?;
     for ins in method.instructions() {
+        if ins.opcode == 0x11 && !allow_intent_return {
+            return Err(pin(PortableDecodeError {
+                pc: ins.pc,
+                opcode: ins.opcode,
+                reason: UnsupportedReason::Opcode,
+            }));
+        }
         if let Op::Invoke { method, args, .. } = ins.op
             && (usize::from(method.0) >= method_count || args.len() > usize::from(body.outgoing))
         {
@@ -896,7 +944,7 @@ pub(crate) fn decode_portable_body(
     while let Some(&word) = code.get(pc) {
         let op = word as u8;
         let width = match op {
-            0x00 | 0x01 | 0x07 | 0x0a | 0x0c | 0x0e | 0x0f | 0x12 | 0x28 | 0xb0..=0xb2 => 1,
+            0x00 | 0x01 | 0x07 | 0x0a | 0x0c | 0x0e | 0x0f | 0x11 | 0x12 | 0x28 | 0xb0..=0xb2 => 1,
             0x02
             | 0x08
             | 0x13
@@ -1028,6 +1076,7 @@ struct Object {
     class: u16,
     status: Status,
     fields: BTreeMap<u16, Value>,
+    launch_intent: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -1079,6 +1128,32 @@ impl Execution<'_> {
         self.objects.len() + self.intents.len()
             + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
     }
+    fn initialized_intent(&self, value: Value) -> Result<usize> {
+        let Value::Intent(id) = value else {
+            return Err(Runtime("expected initialized guest Intent"));
+        };
+        self.intents.get(id).filter(|intent| intent.initialized)
+            .map(|_| id).ok_or(Runtime("expected initialized guest Intent"))
+    }
+    fn explicit_launch_intent(&mut self, extras: &[(&str, i32)]) -> Result<Value> {
+        if extras.len() > MAX_INTENT_EXTRAS {
+            return Err(Runtime("Intent extra budget exhausted"));
+        }
+        let mut entries = BTreeMap::new();
+        for &(key, value) in extras {
+            if key.len() > MAX_INTENT_KEY_BYTES {
+                return Err(Runtime("Intent extra key budget exhausted"));
+            }
+            validate_text(key)?;
+            if entries.insert(key.to_owned(), IntentExtra::Int(value)).is_some() {
+                return Err(Runtime("duplicate launch Intent extra key"));
+            }
+        }
+        let value = self.new_intent()?;
+        let Value::Intent(id) = value else { unreachable!() };
+        self.intents[id] = GuestIntent { initialized: true, extras: entries };
+        Ok(value)
+    }
     fn new_intent(&mut self) -> Result<Value> {
         if self.at_object_limit() {
             return Err(Runtime("object budget exhausted"));
@@ -1096,6 +1171,7 @@ impl Execution<'_> {
             class,
             status: Status::Fresh,
             fields: BTreeMap::new(),
+            launch_intent: None,
         });
         Ok(id)
     }
@@ -1260,6 +1336,10 @@ struct ActivityEntry {
     class: u16,
     constructor: u16,
     on_create: u16,
+}
+
+fn is_launch_getter(r: &PortableMethodRef) -> bool {
+    !r.bundle_param && dex::portable_activity_get_intent(&r.name, r.params, r.returns, r.param_kind)
 }
 
 fn activity_signature(
@@ -1724,6 +1804,11 @@ impl PortableProgram {
                 } if r.returns == PortableReturn::Int && ctor.is_none() => {
                     return Ok(Some(Value::Int(regs[idx(src)].int()?)));
                 }
+                Op::Return { kind: ValueKind::Object, src } if is_launch_getter(r) && ctor.is_none() => {
+                    let value = regs[idx(src)];
+                    run.initialized_intent(value)?;
+                    return Ok(Some(value));
+                }
                 Op::ReturnVoid if r.returns == PortableReturn::Void => {
                     if ctor.as_ref().is_some_and(|c| !c.super_done) {
                         return Err(Runtime(
@@ -2012,6 +2097,48 @@ impl PortableProgram {
         Ok(value)
     }
 
+    fn invoke_launch_getter(
+        &self, site: Site, kind: InvokeKind, id: u16, args: &[Value],
+        run: &mut Execution<'_>, depth: usize,
+    ) -> Result<Option<Value>> {
+        let reference = self.reference(id);
+        let Some(activity) = self.activity else {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        };
+        if kind != InvokeKind::Virtual || !self.is_subtype(reference.owner, activity) {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let [receiver] = args else { return Err(Runtime("getIntent expects one receiver")); };
+        let object = run.object(receiver.reference()?)?;
+        let class = object.class;
+        if object.status != Status::Ready || !self.is_subtype(class, reference.owner) {
+            return Err(Runtime("getIntent receiver is uninitialized or not assignable"));
+        }
+        let caller = self.reference(site.method).owner;
+        if self.class(reference.owner).is_some_and(|owner| owner.flags & PUBLIC == 0)
+            && !self.same_package(caller, reference.owner)
+        {
+            return Err(Runtime("getIntent reference owner is not accessible"));
+        }
+        if let Some(selected) = self.find_member(class, reference, true) {
+            let target = self.member(selected).ok_or(Runtime("missing getIntent override"))?;
+            if target.kind != PortableMethodKind::Virtual || target.flags & PUBLIC == 0 {
+                return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+            }
+            self.record(run, site, DispatchKind::Virtual, id, selected, Some(class));
+            return self.execute(selected, args, run, depth + 1);
+        }
+        let launch = Value::Intent(object.launch_intent.ok_or(Runtime("Activity has no supplied launch Intent"))?);
+        run.initialized_intent(launch)?;
+        let mut selected = self.name(id);
+        selected.class = ACTIVITY.to_owned();
+        run.trace.push(DispatchTrace {
+            caller: self.name(site.method), pc: site.pc, kind: DispatchKind::Virtual,
+            declared: self.name(id), selected, receiver: Some(self.ty(class).into()),
+        });
+        Ok(Some(launch))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke(
         &self,
@@ -2030,6 +2157,9 @@ impl PortableProgram {
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
         if self.ty(reference.owner) == INTENT {
             return self.invoke_intent(site, kind, id, args, run);
+        }
+        if is_launch_getter(reference) {
+            return self.invoke_launch_getter(site, kind, id, args, run, depth);
         }
         if let Some(call) = self.text_call(reference, kind) {
             return self.invoke_text(site, call, id, args, run);
@@ -2284,6 +2414,102 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_launch_intent_vm(override_getter: bool) -> (PortableProgram, u16, u16) {
+        let mut unit = dex::read_portable_unit(&field_activity()).unwrap();
+        let activity = unit.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        let owner = unit.methods[9].owner;
+        let intent = unit.types.len() as u16;
+        unit.types.push(INTENT.into());
+        let key = unit.strings.len() as u16;
+        unit.strings.push("count".into());
+        let inherited = unit.methods.len() as u16;
+        let sdk = inherited + 1;
+        let get = sdk + 1;
+        let ctor = get + 1;
+        let unrelated = ctor + 1;
+        let other = unit.types.iter().position(|ty| ty == ROOT).unwrap() as u16;
+        for (owner, name, params, param_kind, returns) in [
+            (owner, "getIntent", 0, PortableParamKind::Ints, PortableReturn::Intent),
+            (activity, "getIntent", 0, PortableParamKind::Ints, PortableReturn::Intent),
+            (intent, "getIntExtra", 2, PortableParamKind::StringInt, PortableReturn::Int),
+            (intent, "<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+            (other, "getIntent", 0, PortableParamKind::Ints, PortableReturn::Intent),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params, param_kind, returns, bundle_param: false,
+            });
+        }
+        let report = patch(&mut unit, 9);
+        report.outgoing = 3;
+        report.body.registers = 4;
+        report.body.code = vec![
+            0x106e, inherited, 3, 0x000c, // v0 = inherited getter
+            0x011a, key, 0x0213, 999, // key and fallback
+            0x306e, get, 0x0210, 0x000a, 0x000f,
+        ];
+        if override_getter {
+            unit.classes.iter_mut().find(|class| class.type_id == owner).unwrap()
+                .members.push(dex::PortableMethod {
+                    id: inherited, flags: 1, kind: PortableMethodKind::Virtual, outgoing: 1,
+                    body: dex::LifecycleMethod {
+                        registers: 2, incoming: 1,
+                        code: vec![0x0022, intent, 0x1070, ctor, 0, 0x0011],
+                    },
+                });
+        }
+        (PortableProgram::from_unit(unit).unwrap(), sdk, unrelated)
+    }
+
+    #[test]
+    fn portable_launch_intent_binds_two_activities_and_preserves_identity() {
+        let (vm, sdk, unrelated) = portable_launch_intent_vm(false);
+        let class = vm.ty(vm.reference(9).owner);
+        assert!(matches!(vm.run_activity(class, "report", 128),
+            Err(Runtime("Activity has no supplied launch Intent"))));
+        assert_eq!(vm.run_activity_with_int_extras(class, "report", &[("count", -13)], 128).unwrap().value, -13);
+        assert!(vm.run_activity_with_int_extras(class, "report", &[("count", 1), ("count", 2)], 128).is_err());
+
+        let mut run = Execution::new(256, &vm.static_initializers);
+        let first = run.explicit_launch_intent(&[("count", -61)]).unwrap();
+        let first_activity = vm.cold_activity(vm.identify_activity(class).unwrap(), Some(first), &mut run).unwrap();
+        assert!(matches!(
+            vm.cold_activity(vm.identify_activity(class).unwrap(), Some(first), &mut run),
+            Err(Runtime("launch Intent is already bound to another Activity"))
+        ));
+        let second = run.explicit_launch_intent(&[("count", 0)]).unwrap();
+        let second_activity = vm.cold_activity(vm.identify_activity(class).unwrap(), Some(second), &mut run).unwrap();
+        let site = Site { method: 9, pc: 0, opcode: 0x6e };
+        for (receiver, intent, count) in [(first_activity, first, -61), (second_activity, second, 0)] {
+            for _ in 0..2 {
+                assert_eq!(vm.invoke_launch_getter(site, InvokeKind::Virtual, sdk, &[receiver], &mut run, 1).unwrap(), Some(intent));
+            }
+            assert_eq!(vm.execute(9, &[receiver], &mut run, 1).unwrap(), Some(Value::Int(count)));
+        }
+        assert_ne!(first_activity, second_activity);
+        assert_ne!(first, second);
+        assert!(vm.invoke_launch_getter(site, InvokeKind::Direct, sdk, &[first_activity], &mut run, 1).is_err());
+        assert!(vm.invoke_launch_getter(site, InvokeKind::Virtual, unrelated, &[first_activity], &mut run, 1).is_err());
+        assert!(vm.invoke_launch_getter(site, InvokeKind::Virtual, sdk, &[Value::Null], &mut run, 1).is_err());
+        let fresh = run.new_object(vm.reference(9).owner).unwrap();
+        assert!(vm.invoke_launch_getter(site, InvokeKind::Virtual, sdk, &[fresh], &mut run, 1).is_err());
+    }
+
+    #[test]
+    fn portable_launch_intent_prefers_authored_override_to_sdk_binding() {
+        let (vm, sdk, _) = portable_launch_intent_vm(true);
+        let class = vm.ty(vm.reference(9).owner);
+        let result = vm.run_activity_with_int_extras(class, "report", &[("count", 17)], 128).unwrap();
+        assert_eq!(result.value, 999);
+        assert!(result.trace.iter().any(|edge| edge.selected.class == class && edge.selected.method == "getIntent"));
+        let mut run = Execution::new(128, &vm.static_initializers);
+        let launch = run.explicit_launch_intent(&[("count", 17)]).unwrap();
+        let receiver = vm.cold_activity(vm.identify_activity(class).unwrap(), Some(launch), &mut run).unwrap();
+        let site = Site { method: 9, pc: 0, opcode: 0x6e };
+        let selected = vm.invoke_launch_getter(site, InvokeKind::Virtual, sdk, &[receiver], &mut run, 1).unwrap().unwrap();
+        assert_ne!(selected, launch);
+        assert!(run.initialized_intent(selected).is_ok());
     }
 
     fn portable_intent_program(mode: u8) -> PortableProgram {

@@ -69,3 +69,12 @@ artifact, Wave 4 as its baseline, and the Wave 5 runtime as candidate.
 Component tests exercise a real guest-created empty Intent, exact virtual
 integer put/get methods, and fluent receiver identity. This models neither
 Activity launch Intents nor Activity transitions, layout, or navigation.
+
+## Wave 6: explicitly bound Activity launch Intent
+
+The same Windows startup comparison keeps the untouched Wave 3 signed AGP
+artifact and uses Wave 5 for its baseline. The component tests use an
+explicitly supplied, VM-local Intent for each Activity instance; there is no
+global default or synthesized Intent for unbound starts. A verified public
+guest override takes precedence over the inherited framework method.
+This does not implement Activity navigation or change signed APK admission.
