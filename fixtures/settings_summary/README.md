@@ -61,3 +61,11 @@ The portable slice accepts an explicit DEX int value for each declared public
 static int and initializes a fresh set of slots per execution. Only scalar
 `sget` can read them. Static writes, executable class initializers, other
 static field kinds, and omitted/default initializers are still unsupported.
+
+## Wave 5: bounded Intent extras
+
+The same Windows startup comparison uses the untouched Wave 3 signed AGP
+artifact, Wave 4 as its baseline, and the Wave 5 runtime as candidate.
+Component tests exercise a real guest-created empty Intent, exact virtual
+integer put/get methods, and fluent receiver identity. This models neither
+Activity launch Intents nor Activity transitions, layout, or navigation.

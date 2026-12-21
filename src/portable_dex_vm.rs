@@ -41,6 +41,9 @@ const MAX_METHODS: usize = 512;
 const MAX_CLASSES: usize = 64;
 const MAX_REGS: u16 = 32;
 const MAX_CODE: usize = 256;
+const INTENT: &str = dex::PORTABLE_INTENT;
+const MAX_INTENT_EXTRAS: usize = 16;
+const MAX_INTENT_KEY_BYTES: usize = 128;
 const MAX_OBJECTS: usize = 64;
 const MAX_DEPTH: usize = 24;
 const MAX_FUEL: u64 = 4096;
@@ -177,6 +180,7 @@ pub struct PortableProgram {
     activity: Option<u16>,
     field_flags: Vec<Option<u32>>,
     static_initializers: BTreeMap<u16, i32>,
+    intent_string_keys: bool,
     classes: Vec<Option<usize>>,
     class_units: Vec<Option<u32>>,
     definitions: Vec<Option<Def>>,
@@ -284,6 +288,7 @@ impl PortableProgram {
                     VIEW,
                     TEXT_VIEW,
                     BUTTON,
+                    INTENT,
                     CLICK_LISTENER,
                     CHAR_SEQUENCE,
                     STRING,
@@ -350,7 +355,7 @@ impl PortableProgram {
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
                 ) && !click_def)
-                    || r.returns == PortableReturn::String
+                    || matches!(r.returns, PortableReturn::String | PortableReturn::Intent)
                 {
                     return Err(InvalidUnit(
                         "framework-only prototype has a guest definition",
@@ -390,12 +395,19 @@ impl PortableProgram {
         {
             return Err(InvalidUnit("invalid class provenance map"));
         }
+        let intent_string_keys = unit.methods.iter().any(|r| {
+            !r.bundle_param && r.param_kind == PortableParamKind::StringInt
+                && dex::portable_intent_reference(
+                    &unit.types[usize::from(r.owner)], &r.name, r.params, r.returns, r.param_kind,
+                )
+        });
         let mut program = Self {
             unit,
             root,
             activity,
             field_flags,
             static_initializers,
+            intent_string_keys,
             classes,
             class_units,
             definitions,
@@ -943,6 +955,7 @@ enum Value {
     Null,
     Ref(usize),
     TextView(usize),
+    Intent(usize),
     LiteralString(u32),
     ResolvedString(usize),
 }
@@ -957,7 +970,7 @@ impl Value {
     fn object_value(self) -> Result<Self> {
         match self {
             Self::Null | Self::Zero => Ok(Self::Null),
-            Self::Ref(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(self)
             }
             _ => Err(Runtime("expected initialized reference or null")),
@@ -966,7 +979,7 @@ impl Value {
     fn is_zero(self) -> Result<bool> {
         match self {
             Self::Null | Self::Zero => Ok(true),
-            Self::Ref(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(false)
             }
             _ => Ok(self.int()? == 0),
@@ -978,6 +991,7 @@ impl Value {
             Self::Ref(_)
                 | Self::Null
                 | Self::TextView(_)
+                | Self::Intent(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) || matches!(
@@ -985,6 +999,7 @@ impl Value {
             Self::Ref(_)
                 | Self::Null
                 | Self::TextView(_)
+                | Self::Intent(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) {
@@ -1016,10 +1031,24 @@ struct Object {
 }
 
 #[derive(Clone)]
+enum IntentExtra {
+    Int(i32),
+    #[cfg(test)]
+    Other,
+}
+
+#[derive(Clone, Default)]
+struct GuestIntent {
+    initialized: bool,
+    extras: BTreeMap<String, IntentExtra>,
+}
+
+#[derive(Clone)]
 struct Execution<'a> {
     limit: u64,
     left: u64,
     objects: Vec<Object>,
+    intents: Vec<GuestIntent>,
     static_ints: BTreeMap<u16, i32>,
     lifecycle: Option<usize>,
     click_activity: Option<usize>,
@@ -1034,6 +1063,7 @@ impl Execution<'_> {
             limit,
             left: limit,
             objects: Vec::new(),
+            intents: Vec::new(),
             static_ints: static_initializers.clone(),
             lifecycle: None,
             click_activity: None,
@@ -1045,8 +1075,20 @@ impl Execution<'_> {
     fn text_activity(&self) -> Option<usize> {
         self.lifecycle.or(self.click_activity)
     }
+    fn at_object_limit(&self) -> bool {
+        self.objects.len() + self.intents.len()
+            + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
+    }
+    fn new_intent(&mut self) -> Result<Value> {
+        if self.at_object_limit() {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = self.intents.len();
+        self.intents.push(GuestIntent::default());
+        Ok(Value::Intent(id))
+    }
     fn new_object(&mut self, class: u16) -> Result<Value> {
-        if self.objects.len() + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS {
+        if self.at_object_limit() {
             return Err(Runtime("object budget exhausted"));
         }
         let id = Value::Ref(self.objects.len());
@@ -1178,6 +1220,7 @@ impl PortableInputSession<'_> {
     pub fn close(&mut self) {
         self.handle = None;
         self.run.objects.clear();
+        self.run.intents.clear();
         self.run.text = None;
     }
 }
@@ -1423,10 +1466,8 @@ impl PortableProgram {
                     }
                 }
                 Op::ConstString { dst, string } => {
-                    if run.text_activity().is_none() || run.text.is_none() {
-                        return Err(Runtime(
-                            "const-string only supported in modeled text lifecycle",
-                        ));
+                    if !self.intent_string_keys && (run.text_activity().is_none() || run.text.is_none()) {
+                        return Err(Runtime("const-string only supported in modeled text lifecycle"));
                     }
                     let val = self
                         .unit
@@ -1444,9 +1485,14 @@ impl PortableProgram {
                     };
                 }
                 Op::NewInstance { dst, ty } => {
+                    if self.unit.types.get(usize::from(ty.0)).is_some_and(|ty| ty == INTENT) {
+                        regs[idx(dst)] = run.new_intent()?;
+                        continue;
+                    }
                     if let Some(ty_name) = self.unit.types.get(usize::from(ty.0))
                         && matches!(ty_name.as_str(), TEXT_VIEW | BUTTON)
                     {
+                        let at_limit = run.at_object_limit();
                         let scene = run
                             .text
                             .as_mut()
@@ -1456,7 +1502,7 @@ impl PortableProgram {
                             .ok_or(Runtime(
                                 "SDK view allocation requires the modeled Activity startup",
                             ))?;
-                        if run.objects.len().saturating_add(scene.views.len()) >= MAX_OBJECTS {
+                        if at_limit {
                             return Err(PortableError::Text(PortableTextError::ViewLimit));
                         }
                         regs[idx(dst)] = Value::TextView(scene.views.len());
@@ -1666,9 +1712,9 @@ impl PortableProgram {
                     kind: ValueKind::Object,
                     dst,
                 } => {
-                    let val = result.ok_or(Runtime("missing immediately pending string result"))?;
-                    if !matches!(val, Value::ResolvedString(_)) {
-                        return Err(Runtime("move-result-object received a non-string"));
+                    let val = result.ok_or(Runtime("missing immediately pending object result"))?;
+                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_)) {
+                        return Err(Runtime("move-result-object received an unsupported value"));
                     }
                     regs[idx(dst)] = val;
                 }
@@ -1903,6 +1949,69 @@ impl PortableProgram {
         Ok(result)
     }
 
+    fn invoke_intent(
+        &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
+    ) -> Result<Option<Value>> {
+        let symbol = self.reference(id);
+        if symbol.bundle_param || !dex::portable_intent_reference(
+            self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
+        ) {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let result = match (kind, symbol.name.as_str(), args) {
+            (InvokeKind::Direct, "<init>", [Value::Intent(obj)]) =>
+            {
+                let intent = run.intents.get_mut(*obj).ok_or(Runtime("missing guest Intent"))?;
+                if intent.initialized {
+                    return Err(Runtime("Intent initialized more than once"));
+                }
+                intent.initialized = true;
+                None
+            }
+            (InvokeKind::Virtual, "getIntExtra", [Value::Intent(obj), key, fallback]) =>
+            {
+                let key = self.intent_key(*key, run)?;
+                let default = fallback.int()?;
+                let intent = run.intents.get(*obj).filter(|i| i.initialized)
+                    .ok_or(Runtime("expected initialized guest Intent"))?;
+                let value = match intent.extras.get(key) {
+                    Some(IntentExtra::Int(value)) => *value,
+                    _ => default,
+                };
+                Some(Value::Int(value))
+            }
+            (InvokeKind::Virtual, "putExtra", [Value::Intent(obj), key, value]) =>
+            {
+                let key = self.intent_key(*key, run)?.to_owned();
+                let value = value.int()?;
+                let intent = run.intents.get_mut(*obj).filter(|i| i.initialized)
+                    .ok_or(Runtime("expected initialized guest Intent"))?;
+                if intent.extras.len() >= MAX_INTENT_EXTRAS && !intent.extras.contains_key(&key) {
+                    return Err(Runtime("Intent extra budget exhausted"));
+                }
+                intent.extras.insert(key, IntentExtra::Int(value));
+                Some(Value::Intent(*obj))
+            }
+            _ => return Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
+        };
+        let dispatch = if kind == InvokeKind::Direct { DispatchKind::Constructor } else { DispatchKind::Virtual };
+        self.record(run, site, dispatch, id, id, Some(symbol.owner));
+        Ok(result)
+    }
+
+    fn intent_key<'a>(&'a self, key: Value, run: &'a Execution<'_>) -> Result<&'a str> {
+        let value = match key {
+            Value::LiteralString(i) => self.unit.strings.get(i as usize),
+            Value::ResolvedString(i) => run.text.as_ref().and_then(|scene| scene.strings.get(i)),
+            _ => None,
+        }.ok_or(Runtime("Intent extra key requires a guest string"))?;
+        if value.len() > MAX_INTENT_KEY_BYTES {
+            return Err(Runtime("Intent extra key budget exhausted"));
+        }
+        validate_text(value)?;
+        Ok(value)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke(
         &self,
@@ -1919,10 +2028,13 @@ impl PortableProgram {
             .methods
             .get(usize::from(id))
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        if self.ty(reference.owner) == INTENT {
+            return self.invoke_intent(site, kind, id, args, run);
+        }
         if let Some(call) = self.text_call(reference, kind) {
             return self.invoke_text(site, call, id, args, run);
         }
-        if reference.returns == PortableReturn::String
+        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent)
             || !matches!(
                 reference.param_kind,
                 PortableParamKind::Ints | PortableParamKind::Bundle
@@ -2172,6 +2284,88 @@ mod tests {
             .flat_map(|c| c.members.iter_mut())
             .find(|m| m.id == id)
             .unwrap()
+    }
+
+    fn portable_intent_program(mode: u8) -> PortableProgram {
+        let mut unit = dex::read_portable_unit(&alpha()).unwrap();
+        let owner = unit.types.iter().position(|ty| ty == ALPHA).unwrap() as u16;
+        let intent = unit.types.len() as u16;
+        unit.types.push(INTENT.into());
+        let key = unit.strings.len() as u16;
+        unit.strings.extend(["Key".into(), "key".into()]);
+        let ctor = unit.methods.len() as u16;
+        let put = ctor + 1;
+        let get = ctor + 2;
+        let entry = ctor + 3;
+        for (owner, name, params, param_kind, returns) in [
+            (intent, "<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+            (intent, "putExtra", 2, PortableParamKind::StringInt, PortableReturn::Intent),
+            (intent, "getIntExtra", 2, PortableParamKind::StringInt, PortableReturn::Int),
+            (owner, "intentProbe", 1, PortableParamKind::Ints, PortableReturn::Int),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params, param_kind, returns, bundle_param: false,
+            });
+        }
+        // v0 receiver, v1 key, v2 argument/default, v3 fluent result, v4 input.
+        let mut code = if mode == 2 { vec![0x0012] } else { vec![0x0022, intent] };
+        if mode != 1 && mode != 2 {
+            code.extend([0x1070, ctor, 0]);
+        }
+        code.extend([0x011a, key, 0x4201]);
+        if mode != 3 {
+            code.extend([0x306e, put, 0x0210, 0x030c]);
+            // Reject any implementation returning a distinct handle.
+            code.extend([0x3032, 3, 0x000f]);
+        }
+        code.extend([0x0213, 999]);
+        if mode == 4 {
+            code.extend([0x011a, key + 1]);
+        }
+        code.extend([if mode == 5 { 0x3070 } else { 0x306e }, get, 0x0210, 0x000a, 0x000f]);
+        unit.classes.iter_mut().find(|class| class.type_id == owner).unwrap()
+            .members.push(dex::PortableMethod {
+                id: entry, flags: 0x09, kind: PortableMethodKind::Static, outgoing: 3,
+                body: dex::LifecycleMethod { registers: 5, incoming: 1, code },
+            });
+        PortableProgram::from_unit(unit).unwrap()
+    }
+
+    #[test]
+    fn portable_intent_guest_bytecode_preserves_values_and_fluent_receiver() {
+        let vm = portable_intent_program(0);
+        for value in [0, -15, 91, i32::MIN] {
+            let out = vm.run(ALPHA, "intentProbe", value, 32).unwrap();
+            assert_eq!(out.value, value);
+            assert_eq!(out.trace.len(), 3);
+            assert!(out.trace.iter().all(|edge| edge.receiver.as_deref() == Some(INTENT)));
+        }
+        for mode in [3, 4] {
+            assert_eq!(portable_intent_program(mode).run(ALPHA, "intentProbe", 41, 32).unwrap().value, 999);
+        }
+        for mode in [1, 2, 5] {
+            assert!(portable_intent_program(mode).run(ALPHA, "intentProbe", 41, 32).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_intent_typed_missing_fallback_and_shared_object_limit() {
+        let vm = portable_intent_program(3);
+        let get = (vm.unit.methods.len() - 2) as u16;
+        let key = (vm.unit.strings.len() - 2) as u32;
+        let site = Site { method: get + 1, pc: 0, opcode: 0x6e };
+        let mut run = Execution::new(32, &vm.static_initializers);
+        let intent = run.new_intent().unwrap();
+        run.intents[0].initialized = true;
+        run.intents[0].extras.insert("Key".into(), IntentExtra::Other);
+        assert_eq!(vm.invoke_intent(site, InvokeKind::Virtual, get,
+            &[intent, Value::LiteralString(key), Value::Int(-17)], &mut run).unwrap(),
+            Some(Value::Int(-17)));
+        for _ in 1..MAX_OBJECTS {
+            run.new_object(0).unwrap();
+        }
+        assert!(run.new_intent().is_err());
+        assert!(run.new_object(0).is_err());
     }
 
     #[test]

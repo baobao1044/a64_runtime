@@ -5,7 +5,8 @@
 use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
-        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn,
+        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
+        portable_intent_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -349,7 +350,11 @@ impl<'a> Local<'a> {
         }
         let mut seen = BTreeSet::new();
         for method in &unit.methods {
-            if !valid_method_signature(method) {
+            let owner = unit
+                .types
+                .get(usize::from(method.owner))
+                .ok_or_else(|| invalid(ordinal, "type reference outside unit"))?;
+            if !valid_method_signature(owner, method) {
                 return Err(invalid(ordinal, "invalid method signature"));
             }
             let key = MethodKey {
@@ -551,12 +556,25 @@ impl<'a> Local<'a> {
     }
 }
 
-fn valid_method_signature(method: &PortableMethodRef) -> bool {
+fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     use PortableParamKind::{Bundle, CharSequence, Context, Ints, OnClickListener, View};
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if owner == PORTABLE_INTENT
+        || method.param_kind == PortableParamKind::StringInt
+        || method.returns == PortableReturn::Intent
+    {
+        return portable_intent_reference(
+            owner,
+            &method.name,
+            method.params,
+            method.returns,
+            method.param_kind,
+        );
+    }
     match method.param_kind {
+        PortableParamKind::StringInt => false,
         Bundle => {
             method.name == "onCreate"
                 && method.returns == PortableReturn::Void
@@ -600,7 +618,7 @@ fn valid_declaration(
             && definition.flags & 1 != 0
             && definition.flags & !0x11 == 0;
     }
-    if reference.returns == PortableReturn::String
+    if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent)
         || !matches!(
             reference.param_kind,
             PortableParamKind::Ints | PortableParamKind::Bundle
@@ -704,6 +722,13 @@ fn validate_linked(
         };
         // The signature has already been checked, so every case is exact.
         let framework = match key.param_kind {
+            PortableParamKind::StringInt => portable_intent_reference(
+                owner_desc,
+                key.name,
+                key.params,
+                key.returns,
+                key.param_kind,
+            ),
             PortableParamKind::Bundle => owner_desc == ACTIVITY,
             PortableParamKind::Context | PortableParamKind::CharSequence => {
                 matches!(owner_desc.as_str(), TEXT_VIEW | BUTTON)
@@ -714,7 +739,8 @@ fn validate_linked(
             }
             PortableParamKind::Ints if key.returns == PortableReturn::String => activity_owner,
             PortableParamKind::Ints => {
-                key.name == "<init>" && (owner_desc == ROOT || owner_desc == ACTIVITY)
+                key.name == "<init>"
+                    && matches!(owner_desc.as_str(), ROOT | ACTIVITY | PORTABLE_INTENT)
             }
         };
         if !(framework || (bundle_ok && callback_ok && resolution)) {
@@ -938,6 +964,47 @@ mod string_tests {
         let raw = include_bytes!("../fixtures/portable_android_view/portable-view-literal-v2.apk");
         let bytes = apk::read_classes_dex(raw).unwrap();
         dex::read_portable_unit_for_link(&bytes).unwrap()
+    }
+
+    #[test]
+    fn portable_intent_links_only_exact_framework_signatures() {
+        let mut unit = literal();
+        let intent = unit.types.len() as u16;
+        unit.types.push(PORTABLE_INTENT.into());
+        let first = unit.methods.len();
+        for (name, params, returns, param_kind) in [
+            ("<init>", 0, PortableReturn::Void, PortableParamKind::Ints),
+            ("getIntExtra", 2, PortableReturn::Int, PortableParamKind::StringInt),
+            ("putExtra", 2, PortableReturn::Intent, PortableParamKind::StringInt),
+        ] {
+            unit.methods.push(PortableMethodRef {
+                owner: intent,
+                name: name.into(),
+                params,
+                returns,
+                param_kind,
+                bundle_param: false,
+            });
+        }
+        assert!(link_portable_units(&[(1, unit.clone())]).is_ok());
+
+        let mut wrong_owner = unit.clone();
+        wrong_owner.methods[first + 1].owner = unit.classes[0].type_id;
+        assert!(link_portable_units(&[(1, wrong_owner)]).is_err());
+
+        let mut wrong_return = unit.clone();
+        wrong_return.methods[first + 2].returns = PortableReturn::Int;
+        assert!(link_portable_units(&[(1, wrong_return)]).is_err());
+
+        let mut wrong_name = unit.clone();
+        wrong_name.methods[first + 1].name = "getExtra".into();
+        assert!(link_portable_units(&[(1, wrong_name)]).is_err());
+
+        let method = &mut unit.methods[first + 2];
+        method.name = "getIntent".into();
+        method.params = 0;
+        method.param_kind = PortableParamKind::Ints;
+        assert!(link_portable_units(&[(1, unit)]).is_err());
     }
 
     fn literal_location(unit: &PortableDexUnit) -> (usize, usize, usize, usize) {
