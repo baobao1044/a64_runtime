@@ -47,3 +47,17 @@ APK hash before testing on the same unchanged Wave 1 Windows runtime.
 It does not re-create, edit, replace, or re-sign the Wave 2 artifact.
 The runner uses the SDK and license setup already present; it does not
 install SDK components or accept new terms. No debug signing key is uploaded.
+
+## Wave 4: immutable before/after comparison
+
+The Wave 4 Windows workflow retrieves the original signed AGP artifact from
+[Wave 3 run 50858470631](https://github.com/baobao1044/a64_runtime/actions/runs/50858470631),
+without rebuilding or re-signing it. It checks the known size and SHA-256 before
+and after invoking each runtime, compares the same signed input command, and
+records the two results. It tests startup only; it does not send clicks, exercise
+navigation, or run on Android.
+
+The portable slice accepts an explicit DEX int value for each declared public
+static int and initializes a fresh set of slots per execution. Only scalar
+`sget` can read them. Static writes, executable class initializers, other
+static field kinds, and omitted/default initializers are still unsupported.

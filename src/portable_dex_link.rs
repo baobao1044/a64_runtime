@@ -415,14 +415,20 @@ impl<'a> Local<'a> {
                 .ok_or_else(|| invalid(self.ordinal, "field definition outside unit"))?;
             if reference.owner != class.type_id
                 || !seen.insert(i)
-                || definition.flags & !0x17 != 0
-                || (definition.flags & 7).count_ones() > 1
+                || if definition.initial_int.is_some() {
+                    definition.flags != 0x09
+                        || self.unit.types.get(usize::from(reference.type_id)).map(String::as_str)
+                            != Some("I")
+                } else {
+                    definition.flags & !0x17 != 0 || (definition.flags & 7).count_ones() > 1
+                }
             {
-                return Err(invalid(self.ordinal, "invalid instance field declaration"));
+                return Err(invalid(self.ordinal, "invalid field declaration"));
             }
             out_fields.push(PortableField {
                 id: fields[i],
                 flags: definition.flags,
+                initial_int: definition.initial_int,
             });
         }
         let mut seen = BTreeSet::new();
@@ -524,7 +530,8 @@ impl<'a> Local<'a> {
             }
             let (old, table) = match insn.op {
                 Op::NewInstance { ty, .. } => (ty.0, self.types.as_slice()),
-                Op::GetField { field, .. } | Op::PutField { field, .. } => (field.0, fields),
+                Op::GetField { field, .. } | Op::PutField { field, .. }
+                | Op::GetStaticInt { field, .. } => (field.0, fields),
                 Op::Invoke { method, args, .. } => {
                     if args.len() > usize::from(original.outgoing) {
                         return Err(bad());
@@ -599,6 +606,9 @@ fn valid_declaration(
             PortableParamKind::Ints | PortableParamKind::Bundle
         )
     {
+        return false;
+    }
+    if reference.name.starts_with('<') && reference.name != "<init>" {
         return false;
     }
     let flags = definition.flags;

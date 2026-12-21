@@ -176,6 +176,7 @@ pub struct PortableProgram {
     root: Option<u16>,
     activity: Option<u16>,
     field_flags: Vec<Option<u32>>,
+    static_initializers: BTreeMap<u16, i32>,
     classes: Vec<Option<usize>>,
     class_units: Vec<Option<u32>>,
     definitions: Vec<Option<Def>>,
@@ -252,6 +253,7 @@ impl PortableProgram {
         };
         let root = find_type(ROOT);
         let activity = find_type(ACTIVITY);
+        let mut static_initializers = BTreeMap::new();
         let mut field_flags = vec![None; unit.fields.len()];
         let mut field_references = BTreeSet::new();
         for f in &unit.fields {
@@ -305,11 +307,18 @@ impl PortableProgram {
                     .ok_or(InvalidUnit("invalid instance field ID"))?;
                 let visibility = f.flags & (PUBLIC | PRIVATE | PROTECTED);
                 if reference.owner != class.type_id
-                    || visibility.count_ones() > 1
-                    || f.flags & !(PUBLIC | PRIVATE | PROTECTED | FINAL) != 0
+                    || if f.initial_int.is_some() {
+                        f.flags != (PUBLIC | 0x08) || unit.types[usize::from(reference.type_id)] != "I"
+                    } else {
+                        visibility.count_ones() > 1
+                            || f.flags & !(PUBLIC | PRIVATE | PROTECTED | FINAL) != 0
+                    }
                     || field_flags[index].replace(f.flags).is_some()
                 {
-                    return Err(InvalidUnit("invalid instance field declaration"));
+                    return Err(InvalidUnit("invalid field declaration"));
+                }
+                if let Some(value) = f.initial_int {
+                    static_initializers.insert(f.id, value);
                 }
             }
             let mut signatures = BTreeSet::new();
@@ -386,6 +395,7 @@ impl PortableProgram {
             root,
             activity,
             field_flags,
+            static_initializers,
             classes,
             class_units,
             definitions,
@@ -670,7 +680,7 @@ impl PortableProgram {
             })
             .ok_or(PortableError::Entry("public instance report()I missing"))?;
 
-        let mut run = Execution::new(fuel);
+        let mut run = Execution::new(fuel, &self.static_initializers);
         let instance = self.cold_activity(entry, &mut run)?;
         let value = self
             .execute(report, &[instance], &mut run, 1)?
@@ -692,7 +702,7 @@ impl PortableProgram {
         fuel: u64,
     ) -> Result<PortableTextRun> {
         let entry = self.identify_activity(class)?;
-        let mut run = Execution::new(fuel);
+        let mut run = Execution::new(fuel, &self.static_initializers);
         run.text = Some(TextScene::new(resource_table, false));
         let owner = self.cold_activity(entry, &mut run)?.reference()?;
         let text = run
@@ -727,7 +737,7 @@ impl PortableProgram {
         fuel: u64,
     ) -> Result<PortableInputSession<'a>> {
         let entry = self.identify_activity(class)?;
-        let mut run = Execution::new(fuel);
+        let mut run = Execution::new(fuel, &self.static_initializers);
         run.text = Some(TextScene::new(resource_table, true));
         let activity = self.cold_activity(entry, &mut run)?.reference()?;
         let (view, label) = self.input_view(&run, activity)?;
@@ -798,7 +808,7 @@ impl PortableProgram {
             })
             .map(|m| m.id)
             .ok_or(PortableError::Entry("public static (I)I method not found"))?;
-        let mut run = Execution::new(fuel);
+        let mut run = Execution::new(fuel, &self.static_initializers);
         let value = self
             .execute(id, &[Value::Int(input)], &mut run, 1)?
             .ok_or(Runtime("entry returned void"))?
@@ -887,6 +897,7 @@ pub(crate) fn decode_portable_body(
             | 0x54
             | 0x59
             | 0x5b
+            | 0x60
             | 0x90..=0x92
             | 0xd0
             | 0xd2
@@ -908,7 +919,7 @@ pub(crate) fn decode_portable_body(
         }
         pc += width;
     }
-    dex_decode::decode(registers, &normalized).map_err(|error| {
+    dex_decode::decode_portable(registers, &normalized).map_err(|error| {
         let pc = match error {
             DecodeError::Unsupported { pc, .. }
             | DecodeError::Truncated { pc }
@@ -1009,6 +1020,7 @@ struct Execution<'a> {
     limit: u64,
     left: u64,
     objects: Vec<Object>,
+    static_ints: BTreeMap<u16, i32>,
     lifecycle: Option<usize>,
     click_activity: Option<usize>,
     activity_super_created: bool,
@@ -1016,12 +1028,13 @@ struct Execution<'a> {
     trace: Vec<DispatchTrace>,
 }
 impl Execution<'_> {
-    fn new(fuel: u64) -> Self {
+    fn new(fuel: u64, static_initializers: &BTreeMap<u16, i32>) -> Self {
         let limit = fuel.min(MAX_FUEL);
         Self {
             limit,
             left: limit,
             objects: Vec::new(),
+            static_ints: static_initializers.clone(),
             lifecycle: None,
             click_activity: None,
             activity_super_created: false,
@@ -1283,6 +1296,9 @@ impl PortableProgram {
             }) {
                 let flags = self.field_flags[usize::from(f.id)]
                     .ok_or(Runtime("field has no declaration"))?;
+                if f.initial_int.is_some() {
+                    return Err(Runtime("instance opcode resolved to static field"));
+                }
                 let allowed = flags & PUBLIC != 0
                     || caller == owner
                     || (flags & PRIVATE == 0
@@ -1304,6 +1320,32 @@ impl PortableProgram {
             owner = c.super_type;
         }
         Err(Runtime("unresolved instance field declaration"))
+    }
+
+    fn static_int(&self, site: Site, field: u16, run: &Execution<'_>) -> Result<i32> {
+        let symbol = self.unit.fields.get(usize::from(field))
+            .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        if self.ty(symbol.type_id) != "I" {
+            return Err(Runtime("sget requires exact int descriptor"));
+        }
+        let caller = self.reference(site.method).owner;
+        let symbolic_class = self.class(symbol.owner)
+            .ok_or(Runtime("external static field owner unsupported"))?;
+        if symbolic_class.flags & PUBLIC == 0 && !self.same_package(caller, symbol.owner) {
+            return Err(Runtime("static field reference owner is not accessible"));
+        }
+        let mut owner = symbol.owner;
+        while let Some(class) = self.class(owner) {
+            if let Some(f) = class.fields.iter().find(|f| {
+                let r = &self.unit.fields[usize::from(f.id)];
+                r.name == symbol.name && r.type_id == symbol.type_id
+            }) {
+                return run.static_ints.get(&f.id).copied()
+                    .ok_or(Runtime("sget requires initialized public static int"));
+            }
+            owner = class.super_type;
+        }
+        Err(Runtime("unresolved static field declaration"))
     }
 
     fn unsupported(&self, site: Site, reason: UnsupportedReason) -> PortableError {
@@ -1442,6 +1484,9 @@ impl PortableProgram {
                         return Err(Runtime("allocation class is abstract or inaccessible"));
                     }
                     regs[idx(dst)] = run.new_object(ty.0)?;
+                }
+                Op::GetStaticInt { dst, field } => {
+                    regs[idx(dst)] = Value::Int(self.static_int(site, field.0, run)?);
                 }
                 Op::GetField {
                     kind,
@@ -2423,7 +2468,7 @@ mod tests {
         // The same report body on the actually constructed object before
         // onCreate sees the default 0, not a prefilled host result.
         let ty = vm.reference(7).owner;
-        let mut run = Execution::new(128);
+        let mut run = Execution::new(128, &vm.static_initializers);
         let receiver = run.new_object(ty).unwrap();
         let i = receiver.reference().unwrap();
         run.objects[i].status = Status::Constructing;
@@ -2529,6 +2574,103 @@ mod tests {
                 "final field write outside its declaring constructor"
             ))
         );
+    }
+
+    #[test]
+    fn portable_static_reads_exact_cross_dex_int_and_rejects_other_access() {
+        let apk = include_bytes!("../fixtures/portable_multidex/portable-multidex-primary-v2.apk");
+        let mut units: Vec<_> = (1..=2).map(|i| {
+            let bytes = crate::apk::read_dex_member(apk, i).unwrap();
+            (i, dex::read_portable_unit_for_link(&bytes).unwrap())
+        }).collect();
+        let local_field = |unit: &PortableDexUnit| {
+            unit.fields.iter().position(|field| {
+                unit.types[usize::from(field.owner)] == MULTI_BOOK && field.name == "count"
+            }).unwrap() as u16
+        };
+        let source = &mut units[0].1;
+        let mut static_ref = source.fields[usize::from(local_field(source))].clone();
+        static_ref.name = "staticValue".into();
+        let read_field = source.fields.len() as u16;
+        source.fields.push(static_ref);
+        let owner = source.types.iter().position(|ty| ty == MULTI_REPORT).unwrap() as u16;
+        let id = source.methods.len() as u16;
+        source.methods.push(dex::PortableMethodRef {
+            owner,
+            name: "readStatic".into(),
+            params: 1,
+            returns: PortableReturn::Int,
+            param_kind: PortableParamKind::Ints,
+            bundle_param: false,
+        });
+        source.classes.iter_mut().find(|c| c.type_id == owner).unwrap().members.push(
+            dex::PortableMethod {
+                id, flags: 0x09, kind: PortableMethodKind::Static, outgoing: 0,
+                body: dex::LifecycleMethod {
+                    registers: 1, incoming: 1, code: vec![0x0060, read_field, 0x000f],
+                },
+            },
+        );
+        let provider = &mut units[1].1;
+        let old_count = local_field(provider);
+        let mut static_ref = provider.fields[usize::from(old_count)].clone();
+        static_ref.name = "staticValue".into();
+        let owner = static_ref.owner;
+        // Append an owned definition at a different numeric ID than the use.
+        if provider.fields.len() == usize::from(read_field) {
+            let mut padding = static_ref.clone();
+            padding.name = "paddingField".into();
+            let id = provider.fields.len() as u16;
+            provider.fields.push(padding);
+            provider.classes.iter_mut().find(|c| c.type_id == owner).unwrap()
+                .fields.push(dex::PortableField { id, flags: 1, initial_int: None });
+        }
+        let declaration_id = provider.fields.len() as u16;
+        provider.fields.push(static_ref);
+        provider.classes.iter_mut().find(|c| c.type_id == owner).unwrap()
+            .fields.push(dex::PortableField {
+                id: declaration_id, flags: 0x09, initial_int: Some(-321),
+            });
+        let definition = provider.classes.iter_mut().flat_map(|c| &mut c.fields)
+            .find(|f| f.id == old_count).unwrap();
+        definition.flags = 0x09;
+        definition.initial_int = Some(-321);
+
+        let link_program = |units: &[_]| {
+            let linked = link_portable_units(units).unwrap();
+            PortableProgram::from_linked(linked.unit, linked.class_units).unwrap()
+        };
+        let program = link_program(&units);
+        assert_ne!(read_field, declaration_id);
+        for input in [0, 1, i32::MAX] {
+            let result = program.run(MULTI_REPORT, "readStatic", input, 2).unwrap();
+            assert_eq!((result.value, result.steps), (-321, 2));
+        }
+        assert!(matches!(
+            program.run_activity(MULTI_REPORT, "report", 128),
+            Err(Runtime("instance opcode resolved to static field"))
+        ));
+        let provider = &mut units[1].1;
+        let definition = provider.classes.iter_mut().flat_map(|c| &mut c.fields)
+            .find(|f| f.id == declaration_id).unwrap();
+        definition.flags = 1;
+        definition.initial_int = None;
+        let program = link_program(&units);
+        assert!(matches!(
+            program.run(MULTI_REPORT, "readStatic", 0, 2),
+            Err(Runtime("sget requires initialized public static int"))
+        ));
+    }
+
+    #[test]
+    fn portable_static_opcode_admission_is_exact() {
+        let read = [0x0060, 0, 0x000f];
+        assert!(dex_decode::decode(1, &read).is_err());
+        assert!(decode_portable_body(1, &read).is_ok());
+        for opcode in 0x61..=0x6d {
+            assert!(decode_portable_body(1, &[opcode, 0, 0x000f]).is_err());
+        }
+        assert!(decode_portable_body(1, &[0x0160, 0, 0x000f]).is_err());
     }
 
     const MULTI_REPORT: &str = "Lcom/example/fieldmultidex/ReportScreen;";

@@ -137,6 +137,10 @@ pub enum Op {
         object: Register,
         field: FieldId,
     },
+    GetStaticInt {
+        dst: Register,
+        field: FieldId,
+    },
     PutField {
         kind: ValueKind,
         src: Register,
@@ -271,15 +275,20 @@ pub(crate) fn decode_legacy_integer(
     decode_with_profile(registers, code, DecodeProfile::LegacyInteger)
 }
 
+pub(crate) fn decode_portable(registers: u16, code: &[u16]) -> Result<DecodedMethod, DecodeError> {
+    decode_with_profile(registers, code, DecodeProfile::Portable)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeProfile {
     Structural,
+    Portable,
     LegacyInteger,
 }
 
 impl DecodeProfile {
     fn permits(self, opcode: u8) -> bool {
-        self == Self::Structural
+        self != Self::LegacyInteger
             || matches!(
                 opcode,
                 0x00 | 0x01 | 0x0f | 0x12..=0x14 | 0x28..=0x2a | 0x38 | 0x39 | 0x90..=0x92 | 0xd8
@@ -527,6 +536,13 @@ fn decode_with_profile(
                     2,
                 )
             }
+            0x60 if profile == DecodeProfile::Portable => (
+                Op::GetStaticInt {
+                    dst: reg(u16::from(a))?,
+                    field: FieldId(read(1)?),
+                },
+                2,
+            ),
             0x52 | 0x54 | 0x59 | 0x5b => {
                 let field = FieldId(read(1)?);
                 let value = reg(low)?;

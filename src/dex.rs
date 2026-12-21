@@ -5854,6 +5854,8 @@ pub struct PortableFieldRef {
 pub struct PortableField {
     pub id: u16,
     pub flags: u32,
+    /// Explicit encoded value of a supported public static int; absent for instance fields.
+    pub initial_int: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5895,6 +5897,7 @@ struct PortableClassRow {
     interface: Option<u16>,
     flags: u32,
     data: usize,
+    static_values: usize,
 }
 
 struct PortableClassData {
@@ -6073,12 +6076,26 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
     }
     let class_data_offsets =
         r.portable_offsets(0x2000, class_rows.iter().map(|class| class.data), 1)?;
+    let static_value_starts = || {
+        class_rows
+            .iter()
+            .map(|class| class.static_values)
+            .filter(|&off| off != 0)
+    };
+    let static_value_offsets =
+        if r.sections.contains_key(&0x2005) || static_value_starts().next().is_some() {
+            r.portable_offsets(0x2005, static_value_starts(), 1)?
+        } else {
+            Vec::new()
+        };
     let mut by_class = Vec::with_capacity(class_rows.len());
     let mut method_ids = BTreeSet::new();
     for class in &class_rows {
         by_class.push(r.portable_member_rows(
             class,
             &class_data_offsets,
+            &static_value_offsets,
+            &types,
             &fields,
             &methods,
             &mut method_ids,
@@ -6414,8 +6431,8 @@ impl<'a> Reader<'a> {
             )?;
             check(seen.insert(ty), "duplicate portable class definition")?;
             check(
-                flags & !0x11 == 0 && word(self.b, p + 28)? == 0,
-                "unsupported portable class flags, interfaces or static values",
+                flags & !0x11 == 0,
+                "unsupported portable class flags",
             )?;
             let interface_off = word(self.b, p + 12)?;
             let interface = if interface_off == 0 {
@@ -6447,6 +6464,7 @@ impl<'a> Reader<'a> {
                 interface,
                 flags,
                 data: word(self.b, p + 24)?,
+                static_values: word(self.b, p + 28)?,
             });
         }
         Ok(rows)
@@ -6500,49 +6518,72 @@ impl<'a> Reader<'a> {
         &self,
         class: &PortableClassRow,
         offsets: &[usize],
+        static_value_offsets: &[usize],
+        types: &[String],
         field_refs: &[PortableFieldRef],
         refs: &[PortableMethodRef],
         seen: &mut std::collections::BTreeSet<usize>,
     ) -> Result<PortableClassData> {
         let item = self.portable_item(0x2000, offsets, class.data, 1)?;
         let mut p = 0;
-        let ns = uleb(item, &mut p)?;
+        let ns = uleb(item, &mut p)? as usize;
         let ni = uleb(item, &mut p)? as usize;
         let nd = uleb(item, &mut p)? as usize;
         let nv = uleb(item, &mut p)? as usize;
         let remaining = refs.len() - seen.len();
         check(
-            ns == 0 && ni <= field_refs.len() && nd > 0 && nd <= remaining && nv <= remaining - nd,
+            ns <= field_refs.len()
+                && ni <= field_refs.len() - ns
+                && nd > 0
+                && nd <= remaining
+                && nv <= remaining - nd,
             "unsupported portable class members",
         )?;
-        let mut fields = Vec::with_capacity(ni);
-        let mut field_id = 0usize;
-        for index in 0..ni {
-            let delta = uleb(item, &mut p)? as usize;
-            check(
-                index == 0 || delta > 0,
-                "duplicate portable field declaration",
-            )?;
-            field_id = field_id
-                .checked_add(delta)
-                .ok_or(DexError("portable field index overflow"))?;
-            let reference = field_refs
-                .get(field_id)
-                .ok_or(DexError("portable field index outside table"))?;
-            check(
-                reference.owner == class.ty,
-                "portable field belongs to another class",
-            )?;
-            let flags = uleb(item, &mut p)?;
-            check(
-                flags & !0x17 == 0 && (flags & 7).count_ones() <= 1,
-                "unsupported portable instance field flags",
-            )?;
-            fields.push(PortableField {
-                id: field_id as u16,
-                flags,
-            });
+        check(
+            (ns == 0) == (class.static_values == 0),
+            "portable static fields require explicit encoded values",
+        )?;
+        let initial_values = if ns == 0 {
+            Vec::new()
+        } else {
+            let values = self.portable_item(0x2005, static_value_offsets, class.static_values, 1)?;
+            let allow_padding = static_value_offsets.last() == Some(&class.static_values);
+            portable_static_int_values(values, ns, allow_padding)?
+        };
+        let mut fields = Vec::with_capacity(ns + ni);
+        for (is_static, count) in [(true, ns), (false, ni)] {
+            let mut field_id = 0usize;
+            for index in 0..count {
+                let delta = uleb(item, &mut p)? as usize;
+                check(index == 0 || delta > 0, "duplicate portable field declaration")?;
+                field_id = field_id.checked_add(delta)
+                    .ok_or(DexError("portable field index overflow"))?;
+                let reference = field_refs.get(field_id)
+                    .ok_or(DexError("portable field index outside table"))?;
+                check(reference.owner == class.ty, "portable field belongs to another class")?;
+                let flags = uleb(item, &mut p)?;
+                let initial_int = if is_static {
+                    check(
+                        flags == 0x09 && portable_type(types, usize::from(reference.type_id))? == "I",
+                        "unsupported portable static field type or flags",
+                    )?;
+                    Some(initial_values[index])
+                } else {
+                    check(
+                        flags & !0x17 == 0 && (flags & 7).count_ones() <= 1,
+                        "unsupported portable instance field flags",
+                    )?;
+                    None
+                };
+                fields.push(PortableField { id: field_id as u16, flags, initial_int });
+            }
         }
+        // The static and instance delta lists are independent; no ID may occur in both.
+        fields.sort_unstable_by_key(|field| field.id);
+        check(
+            fields.windows(2).all(|pair| pair[0].id != pair[1].id),
+            "duplicate portable field declaration",
+        )?;
         let mut found_ctor = false;
         let mut found_callback = false;
         let mut members = Vec::with_capacity(nd + nv);
@@ -6660,6 +6701,68 @@ impl<'a> Reader<'a> {
         *code_budget -= count;
         // The owning VM validates opcodes and outgoing arity against this header.
         Ok((code, outgoing))
+    }
+}
+
+fn portable_static_int_values(item: &[u8], count: usize, allow_padding: bool) -> Result<Vec<i32>> {
+    let mut p = 0;
+    check(
+        count != 0 && uleb(item, &mut p)? as usize == count && count <= (item.len() - p) / 2,
+        "portable static encoded-array count must match declared fields",
+    )?;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header = *item.get(p).ok_or(DexError("truncated portable static value"))?;
+        p += 1;
+        let width = usize::from(header >> 5) + 1;
+        check(header & 0x1f == 0x04 && width <= 4, "unsupported portable static value encoding")?;
+        let value = item.get(p..p + width).ok_or(DexError("truncated portable static int"))?;
+        p += width;
+        let extension = if value[width - 1] & 0x80 != 0 { 0xff } else { 0 };
+        let mut bytes = [extension; 4];
+        bytes[..width].copy_from_slice(value);
+        values.push(i32::from_le_bytes(bytes));
+    }
+    let trailing = &item[p..];
+    check(
+        trailing.is_empty() || (allow_padding && trailing.len() <= 3 && trailing.iter().all(|&b| b == 0)),
+        "unexpected bytes after portable static encoded array",
+    )?;
+    Ok(values)
+}
+
+#[cfg(test)]
+mod portable_static_value_tests {
+    use super::portable_static_int_values;
+
+    #[test]
+    fn portable_static_values_decode_all_signed_int_widths() {
+        let values = [
+            5, 0x04, 0x80, 0x24, 0x80, 0x00, 0x44, 0x00, 0x00, 0x80, 0x64, 0, 0, 1, 0x7f,
+            0x64, 0, 0, 0, 0x80,
+        ];
+        assert_eq!(
+            portable_static_int_values(&values, 5, false).unwrap(),
+            [-128, 128, -8_388_608, 0x7f010000, i32::MIN],
+        );
+    }
+
+    #[test]
+    fn portable_static_values_reject_unsupported_or_incomplete_arrays() {
+        for (invalid, count) in [
+            (&[0][..], 1),
+            (&[1, 0x04, 0][..], 2),
+            (&[2, 0x04, 0][..], 2),
+            (&[1, 0x24, 0][..], 1),
+            (&[1, 0x84, 0, 0, 0, 0, 0][..], 1),
+            (&[1, 0x06, 0][..], 1),
+            (&[1, 0x04, 0, 0][..], 1),
+        ] {
+            assert!(portable_static_int_values(invalid, count, false).is_err());
+        }
+        assert_eq!(portable_static_int_values(&[1, 4, 3, 0], 1, true).unwrap(), [3]);
+        assert!(portable_static_int_values(&[1, 4, 3, 1], 1, true).is_err());
+        assert!(portable_static_int_values(&[1, 4, 3, 0, 0, 0, 0], 1, true).is_err());
     }
 }
 
@@ -6896,7 +6999,7 @@ mod portable_field_metadata_tests {
         for (owner, id) in [(base, base_id), (child, child_id)] {
             assert_eq!(alpha.fields[id as usize].type_id, type_id(&alpha, "I"));
             let declaring = alpha.classes.iter().find(|c| c.type_id == owner).unwrap();
-            assert!(declaring.fields.contains(&PortableField { id, flags: 0 }));
+            assert!(declaring.fields.contains(&PortableField { id, flags: 0, initial_int: None }));
         }
     }
 
@@ -6916,6 +7019,7 @@ mod portable_field_metadata_tests {
         assert!(class.fields.contains(&PortableField {
             id: field_id(&unit, ledger, "output"),
             flags: 2,
+            initial_int: None,
         }));
         let (on_create, callback) = unit
             .methods
@@ -6959,7 +7063,7 @@ mod portable_field_metadata_tests {
         );
         let class = r.binder_ui_class_row(child).unwrap();
         let data = word(&dex, class + 24).unwrap();
-        reject(&dex, data, &[1], "unsupported portable class members");
+        reject(&dex, data, &[1], "portable static fields require explicit encoded values");
         let mut flags = data;
         for _ in 0..5 {
             uleb(&dex, &mut flags).unwrap();
