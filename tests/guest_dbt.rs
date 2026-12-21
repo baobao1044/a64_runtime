@@ -188,6 +188,44 @@ fn arithmetic_bitwise_shifts_movn_movk_and_flags_match_ref() {
 }
 
 #[test]
+fn word_wrap_flags_and_store_have_independent_expected_results() {
+    let words = [
+        enc_movn(true, 0, 0, 0), // X0 = all ones
+        enc_addsub_imm(false, false, true, 0, 0, 1, false), // ADDS W0, W0, #1
+        enc_ldst_uimm(false, false, 0, 31, 1), // STR W0, [SP, #4]
+        enc_ldst_uimm(true, true, 1, 31, 0), // LDR X1, [SP]
+        RET,
+    ];
+    let data = [0x5a; 16];
+    check_all_budgets("word wrap and store", &words, &data, words.len() as u64);
+
+    // The portable engine delegates to the reference interpreter, so a
+    // comparison alone cannot catch a shared interpretation error.
+    let (mut cpu, mut mem) = setup(&words, &data);
+    let report = DbtEngine::new()
+        .run(&mut cpu, &mut mem, EXIT, words.len() as u64)
+        .unwrap();
+    assert_eq!(report.instructions, words.len() as u64);
+    assert_eq!(report.x0, 0);
+    assert_eq!(
+        cpu.nzcv,
+        Nzcv {
+            n: false,
+            z: true,
+            c: true,
+            v: false,
+        }
+    );
+    assert_eq!(cpu.read(x(1), Width::X64), 0x0000_0000_5a5a_5a5a);
+    assert_eq!(
+        read_data(&mem, data.len()),
+        [
+            0x5a, 0x5a, 0x5a, 0x5a, 0, 0, 0, 0, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+        ]
+    );
+}
+
+#[test]
 fn self_loop_multi_block_chaining_and_memory_ops_match_ref() {
     // sum bytes[0..8], store u32 + u64 to stack, loop with SUBS + B.NE.
     let mut data = [0u8; 64];
@@ -306,6 +344,7 @@ fn bl_br_blr_x30_cbnz_and_code_gen_invalidation() {
     let prog_b = [enc_movz(true, 0, 77, 0), RET];
     let (mut cpu, mut mem) = setup(&prog_a, &[0u8; 64]);
     assert_eq!(engine.run(&mut cpu, &mut mem, EXIT, 10).unwrap().x0, 11);
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     assert!(engine.cached_block_count() > 0);
     let g0 = mem.code_generation();
     let b_bytes: Vec<u8> = prog_b.iter().flat_map(|w| w.to_le_bytes()).collect();
