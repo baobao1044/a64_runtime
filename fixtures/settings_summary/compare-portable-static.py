@@ -49,6 +49,11 @@ COMPARISONS = {
         "unsupported framework view reference",
         "unsupported portable text method reference",
     ),
+    "wave12-integer-string": (
+        "a9bc49c8443ba0500ffb302c1769f6cea423c11b",
+        "unsupported portable text method reference",
+        "Link(UnresolvedField",
+    ),
 }
 
 
@@ -155,6 +160,15 @@ def main() -> None:
         return
     if after["outcome"] != "ordinary-compatibility-stop" or next_stop not in after["stderr"]:
         raise SystemExit("The candidate did not reach the expected next ordinary DEX check.")
+    if args.comparison == "wave12-integer-string":
+        # Match the linker-reported field, not any unrelated UnresolvedField.
+        diagnostic = after["stderr"].replace(r'\"', '"')
+        field = (
+            'UnresolvedField { owner: "Lexample/settingssummary/SettingsActivity;", '
+            'name: "value", ty: "Landroid/widget/TextView;" }'
+        )
+        if field not in diagnostic:
+            raise SystemExit("The candidate did not report the expected TextView instance field.")
 
 
 if __name__ == "__main__":

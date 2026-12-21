@@ -5925,6 +5925,22 @@ pub(crate) fn portable_linear_layout_reference(
         )
 }
 
+pub(crate) const PORTABLE_INTEGER: &str = "Ljava/lang/Integer;";
+
+pub(crate) fn portable_integer_to_string_reference(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == PORTABLE_INTEGER
+        && name == "toString"
+        && params == 1
+        && returns == PortableReturn::String
+        && kind == PortableParamKind::Ints
+}
+
 pub(crate) const PORTABLE_STRING_BUILDER: &str = "Ljava/lang/StringBuilder;";
 
 pub(crate) fn portable_string_builder_reference(
@@ -6138,6 +6154,12 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || string_builder,
             "unsupported portable StringBuilder method reference",
         )?;
+        let integer_to_string =
+            portable_integer_to_string_reference(owner_type, name, params, returns, param_kind);
+        check(
+            owner_type != PORTABLE_INTEGER || integer_to_string,
+            "unsupported portable Integer method reference",
+        )?;
         let linear_layout =
             portable_linear_layout_reference(owner_type, name, params, returns, param_kind);
         check(
@@ -6206,6 +6228,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || text_set
                 || get_string
                 || string_builder
+                || integer_to_string
                 || set_content
                 || register_listener
                 || on_click,
@@ -7485,6 +7508,23 @@ mod portable_text_metadata_tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-literal-v2.apk");
     const RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-a-v2.apk");
+
+    #[test]
+    fn portable_integer_to_string_requires_exact_owner_and_descriptor() {
+        assert!(portable_integer_to_string_reference(
+            PORTABLE_INTEGER, "toString", 1, PortableReturn::String, PortableParamKind::Ints,
+        ));
+        for (owner, name, params, returns, kind) in [
+            ("Ljava/lang/Long;", "toString", 1, PortableReturn::String, PortableParamKind::Ints),
+            ("Lexample/Integer;", "toString", 1, PortableReturn::String, PortableParamKind::Ints),
+            (PORTABLE_INTEGER, "toHexString", 1, PortableReturn::String, PortableParamKind::Ints),
+            (PORTABLE_INTEGER, "toString", 2, PortableReturn::String, PortableParamKind::Ints),
+            (PORTABLE_INTEGER, "toString", 1, PortableReturn::Int, PortableParamKind::Ints),
+            (PORTABLE_INTEGER, "toString", 1, PortableReturn::String, PortableParamKind::String),
+        ] {
+            assert!(!portable_integer_to_string_reference(owner, name, params, returns, kind));
+        }
+    }
 
     #[test]
     fn portable_text_resource_requires_exact_textview_integer_overload() {

@@ -150,3 +150,16 @@ after successful lookup and validation. A missing table, missing ID or
 wrong resource value type fails without
 changing the current view. The `CharSequence` overload, layout rendering
 limits, Activity navigation and APK admission are unchanged.
+
+## Wave 12: portable Integer.toString(int)
+
+The Windows Release comparison reuses the original signed Wave 3 APK and
+Wave 11 as the baseline. In the original DEX, the exact static
+`Integer.toString(I)Ljava/lang/String;` call is at code-unit PC 36 in
+`SettingsActivity.onCreate(Bundle)` and PC 14 in `onClick(View)`.
+
+The portable model formats one signed 32-bit integer in decimal and stores
+the immutable result in the existing bounded string arena. Component tests
+consume the real guest result, including negative values and int boundaries.
+No other Integer APIs, layout rendering, Activity navigation or APK
+admission changes are included.

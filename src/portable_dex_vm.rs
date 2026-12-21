@@ -295,6 +295,7 @@ impl PortableProgram {
                     BUTTON,
                     INTENT,
                     STRING_BUILDER,
+                    dex::PORTABLE_INTEGER,
                     CLICK_LISTENER,
                     CHAR_SEQUENCE,
                     STRING,
@@ -2210,6 +2211,38 @@ impl PortableProgram {
         Ok(result)
     }
 
+    fn invoke_integer_to_string(
+        &self,
+        site: Site,
+        kind: InvokeKind,
+        id: u16,
+        args: &[Value],
+        run: &mut Execution<'_>,
+    ) -> Result<Option<Value>> {
+        let symbol = self.reference(id);
+        if kind != InvokeKind::Static
+            || symbol.bundle_param
+            || !dex::portable_integer_to_string_reference(
+                self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
+            )
+        {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let [argument] = args else {
+            return Err(Runtime("Integer.toString expects one int and no receiver"));
+        };
+        let value = argument.int()?;
+        if run.strings.len() >= MAX_TEXT_VALUES {
+            return Err(PortableError::Text(PortableTextError::TextLimit));
+        }
+        let string = value.to_string();
+        validate_text(&string)?;
+        let result = Value::ResolvedString(run.strings.len());
+        run.strings.push(string);
+        self.record(run, site, DispatchKind::Static, id, id, None);
+        Ok(Some(result))
+    }
+
     fn invoke_builder(
         &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
     ) -> Result<Option<Value>> {
@@ -2469,6 +2502,9 @@ impl PortableProgram {
             .methods
             .get(usize::from(id))
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
+        if self.ty(reference.owner) == dex::PORTABLE_INTEGER {
+            return self.invoke_integer_to_string(site, kind, id, args, run);
+        }
         if self.ty(reference.owner) == STRING_BUILDER {
             return self.invoke_builder(site, kind, id, args, run);
         }
@@ -3927,6 +3963,73 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
     const WRONG_RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    fn portable_integer_to_string_program(value: i32, opcode: u16) -> (PortableProgram, u16) {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let owner = unit.types.len() as u16;
+        unit.types.push(dex::PORTABLE_INTEGER.into());
+        let id = unit.methods.len() as u16;
+        unit.methods.push(dex::PortableMethodRef {
+            owner, name: "toString".into(), params: 1, returns: PortableReturn::String,
+            param_kind: PortableParamKind::Ints, bundle_param: false,
+        });
+        let code = &mut patch(&mut unit, 5).body.code;
+        let last = code.len() - 1;
+        // A second conversion after setText cannot mutate the retained string.
+        code.splice(last..last, [0x0013, 17, 0x1071, id, 0, 0x000c]);
+        let bits = value as u32;
+        code.splice(8..10, [0x0014, bits as u16, (bits >> 16) as u16, opcode, id, 0, 0x000c]);
+        (PortableProgram::from_unit(unit).unwrap(), id)
+    }
+
+    #[test]
+    fn portable_integer_to_string_bytecode_publishes_signed_decimal_snapshot() {
+        for (value, expected) in [
+            (0, "0"),
+            (-42, "-42"),
+            (i32::MIN, "-2147483648"),
+            (i32::MAX, "2147483647"),
+        ] {
+            let (vm, _) = portable_integer_to_string_program(value, 0x1071);
+            let out = vm.run_text_activity(TEXT_LITERAL, None, 128).unwrap();
+            assert_eq!(out.text, expected);
+            let conversions: Vec<_> = out.trace.iter()
+                .filter(|edge| edge.selected.class == dex::PORTABLE_INTEGER)
+                .collect();
+            assert_eq!(conversions.len(), 2);
+            assert!(conversions.iter().all(|call| call.kind == DispatchKind::Static
+                && call.receiver.is_none() && call.selected.method == "toString"));
+        }
+
+        let (virtual_call, _) = portable_integer_to_string_program(2, 0x106e);
+        assert!(matches!(virtual_call.run_text_activity(TEXT_LITERAL, None, 128),
+            Err(PortableError::Unsupported(UnsupportedOp {
+                opcode: 0x6e, reason: UnsupportedReason::DispatchKind, ..
+            }))));
+    }
+
+    #[test]
+    fn portable_integer_to_string_rejects_non_int_arity_and_full_string_arena() {
+        let (vm, id) = portable_integer_to_string_program(2, 0x1071);
+        let mut run = Execution::new(128, &vm.static_initializers);
+        let site = Site { method: 5, pc: 11, opcode: 0x71 };
+        for args in [vec![], vec![Value::Null], vec![Value::Int(2), Value::Int(3)]] {
+            assert!(vm.invoke_integer_to_string(site, InvokeKind::Static, id, &args, &mut run).is_err());
+            assert!(run.strings.is_empty());
+            assert!(run.trace.is_empty());
+        }
+        for i in 0..MAX_TEXT_VALUES {
+            let result = vm.invoke_integer_to_string(site, InvokeKind::Static, id,
+                &[Value::Int(i as i32)], &mut run).unwrap();
+            assert_eq!(result, Some(Value::ResolvedString(i)));
+        }
+        let before = run.strings.clone();
+        assert_eq!(vm.invoke_integer_to_string(site, InvokeKind::Static, id,
+            &[Value::Int(-1)], &mut run), Err(PortableError::Text(PortableTextError::TextLimit)));
+        assert_eq!(run.strings, before);
+        assert_eq!(run.trace.len(), MAX_TEXT_VALUES);
+    }
 
     fn portable_text_resource_method(unit: &mut PortableDexUnit) -> u16 {
         let owner = unit.types.iter().position(|ty| ty == TEXT_VIEW)

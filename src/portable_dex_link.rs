@@ -5,11 +5,11 @@
 use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
-        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTENT,
+        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTEGER, PORTABLE_INTENT,
         PORTABLE_LINEAR_LAYOUT,
         PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_activity_start_activity,
         portable_intent_context_class_constructor, portable_intent_reference,
-        portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
+        portable_integer_to_string_reference, portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -601,6 +601,15 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if owner == PORTABLE_INTEGER {
+        return portable_integer_to_string_reference(
+            owner,
+            &method.name,
+            method.params,
+            method.returns,
+            method.param_kind,
+        );
+    }
     if owner == PORTABLE_LINEAR_LAYOUT {
         return portable_linear_layout_reference(
             owner,
@@ -859,6 +868,13 @@ fn validate_linked(
             key.name, key.params, key.returns, key.param_kind,
         );
         let framework = match key.param_kind {
+            _ if owner_desc == PORTABLE_INTEGER => portable_integer_to_string_reference(
+                owner_desc,
+                key.name,
+                key.params,
+                key.returns,
+                key.param_kind,
+            ),
             _ if owner_desc == PORTABLE_LINEAR_LAYOUT => portable_linear_layout_reference(
                 owner_desc,
                 key.name,
@@ -1505,6 +1521,43 @@ mod string_tests {
         assert!(link_portable_units(&[(1, bad_return)]).is_err());
 
         unit.methods[index].params = 2;
+        assert!(link_portable_units(&[(1, unit)]).is_err());
+    }
+
+    #[test]
+    fn portable_integer_to_string_links_only_exact_framework_signature() {
+        let mut unit = literal();
+        let owner = unit.types.len() as u16;
+        unit.types.push(PORTABLE_INTEGER.into());
+        let index = unit.methods.len();
+        unit.methods.push(PortableMethodRef {
+            owner,
+            name: "toString".into(),
+            params: 1,
+            returns: PortableReturn::String,
+            param_kind: PortableParamKind::Ints,
+            bundle_param: false,
+        });
+        link_portable_units(&[(1, unit.clone())]).unwrap();
+
+        let mut wrong_owner = unit.clone();
+        wrong_owner.methods[index].owner = wrong_owner.types.len() as u16;
+        wrong_owner.types.push("Ljava/lang/Long;".into());
+        assert!(link_portable_units(&[(1, wrong_owner)]).is_err());
+
+        let mut wrong_return = unit.clone();
+        wrong_return.methods[index].returns = PortableReturn::Int;
+        assert!(link_portable_units(&[(1, wrong_return)]).is_err());
+
+        let mut wrong_count = unit.clone();
+        wrong_count.methods[index].params = 2;
+        assert!(link_portable_units(&[(1, wrong_count)]).is_err());
+
+        let mut wrong_kind = unit.clone();
+        wrong_kind.methods[index].param_kind = PortableParamKind::String;
+        assert!(link_portable_units(&[(1, wrong_kind)]).is_err());
+
+        unit.methods[index].name = "toHexString".into();
         assert!(link_portable_units(&[(1, unit)]).is_err());
     }
 
