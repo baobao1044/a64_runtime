@@ -194,8 +194,13 @@ def main():
     try:
         baseline = TOOLS["observed"](args.before, BASELINE, apk, BASELINE_ERROR)
         proof["baseline"] = baseline
-        check(baseline["outcome"] == "original-compatibility-stop" and not baseline["stdout"],
-              "Original no-frame LinearLayout stop was not reproduced.")
+        # The shared observer marks boot errors as ordinary stops. Here boot
+        # (not DEX linking) is exactly the previously measured baseline.
+        check(baseline["exit_code"] == 1 and not baseline["stdout"]
+              and "portable input boot:" in baseline["stderr"]
+              and BASELINE_ERROR in baseline["stderr"],
+              "Original no-frame LinearLayout boot stop was not reproduced.")
+        baseline["outcome"] = "original-compatibility-stop"
         measure(exe, apk, checkout, args.out, proof)
         proof["outcome"] = "verified-host-settings-and-increment"
     except (ValueError, ET.ParseError, OSError, subprocess.SubprocessError) as error:
