@@ -811,26 +811,73 @@ impl PortableProgram {
         let mut run = Execution::new(fuel, &self.static_initializers);
         run.text = Some(TextScene::new(resource_table, true));
         let activity = self.cold_activity(entry, None, &mut run)?.reference()?;
-        let (view, label) = self.input_view(&run, activity)?;
-        let frame = checked_input_frame(label.text.as_deref())?;
         let session = NEXT_INPUT_SESSION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Input(PortableInputError::SessionLimit))?;
+        let layout = self.input_layout(&run, activity, session)?;
+        let (handle, frame) = if let Some(layout) = &layout {
+            (None, layout.frame_text())
+        } else {
+            let (view, label) = self.input_view(&run, activity)?;
+            (Some(PortableViewHandle { session, generation: 1, view }),
+                checked_input_frame(label.text.as_deref())?)
+        };
         let start_steps = run.limit - run.left;
         let start_trace = std::mem::take(&mut run.trace);
         Ok(PortableInputSession {
-            program: self,
-            run,
-            activity,
-            frame,
-            start_steps,
-            start_trace,
-            handle: Some(PortableViewHandle {
-                session,
-                generation: 1,
-                view,
-            }),
+            program: self, run, activity, frame, start_steps, start_trace,
+            handle, layout, session,
         })
+    }
+
+    fn input_layout(
+        &self, run: &Execution<'_>, activity: usize, session: u64,
+    ) -> Result<Option<AttachedInputLayout>> {
+        let scene = run.text.as_ref().filter(|s| s.allow_input)
+            .ok_or(Input(PortableInputError::Closed))?;
+        let root = scene.attached.ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let view = scene.views.get(root).ok_or(Input(PortableInputError::NotClickable))?;
+        let Some(layout) = &view.layout else { return Ok(None); };
+        if view.context != Some(activity) || view.parent.is_some()
+            || self.ty(view.type_id) != LINEAR_LAYOUT
+            || layout.orientation != LayoutOrientation::Vertical || layout.children.is_empty()
+        {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+
+        let mut rows = Vec::new();
+        let mut bindings = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &id in &layout.children {
+            let child = scene.views.get(id).filter(|v| {
+                v.parent == Some(root) && v.context == Some(activity) && v.layout.is_none()
+            }).ok_or(Input(PortableInputError::FrameRejected))?;
+            let ty = self.ty(child.type_id);
+            if !matches!(ty, TEXT_VIEW | BUTTON) || !seen.insert(id) {
+                return Err(Input(PortableInputError::FrameRejected));
+            }
+            let callback = if let Some(listener) = child.listener {
+                let target = run.object(listener)?;
+                if ty != BUTTON || target.status != Status::Ready {
+                    return Err(Input(PortableInputError::InvalidListener));
+                }
+                Some((listener, self.listener_method(target.class)?))
+            } else {
+                None
+            };
+            rows.push(PortableInputRow {
+                text: child.text.as_ref().ok_or(PortableError::Text(PortableTextError::MissingText))?.clone(),
+                button: ty == BUTTON,
+                handle: callback.map(|_| PortableViewHandle { session, generation: 1, view: id }),
+            });
+            bindings.push((id, child.type_id, callback));
+        }
+        let rendered_rows: Vec<_> = rows.iter().map(|row| crate::text_frame::LayoutRow {
+            text: &row.text, button: row.button, token: None,
+        }).collect();
+        crate::text_frame::render_layout_frame(INPUT_FRAME_TITLE, &rendered_rows)
+            .map_err(|_| Input(PortableInputError::FrameRejected))?;
+        Ok(Some(AttachedInputLayout { root, rows, bindings }))
     }
 
     fn input_view<'b>(
@@ -1285,6 +1332,14 @@ struct TextScene<'a> {
 }
 
 impl<'a> TextScene<'a> {
+    fn same_structure(&self, other: &Self) -> bool {
+        self.attached == other.attached && self.views.len() == other.views.len()
+            && self.views.iter().zip(&other.views).all(|(a, b)| {
+                (a.type_id, a.context, a.listener, a.parent, &a.layout)
+                    == (b.type_id, b.context, b.listener, b.parent, &b.layout)
+            })
+    }
+
     fn new(resources: Option<&'a [u8]>, allow_input: bool) -> Self {
         Self {
             resources,
@@ -1295,6 +1350,26 @@ impl<'a> TextScene<'a> {
     }
 }
 
+pub(crate) struct PortableInputRow {
+    pub text: String,
+    pub button: bool,
+    pub handle: Option<PortableViewHandle>,
+}
+
+type LayoutBinding = (usize, u16, Option<(usize, u16)>);
+
+struct AttachedInputLayout {
+    root: usize,
+    rows: Vec<PortableInputRow>,
+    bindings: Vec<LayoutBinding>,
+}
+
+impl AttachedInputLayout {
+    fn frame_text(&self) -> String {
+        self.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// A persistent, text-only Activity. Each click has a new bounded guest fuel
 /// counter; the Activity's heap is retained but updated only on full success.
 pub struct PortableInputSession<'a> {
@@ -1302,6 +1377,8 @@ pub struct PortableInputSession<'a> {
     run: Execution<'a>,
     activity: usize,
     handle: Option<PortableViewHandle>,
+    layout: Option<AttachedInputLayout>,
+    session: u64,
     frame: String,
     start_steps: u64,
     start_trace: Vec<DispatchTrace>,
@@ -1310,6 +1387,9 @@ pub struct PortableInputSession<'a> {
 impl PortableInputSession<'_> {
     pub fn handle(&self) -> Option<PortableViewHandle> {
         self.handle
+    }
+    pub(crate) fn rows(&self) -> Option<&[PortableInputRow]> {
+        self.layout.as_ref().map(|layout| layout.rows.as_slice())
     }
     pub fn frame(&self) -> &str {
         &self.frame
@@ -1322,20 +1402,28 @@ impl PortableInputSession<'_> {
     }
 
     pub fn click(&mut self, handle: PortableViewHandle, fuel: u64) -> Result<PortableTextRun> {
-        let live = self.handle.ok_or(Input(PortableInputError::Closed))?;
-        if live != handle {
-            return Err(Input(PortableInputError::InvalidHandle));
-        }
-        let (id, v) = self.program.input_view(&self.run, self.activity)?;
-        if id != handle.view {
-            return Err(Input(PortableInputError::InvalidHandle));
-        }
-        let listener = v.listener.ok_or(Input(PortableInputError::NoListener))?;
-        let target = self.run.object(listener)?;
-        if target.status != Status::Ready {
-            return Err(Input(PortableInputError::InvalidListener));
-        }
-        let callback = self.program.listener_method(target.class)?;
+        let (id, listener, callback) = if let Some(layout) = &self.layout {
+            let index = layout.rows.iter().position(|row| row.handle == Some(handle))
+                .ok_or(Input(PortableInputError::InvalidHandle))?;
+            let (id, _, binding) = layout.bindings[index];
+            let (listener, callback) = binding.ok_or(Input(PortableInputError::NoListener))?;
+            (id, listener, callback)
+        } else {
+            let live = self.handle.ok_or(Input(PortableInputError::Closed))?;
+            if live != handle {
+                return Err(Input(PortableInputError::InvalidHandle));
+            }
+            let (id, v) = self.program.input_view(&self.run, self.activity)?;
+            if id != handle.view {
+                return Err(Input(PortableInputError::InvalidHandle));
+            }
+            let listener = v.listener.ok_or(Input(PortableInputError::NoListener))?;
+            let target = self.run.object(listener)?;
+            if target.status != Status::Ready {
+                return Err(Input(PortableInputError::InvalidListener));
+            }
+            (id, listener, self.program.listener_method(target.class)?)
+        };
         let mut candidate = self.run.clone();
         candidate.limit = fuel.min(MAX_FUEL);
         candidate.left = candidate.limit;
@@ -1352,14 +1440,29 @@ impl PortableInputSession<'_> {
             1,
         )?;
         candidate.click_activity = None;
-        let (attached, view) = self.program.input_view(&candidate, self.activity)?;
-        if attached != id || view.listener != Some(listener) {
-            return Err(Input(PortableInputError::InvalidHandle));
-        }
-        let text = checked_input_frame(view.text.as_deref())?;
+        let (layout, text) = if let Some(previous) = &self.layout {
+            let updated = self.program.input_layout(&candidate, self.activity, self.session)?
+                .ok_or(Input(PortableInputError::InvalidHandle))?;
+            let old_scene = self.run.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+            let new_scene = candidate.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+            if updated.root != previous.root || updated.bindings != previous.bindings
+                || !old_scene.same_structure(new_scene)
+            {
+                return Err(Input(PortableInputError::InvalidHandle));
+            }
+            let text = updated.frame_text();
+            (Some(updated), text)
+        } else {
+            let (attached, view) = self.program.input_view(&candidate, self.activity)?;
+            if attached != id || view.listener != Some(listener) {
+                return Err(Input(PortableInputError::InvalidHandle));
+            }
+            (None, checked_input_frame(view.text.as_deref())?)
+        };
         let steps = candidate.limit - candidate.left;
         let trace = std::mem::take(&mut candidate.trace);
         self.run = candidate;
+        self.layout = layout;
         self.frame = text.clone();
         Ok(PortableTextRun { text, steps, trace })
     }
@@ -1368,6 +1471,7 @@ impl PortableInputSession<'_> {
     /// remains only as a previously committed immutable snapshot.
     pub fn close(&mut self) {
         self.handle = None;
+        self.layout = None;
         self.run.objects.clear();
         self.run.intents.clear();
         self.run.builders.clear();
@@ -2196,7 +2300,7 @@ impl PortableProgram {
                 if root.parent.is_some() {
                     return Err(Runtime("setContentView cannot attach a parented View"));
                 }
-                if root.layout.is_some() {
+                if root.layout.is_some() && !scene.allow_input {
                     return Err(Runtime("LinearLayout root rendering is not supported"));
                 }
                 scene.attached = Some(*view);
@@ -3973,6 +4077,115 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
     const WRONG_RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    fn portable_linear_scene_program(vertical: bool, oversized_second: bool) -> PortableProgram {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let button = unit.types.iter().position(|ty| ty == BUTTON).unwrap() as u16;
+        let caption = unit.types.len() as u16;
+        let layout = caption + 1;
+        unit.types.extend([TEXT_VIEW.into(), LINEAR_LAYOUT.into()]);
+        let caption_ctor = unit.methods.len() as u16;
+        let caption_text = caption_ctor + 1;
+        let layout_ctor = caption_text + 1;
+        let orient = layout_ctor + 1;
+        let add = orient + 1;
+        for (owner, name, param_kind) in [
+            (caption, "<init>", PortableParamKind::Context),
+            (caption, "setText", PortableParamKind::CharSequence),
+            (layout, "<init>", PortableParamKind::Context),
+            (layout, "setOrientation", PortableParamKind::Ints),
+            (layout, "addView", PortableParamKind::View),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params: 1, param_kind, returns: PortableReturn::Void,
+                bundle_param: false,
+            });
+        }
+        let title = unit.strings.len() as u16;
+        unit.strings.extend(["Settings".into(), "Same label".into()]);
+        if oversized_second {
+            unit.strings[2] = "x".repeat(crate::text_frame::MAX_LINE_CHARS * (crate::text_frame::MAX_LINES + 2));
+        }
+        let create = patch(&mut unit, 7);
+        create.body.registers = 6;
+        create.body.code = vec![
+            0x206f, 1, 0x0054, // real Activity super call
+            0x0022, layout, 0x2070, layout_ctor, 0x0040,
+            if vertical { 0x1312 } else { 0x0312 }, 0x206e, orient, 0x0030,
+            0x0122, caption, 0x2070, caption_ctor, 0x0041,
+            0x031a, title, 0x206e, caption_text, 0x0031, 0x206e, add, 0x0010,
+            0x0222, button, 0x2070, 2, 0x0042, 0x425b, 0, // original first-button field
+            0x031a, title + 1, 0x206e, 4, 0x0032, 0x206e, 3, 0x0042, 0x206e, add, 0x0020,
+            0x0322, button, 0x2070, 2, 0x0043,
+            0x011a, title + 1, 0x206e, 4, 0x0013, 0x206e, 3, 0x0043, 0x206e, add, 0x0030,
+            0x206e, 8, 0x0004, // actual guest setContentView(layout)
+            0x000e,
+        ];
+        patch(&mut unit, 6).body.code = vec![
+            0x3054, 0,       // v0 = retained first Button
+            0x0432, 5,       // if v4 (clicked Button) equals v0 -> first label
+            0x011a, 2,       // second label
+            0x0328,          // skip first label
+            0x011a, 1,       // first label
+            0x206e, 4, 0x0014, // only the actual clicked Button receives text
+            0x000e,
+        ];
+        PortableProgram::from_unit(unit).unwrap()
+    }
+
+    #[test]
+    fn portable_linear_scene_bytecode_renders_rows_and_routes_same_label_buttons_by_identity() {
+        let vm = portable_linear_scene_program(true, false);
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let other = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        assert_eq!(session.handle(), None);
+        let rows = session.rows().unwrap();
+        assert_eq!(rows.iter().map(|row| (row.text.as_str(), row.button)).collect::<Vec<_>>(),
+            [("Settings", false), ("Same label", true), ("Same label", true)]);
+        assert_eq!(rows[0].handle, None);
+        let first = rows[1].handle.unwrap();
+        let second = rows[2].handle.unwrap();
+        assert_ne!(first, second);
+        assert!(matches!(session.click(other.rows().unwrap()[1].handle.unwrap(), 128),
+            Err(Input(PortableInputError::InvalidHandle))));
+        assert!(matches!(session.click(PortableViewHandle { generation: first.generation + 1, ..first }, 128),
+            Err(Input(PortableInputError::InvalidHandle))));
+        assert!(matches!(session.click(first, 4), Err(PortableError::Fuel { .. })));
+        assert_eq!(session.rows().unwrap()[1].text, "Same label");
+        session.click(second, 128).unwrap();
+        assert_eq!(session.rows().unwrap()[1].text, "Same label");
+        assert_eq!(session.rows().unwrap()[2].text, SECOND);
+        session.click(first, 128).unwrap();
+        assert_eq!(session.rows().unwrap()[1].text, FIRST);
+        assert_eq!(session.rows().unwrap()[2].text, SECOND);
+        assert_eq!(session.rows().unwrap()[1].handle, Some(first));
+        assert_eq!(session.rows().unwrap()[2].handle, Some(second));
+        session.close();
+        assert!(session.rows().is_none());
+        assert!(matches!(session.click(second, 128), Err(Input(PortableInputError::Closed))));
+    }
+
+    #[test]
+    fn portable_linear_scene_rejects_unsupported_roots_and_invalid_callback_transactionally() {
+        let horizontal = portable_linear_scene_program(false, false);
+        assert!(matches!(horizontal.start_input_activity(TAP_SCREEN, None, 128),
+            Err(Input(PortableInputError::FrameRejected))));
+        let (nested, _) = portable_linear_layout_program(Some(0));
+        assert!(matches!(nested.start_input_activity(TEXT_LITERAL, None, 128),
+            Err(Input(PortableInputError::FrameRejected | PortableInputError::NotClickable))
+            | Err(PortableError::Text(PortableTextError::MissingText))));
+
+        let vm = portable_linear_scene_program(true, true);
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let first = session.rows().unwrap()[1].handle.unwrap();
+        let second = session.rows().unwrap()[2].handle.unwrap();
+        assert!(matches!(session.click(second, 128), Err(Input(PortableInputError::FrameRejected))));
+        assert_eq!(session.rows().unwrap()[2].text, "Same label");
+        session.click(first, 128).unwrap();
+        assert_eq!(session.rows().unwrap()[1].text, FIRST);
+        assert_eq!(session.rows().unwrap()[2].handle, Some(second));
+    }
 
     fn portable_text_view_field_program(button_only: bool) -> (PortableProgram, [u16; 4]) {
         let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();

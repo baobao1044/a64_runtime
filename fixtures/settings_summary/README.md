@@ -177,3 +177,21 @@ modeled TextView, including a Button subtype from the active view scene.
 The exact field remains independently typed and resolved to its guest
 declaration. Button fields keep their narrower type. No layout-root
 rendering, navigation or signed APK admission behavior is added here.
+
+## Wave 14: bounded host Settings scene and private input
+
+The Windows Release comparison uses the same signed Wave 3 APK and Wave 13
+as its baseline. It exercises the existing verified input command, not an
+Android device or compositor. A supported layout root is one vertical
+LinearLayout with ordered initialized TextView/Button children. The worker
+uses their actual guest-written text and issues distinct per-session action
+identities only for attached Buttons with real listeners. The layout FRAME's
+header marker is not a clickable identity. The original single-Button
+FRAME and CLICK behavior stays unchanged.
+
+The comparison requires the guest's Settings, 0, Increment, and Show summary
+rows in order; real Increment callbacks must reach 1 and 2. It verifies
+fuel-failure rollback, Show summary rejection without a transition,
+and stale-action rejection after a new cold launch at 0. The preserved SVG
+is the real first host frame with private action attributes removed.
+Inherited Activity navigation, Back, and Android composition are not added.
