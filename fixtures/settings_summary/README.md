@@ -20,3 +20,19 @@ Record the first actual interpreter diagnostic with the SHA, command, host,
 and last observed state. Do not change the APK to move the failure. If the
 transition is supported, independently check stale input, budget rollback and
 fresh-session isolation. Do not equate host preview with Android execution.
+
+## Hosted Wave 2 baseline
+
+The branch-scoped workflow uses only the runner's existing Android platform 35,
+Build Tools 35.0.0 and JDK 17 for packaging. It generates the manifest metadata
+normally merged by Gradle in temporary files without editing these Activity
+sources. A new test-only key signs the fixture and is not retained or uploaded.
+The build job publishes the signed APK, the independently recorded SHA-256 and
+signing verification before the runtime job starts. Do not rebuild or re-sign
+when comparing with an existing qualification result.
+
+A separate job checks out exactly Wave 1 (`5bb0e33`), verifies the downloaded
+bytes against that build pin, and runs only the signed input worker's startup.
+An ordinary compatibility stop is valid baseline evidence, not a successful
+app run. Neither the expected navigation/Back sequence above nor any Android
+device or GUI test is run by this workflow.
