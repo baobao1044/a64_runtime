@@ -163,3 +163,17 @@ the immutable result in the existing bounded string arena. Component tests
 consume the real guest result, including negative values and int boundaries.
 No other Integer APIs, layout rendering, Activity navigation or APK
 admission changes are included.
+
+## Wave 13: typed TextView instance fields
+
+The Windows Release comparison keeps the original signed Wave 3 APK and
+uses Wave 12 as the baseline. In the original `classes2.dex`, exact field
+`SettingsActivity.value:Landroid/widget/TextView;` is written by
+`iput-object` at code-unit PC 30 of `onCreate(Bundle)`; `iget-object` reads
+it there at PCs 32 and 43 and in `onClick(View)` at PC 10.
+
+An owned instance field with this descriptor can hold null or an initialized
+modeled TextView, including a Button subtype from the active view scene.
+The exact field remains independently typed and resolved to its guest
+declaration. Button fields keep their narrower type. No layout-root
+rendering, navigation or signed APK admission behavior is added here.

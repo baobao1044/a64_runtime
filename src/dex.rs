@@ -6473,7 +6473,7 @@ impl<'a> Reader<'a> {
             )?;
             check(
                 descriptor == "I"
-                    || descriptor == PORTABLE_BUTTON
+                    || matches!(descriptor, PORTABLE_BUTTON | TEXT_VIEW)
                     || if cross_unit {
                         descriptor.starts_with('L')
                     } else {
@@ -7344,6 +7344,27 @@ mod portable_field_metadata_tests {
         let mut copy = dex.to_vec();
         copy[offset..offset + bytes.len()].copy_from_slice(bytes);
         assert_eq!(read_portable_unit(&copy).unwrap_err().0, error);
+    }
+
+    #[test]
+    fn portable_text_view_field_parser_matches_exact_framework_descriptor() {
+        let bytes = field_alpha();
+        let unit = read_portable_unit(&bytes).unwrap();
+        let reader = Reader::new(&bytes).unwrap();
+        let owned = unit.classes.iter().map(|class| class.type_id).collect();
+        let field = field_id(&unit, type_id(&unit, "Lcom/example/fieldalpha/BaseValue;"), "amount");
+        let int = usize::from(unit.fields[usize::from(field)].type_id);
+        let mut types = unit.types;
+        assert_eq!(types[int], "I");
+        types[int] = TEXT_VIEW.into();
+        let fields = reader.portable_field_refs(&types, &owned, false).unwrap();
+        assert_eq!(types[usize::from(fields[usize::from(field)].type_id)], TEXT_VIEW);
+
+        types[int] = "Landroid/widget/TextViewLookalike;".into();
+        assert_eq!(
+            reader.portable_field_refs(&types, &owned, false).unwrap_err().0,
+            "unsupported portable field type",
+        );
     }
 
     #[test]

@@ -394,7 +394,7 @@ impl PortableProgram {
             }
         }
         for f in &unit.fields {
-            if !matches!(unit.types[usize::from(f.type_id)].as_str(), "I" | BUTTON)
+            if !matches!(unit.types[usize::from(f.type_id)].as_str(), "I" | BUTTON | TEXT_VIEW)
                 && classes[usize::from(f.type_id)].is_none()
             {
                 return Err(InvalidUnit("reference field type must be owned"));
@@ -1468,6 +1468,24 @@ fn object_initialized(object: &Object, id: usize, ctor: Option<&Constructor>) ->
 }
 
 impl PortableProgram {
+    fn validate_sdk_view_field(&self, ty: u16, value: Value, run: &Execution<'_>) -> Result<()> {
+        if value == Value::Null {
+            return Ok(());
+        }
+        let Value::TextView(id) = value else {
+            return Err(Runtime("SDK view field requires a typed View reference or null"));
+        };
+        let view = run.text.as_ref().and_then(|scene| scene.views.get(id))
+            .ok_or(Runtime("field value is not a live SDK view"))?;
+        if view.context.is_none()
+            || view.context != run.text_activity()
+            || !self.view_assignable(view.type_id, ty)
+        {
+            return Err(Runtime("field value is uninitialized or not assignable"));
+        }
+        Ok(())
+    }
+
     fn field_access(
         &self,
         site: Site,
@@ -1739,6 +1757,9 @@ impl PortableProgram {
                         } else {
                             Value::Null
                         });
+                    if matches!(self.ty(access.type_id), BUTTON | TEXT_VIEW) {
+                        self.validate_sdk_view_field(access.type_id, value, run)?;
+                    }
                     regs[idx(dst)] = value;
                 }
                 Op::PutField {
@@ -1770,37 +1791,26 @@ impl PortableProgram {
                         Value::Int(v.int()?)
                     } else {
                         let value = v.object_value()?;
-                        match value {
-                            Value::Ref(id) => {
-                                let object = run.object(id)?;
-                                if !object_initialized(object, id, ctor.as_ref())
-                                    || !self.is_subtype(object.class, access.type_id)
-                                {
+                        if matches!(self.ty(access.type_id), BUTTON | TEXT_VIEW) {
+                            self.validate_sdk_view_field(access.type_id, value, run)?;
+                        } else {
+                            match value {
+                                Value::Ref(id) => {
+                                    let object = run.object(id)?;
+                                    if !object_initialized(object, id, ctor.as_ref())
+                                        || !self.is_subtype(object.class, access.type_id)
+                                    {
+                                        return Err(Runtime(
+                                            "field value is uninitialized or not assignable",
+                                        ));
+                                    }
+                                }
+                                Value::Null => {}
+                                _ => {
                                     return Err(Runtime(
-                                        "field value is uninitialized or not assignable",
+                                        "framework references cannot enter owned instance fields",
                                     ));
                                 }
-                            }
-                            Value::TextView(id) => {
-                                let v = run
-                                    .text
-                                    .as_ref()
-                                    .and_then(|s| s.views.get(id))
-                                    .ok_or(Runtime("field value is not a live SDK view"))?;
-                                if v.context != run.text_activity()
-                                    || v.context.is_none()
-                                    || !self.view_assignable(v.type_id, access.type_id)
-                                {
-                                    return Err(Runtime(
-                                        "field value is uninitialized or not assignable",
-                                    ));
-                                }
-                            }
-                            Value::Null => {}
-                            _ => {
-                                return Err(Runtime(
-                                    "framework references cannot enter owned instance fields",
-                                ));
                             }
                         }
                         value
@@ -3963,6 +3973,90 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
     const WRONG_RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    fn portable_text_view_field_program(button_only: bool) -> (PortableProgram, [u16; 4]) {
+        let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let owner = unit.methods[5].owner;
+        let text = unit.types.iter().position(|ty| ty == TEXT_VIEW).unwrap() as u16;
+        let button = unit.types.len() as u16;
+        let layout = button + 1;
+        unit.types.extend([BUTTON.into(), LINEAR_LAYOUT.into()]);
+        let field = unit.fields.len() as u16;
+        unit.fields.push(dex::PortableFieldRef {
+            owner, name: "caption".into(), type_id: if button_only { button } else { text },
+        });
+        unit.classes.iter_mut().find(|class| class.type_id == owner).unwrap().fields.push(
+            dex::PortableField { id: field, flags: PRIVATE, initial_int: None },
+        );
+        // v2 is a constructed TextView, v1 the real Activity Context. Branch
+        // away from successful attachment if default or explicit null is lost.
+        patch(&mut unit, 5).body.code.splice(8..8, [
+            0x1054, field, 0x0038, 3, 0x000e,
+            0x125b, field, 0x0012, 0x105b, field,
+            0x1054, field, 0x0038, 3, 0x000e,
+            0x125b, field, 0x1254, field,
+        ]);
+        (PortableProgram::from_unit(unit).unwrap(), [field, text, button, layout])
+    }
+
+    #[test]
+    fn portable_text_view_field_bytecode_round_trips_live_handle_and_null_per_instance() {
+        let (vm, [field, text, button, layout]) = portable_text_view_field_program(false);
+        assert!(vm.run_text_activity(TEXT_LITERAL, None, 128).unwrap().text.contains("Chào"));
+        let mut run = Execution::new(256, &vm.static_initializers);
+        run.text = Some(TextScene::new(None, false));
+        let one = vm.cold_activity(vm.identify_activity(TEXT_LITERAL).unwrap(), None, &mut run).unwrap();
+        let two = vm.cold_activity(vm.identify_activity(TEXT_LITERAL).unwrap(), None, &mut run).unwrap();
+        let one_id = one.reference().unwrap();
+        let two_id = two.reference().unwrap();
+        let one_view = run.objects[one_id].fields[&field];
+        let two_view = run.objects[two_id].fields[&field];
+        assert_ne!(one, two);
+        assert_ne!(one_view, two_view);
+        run.lifecycle = Some(one_id);
+        assert!(vm.validate_sdk_view_field(text, one_view, &run).is_ok());
+        assert!(vm.validate_sdk_view_field(text, Value::Null, &run).is_ok());
+        let scene = run.text.as_mut().unwrap();
+        let uninitialized = scene.views.len();
+        scene.views.push(TextView { type_id: text, ..TextView::default() });
+        let wrong = scene.views.len();
+        scene.views.push(TextView { type_id: layout, context: Some(one_id), ..TextView::default() });
+        for bad in [two_view, one, Value::Int(3), Value::TextView(uninitialized),
+            Value::TextView(wrong), Value::TextView(usize::MAX)] {
+            assert!(vm.validate_sdk_view_field(text, bad, &run).is_err());
+        }
+        assert!(vm.validate_sdk_view_field(button, one_view, &run).is_err());
+        assert_eq!(run.objects[one_id].fields[&field], one_view);
+        assert_eq!(run.objects[two_id].fields[&field], two_view);
+
+        let (button_only, _) = portable_text_view_field_program(true);
+        assert_eq!(button_only.run_text_activity(TEXT_LITERAL, None, 128),
+            Err(Runtime("field value is uninitialized or not assignable")));
+    }
+
+    #[test]
+    fn portable_text_view_field_button_subtype_and_failed_clear_roll_back() {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let text = unit.types.len() as u16;
+        unit.types.push(TEXT_VIEW.into());
+        unit.fields[0].name = "caption".into();
+        unit.fields[0].type_id = text;
+        let callback = &mut patch(&mut unit, 6).body.code;
+        let end = callback.len() - 1;
+        callback.splice(end..end, [0x0412, 0x345b, 0]); // Clear field before final return.
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let h = session.handle().unwrap();
+        let original = session.run.objects[session.activity].fields.clone();
+        assert!(matches!(original.get(&0), Some(Value::TextView(_))));
+        assert!(matches!(session.click(h, 14), Err(PortableError::Fuel { .. })));
+        assert_eq!(session.run.objects[session.activity].fields, original);
+        assert_eq!(session.frame(), BEFORE);
+        assert_eq!(session.click(h, 15).unwrap().text, FIRST);
+        assert_eq!(session.run.objects[session.activity].fields[&0], Value::Null);
+    }
 
     fn portable_integer_to_string_program(value: i32, opcode: u16) -> (PortableProgram, u16) {
         let dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();

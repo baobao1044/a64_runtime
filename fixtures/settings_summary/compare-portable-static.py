@@ -54,6 +54,11 @@ COMPARISONS = {
         "unsupported portable text method reference",
         "Link(UnresolvedField",
     ),
+    "wave13-text-view-field": (
+        "7c5b6def1a99f9e99ec73e708a3cb632ced90749",
+        "Link(UnresolvedField",
+        "LinearLayout root rendering is not supported",
+    ),
 }
 
 
@@ -116,6 +121,17 @@ def observed(checkout: Path, revision: str, apk: Path, prior_stop: str) -> dict:
     }
 
 
+def require_text_view_field(result: dict) -> None:
+    # Match the linker-reported field, not any unrelated UnresolvedField.
+    diagnostic = result["stderr"].replace(r'\"', '"')
+    field = (
+        'UnresolvedField { owner: "Lexample/settingssummary/SettingsActivity;", '
+        'name: "value", ty: "Landroid/widget/TextView;" }'
+    )
+    if field not in diagnostic:
+        raise SystemExit("The comparison did not report the expected TextView instance field.")
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--before", type=Path, required=True)
@@ -156,19 +172,14 @@ def main() -> None:
     print(rendered, end="")
     if before["outcome"] != "original-compatibility-stop":
         raise SystemExit("The preserved baseline stop did not reproduce.")
+    if args.comparison == "wave13-text-view-field":
+        require_text_view_field(before)
     if after["outcome"] == "boot-only":
         return
     if after["outcome"] != "ordinary-compatibility-stop" or next_stop not in after["stderr"]:
         raise SystemExit("The candidate did not reach the expected next ordinary DEX check.")
     if args.comparison == "wave12-integer-string":
-        # Match the linker-reported field, not any unrelated UnresolvedField.
-        diagnostic = after["stderr"].replace(r'\"', '"')
-        field = (
-            'UnresolvedField { owner: "Lexample/settingssummary/SettingsActivity;", '
-            'name: "value", ty: "Landroid/widget/TextView;" }'
-        )
-        if field not in diagnostic:
-            raise SystemExit("The candidate did not report the expected TextView instance field.")
+        require_text_view_field(after)
 
 
 if __name__ == "__main__":

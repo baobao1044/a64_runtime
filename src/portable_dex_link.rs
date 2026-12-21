@@ -815,7 +815,8 @@ fn validate_linked(
     for key in fields.keys() {
         let owner = usize::from(key.owner);
         let ty = &unit.types[usize::from(key.ty)];
-        if (ty != "I" && ty != BUTTON && classes[usize::from(key.ty)].is_none())
+        if (!matches!(ty.as_str(), "I" | BUTTON | TEXT_VIEW)
+            && classes[usize::from(key.ty)].is_none())
             || !chains[owner].iter().any(|owner| {
                 fields
                     .get(&FieldKey {
@@ -1043,6 +1044,67 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(pc_op(old), pc_op(new));
+    }
+
+    #[test]
+    fn portable_text_view_field_relocates_exact_cross_dex_instance_symbol() {
+        const FIELD: &str = "textView";
+        let mut input = units(PRIMARY);
+        let mut source_field = 0;
+        for (number, unit) in &mut input {
+            let owner = ty(unit, BOOK);
+            let type_id = unit.types.len() as u16;
+            unit.types.push(TEXT_VIEW.into());
+            let id = unit.fields.len() as u16;
+            unit.fields.push(PortableFieldRef { owner, name: FIELD.into(), type_id });
+            if *number == 1 {
+                source_field = id;
+                let ctor = unit.methods.iter().position(|m| m.owner == owner && m.name == "<init>").unwrap();
+                let screen = ty(unit, SCREEN);
+                let class = unit.classes.iter_mut().find(|c| c.type_id == screen).unwrap();
+                let callback = class.members.iter_mut().find(
+                    |m| unit.methods[usize::from(m.id)].name == "onCreate"
+                ).unwrap();
+                // new-instance v0, Book; invoke-direct {v0}, Book.<init>;
+                // iget-object v0,v0, Book.textView; return-void.
+                callback.body.code =
+                    vec![0x0022, owner, 0x1070, ctor as u16, 0, 0x0054, id, 0x000e];
+            } else {
+                unit.classes.iter_mut().find(|c| c.type_id == owner).unwrap().fields.push(
+                    PortableField { id, flags: 1, initial_int: None }
+                );
+            }
+        }
+        let linked = link_portable_units(&input).unwrap();
+        let field = linked.unit.fields.iter().position(|f| {
+            f.name == FIELD && linked.unit.types[usize::from(f.owner)] == BOOK
+                && linked.unit.types[usize::from(f.type_id)] == TEXT_VIEW
+        }).unwrap() as u16;
+        assert!(linked.unit.classes.iter().any(|c| {
+            linked.unit.types[usize::from(c.type_id)] == BOOK
+                && c.fields.contains(&PortableField { id: field, flags: 1, initial_int: None })
+        }));
+        assert!(linked.unit.classes.iter().flat_map(|c| &c.members).any(
+            |m| m.body.code.as_slice().windows(2).any(|ops| ops == [0x0054, field])
+        ));
+
+        let mut wrong_owner = input.clone();
+        let screen = ty(&wrong_owner[0].1, SCREEN);
+        wrong_owner[0].1.fields[usize::from(source_field)].owner = screen;
+        assert!(matches!(
+            link_portable_units(&wrong_owner),
+            Err(PortableLinkError::UnresolvedField { owner, name, ty })
+                if owner == SCREEN && name == FIELD && ty == TEXT_VIEW
+        ));
+
+        let button = input[0].1.types.len() as u16;
+        input[0].1.types.push(BUTTON.into());
+        input[0].1.fields[usize::from(source_field)].type_id = button;
+        assert!(matches!(
+            link_portable_units(&input),
+            Err(PortableLinkError::UnresolvedField { owner, name, ty })
+                if owner == BOOK && name == FIELD && ty == BUTTON
+        ));
     }
 
     #[test]
