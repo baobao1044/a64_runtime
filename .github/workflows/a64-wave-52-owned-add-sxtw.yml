@@ -1,0 +1,77 @@
+name: Owned AArch64 nonflagging signed ADD SXTW
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-52
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 5fa4b1687233a15cd5a7839fc38bfdcadf101444
+  ORIGINAL: 08e55e04316b1a9050a02769741eca762995161d
+
+jobs:
+  owned-sxtw:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - name: Pin exact public runtimes and original pthread source object
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate fetch --deepen 4 --no-tags origin "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE"
+          git -C candidate fetch --depth 1 --no-tags origin "$ORIGINAL"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'candidate=%s\nbase=%s\nrunner=%s\n' "$GITHUB_SHA" "$BASELINE" "$RUNNER_OS"
+            rustc "+1.100.1-$TRIPLE" -Vv
+          } | tee proof/provenance.txt
+      - name: Same signed-arithmetic ELF before/after with real UXTW and original pthread controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_add_sxtw/probe.py --baseline baseline --triple "$TRIPLE" \
+            --out proof/owned-add-sxtw.json | tee proof/owned-add-sxtw.txt
+      - name: Scoped architecture tests and full Release library
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd candidate
+            cargo "+1.100.1-$TRIPLE" test --offline --locked --release --test wave50_add_uxtw --test wave52_add_sxtw
+            cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib
+          ) 2>&1 | tee proof/release-controls.txt
+      - name: Preserve exact per-platform results
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave52-add-sxtw-${{ matrix.label }}
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30

@@ -52,7 +52,7 @@ fn backend(rep: DbtReport) {
 }
 
 #[test]
-fn decode_only_the_64_bit_nonflagging_uxtw_form() {
+fn uxtw_decode_scope_excludes_other_widths_flags_and_nonword_extensions() {
     let shift_base = ORIGINAL & !(7 << 10);
     for shift in 0..5 {
         assert!(decode_dbt(shift_base | shift << 10).is_ok());
@@ -61,7 +61,7 @@ fn decode_only_the_64_bit_nonflagging_uxtw_form() {
         let word = shift_base | shift << 10;
         assert_eq!(decode_dbt(word), Err(DecodeError::ReservedEncoding(word)));
     }
-    for word in [0x0b29_4d14, 0xab29_4d14, 0xcb29_4d14, 0x8b29_cd14, 0x8b29_6d14] {
+    for word in [0x0b29_4d14, 0xab29_4d14, 0xcb29_4d14, 0x8b29_0d14, 0x8b29_6d14] {
         assert_eq!(decode_dbt(word), Err(DecodeError::Unsupported(word)));
     }
     let word = 0x8b09_0d14; // Existing ADD X20, X8, X9, LSL #3.

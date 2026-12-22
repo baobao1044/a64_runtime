@@ -198,6 +198,12 @@ pub enum DbtOp {
         rm: u8,
         amount: u8,
     },
+    AddSxtwX {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        amount: u8,
+    },
     LogicalReg {
         width: Width,
         rd: u8,
@@ -1139,14 +1145,18 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
         });
     }
 
-    // Non-flag-setting 64-bit ADD (extended register), UXTW only.
+    // Non-flag-setting 64-bit ADD (extended register), UXTW (010) or SXTW (110).
     // This form uses SP for register 31 at Rn/Rd, but WZR at Rm.
-    if word & 0xffe0_e000 == 0x8b20_4000 {
+    if word & 0xffe0_6000 == 0x8b20_4000 {
         let amount = ((word >> 10) & 7) as u8;
         if amount > 4 {
             return Err(DecodeError::ReservedEncoding(word));
         }
-        return Ok(DbtOp::AddUxtwX { rd, rn, rm, amount });
+        return Ok(if word & (1 << 15) != 0 {
+            DbtOp::AddSxtwX { rd, rn, rm, amount }
+        } else {
+            DbtOp::AddUxtwX { rd, rn, rm, amount }
+        });
     }
 
     // Logical (shifted register): sf opc(2) 01010 shift(2) N Rm imm6 Rn Rd
@@ -2941,11 +2951,16 @@ pub fn step_dbt_with_vec(
                     next.nzcv = flags;
                 }
             }
-            DbtOp::AddUxtwX { rd, rn, rm, amount } => {
+            DbtOp::AddUxtwX { rd, rn, rm, amount } | DbtOp::AddSxtwX { rd, rn, rm, amount } => {
                 next.advance_pc(4).map_err(pc_fault)?;
                 let lhs = cpu.read(reg(rn, Sp)?, Width::X64);
-                let rhs = cpu.read(reg(rm, Zr)?, Width::W32) << amount;
-                next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(rhs));
+                let wm = cpu.read(reg(rm, Zr)?, Width::W32);
+                let extended = if matches!(op, DbtOp::AddSxtwX { .. }) {
+                    (wm as i32 as i64) as u64
+                } else {
+                    wm
+                };
+                next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(extended << amount));
             }
             DbtOp::LogicalReg {
                 width,
@@ -9772,9 +9787,15 @@ mod win64 {
                         }
                         em.emit_store_reg_rax(rd, false);
                     }
-                    BlockOp::Op(DbtOp::AddUxtwX { rd, rn, rm, amount }) => {
+                    BlockOp::Op(
+                        op @ (DbtOp::AddUxtwX { rd, rn, rm, amount }
+                        | DbtOp::AddSxtwX { rd, rn, rm, amount }),
+                    ) => {
                         em.emit_load_reg_rax(rn, true, true);
                         em.emit_load_reg_rdx(rm, false, false); // EDX write zero-extends Wm.
+                        if matches!(op, DbtOp::AddSxtwX { .. }) {
+                            em.push(&[0x48, 0x63, 0xd2]); // movsxd rdx, edx
+                        }
                         em.emit_shift_rdx(true, ShiftKind::Lsl, amount);
                         em.push(&[0x48, 0x01, 0xd0]); // add rax, rdx; do not pack guest flags.
                         em.emit_store_reg_rax(rd, true);
