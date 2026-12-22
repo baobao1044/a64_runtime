@@ -1,0 +1,114 @@
+name: Exact public Wave73 Windows signed integration smoke
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-74
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUNTIME: 3b6b24817a955250041a21715e68508b8876d1dc
+
+jobs:
+  exact-windows-release:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Original signed Settings APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/settings
+      - name: Exact already published D8 private-unit control
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51017148323'
+          artifact-ids: '17527534354'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/jlong
+      - name: Original Garden Tally
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/garden
+      - name: Original Pocket Rally
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50954473371'
+          artifact-ids: '17502978579'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/pocket
+      - name: Original Daymark
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/daymark
+      - name: Build clean exact public Wave73 locked ordinary Release executable
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          python -B driver/scripts/check-wave74-windows-smoke.py build --runtime runtime --inputs inputs --out proof
+      - name: Actual signed Settings Back, retained state and cold restart via withdrawn Tk
+        if: ${{ !cancelled() && hashFiles('proof/provenance.json') != '' }}
+        run: python -B driver/scripts/check-wave74-windows-smoke.py settings --runtime runtime --inputs inputs --out proof
+      - name: Original signed click-to-JNI field-backed W2 arguments
+        if: ${{ !cancelled() && hashFiles('proof/provenance.json') != '' }}
+        run: python -B driver/scripts/check-wave74-windows-smoke.py jni --runtime runtime --inputs inputs --out proof
+      - name: Ordinary exact Release still refuses private-test D8 native declaration
+        if: ${{ !cancelled() && hashFiles('proof/provenance.json') != '' }}
+        run: python -B driver/scripts/check-wave74-windows-smoke.py ordinary --runtime runtime --inputs inputs --out proof
+      - name: Original signed Garden, Pocket Rally and Daymark current first stops
+        if: ${{ !cancelled() && hashFiles('proof/provenance.json') != '' }}
+        run: python -B driver/scripts/check-wave74-windows-smoke.py stops --runtime runtime --inputs inputs --out proof
+      - name: Independent direct-dup native Windows component on same source
+        if: ${{ !cancelled() && hashFiles('proof/provenance.json') != '' }}
+        run: python -B driver/scripts/check-wave74-windows-smoke.py dup --runtime runtime --inputs inputs --out proof
+      - name: Archive receipts only; no executables, APKs, or release
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave74-exact-wave73-windows-smoke
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
