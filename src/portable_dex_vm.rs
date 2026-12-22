@@ -2048,6 +2048,15 @@ impl PortableNestedInputSession<'_> {
     }
 
     pub fn click(&mut self, handle: PortableViewHandle, fuel: u64) -> Result<PortableNestedEvent> {
+        self.click_with_publication(handle, fuel, |_| Ok(())).map(|(event, ())| event)
+    }
+
+    /// Stage only owned, in-memory publication data. No host I/O belongs
+    /// inside this hook. A rejected frame cannot commit the guest candidate.
+    pub(crate) fn click_with_publication<T>(
+        &mut self, handle: PortableViewHandle, fuel: u64,
+        stage: impl FnOnce(&PortableNestedFrame) -> Result<T>,
+    ) -> Result<(PortableNestedEvent, T)> {
         let run = self.run.as_ref().ok_or(Input(PortableInputError::Closed))?;
         if handle.session != self.session || handle.generation != self.layout.frame.generation {
             return Err(Input(PortableInputError::InvalidHandle));
@@ -2079,11 +2088,12 @@ impl PortableNestedInputSession<'_> {
         {
             return Err(Input(PortableInputError::InvalidHandle));
         }
+        let publication = stage(&updated.frame)?;
         let steps = candidate.limit - candidate.left;
         let trace = std::mem::take(&mut candidate.trace);
         self.run = Some(candidate);
         self.layout = updated;
-        Ok(PortableNestedEvent { steps, trace })
+        Ok((PortableNestedEvent { steps, trace }, publication))
     }
 
     pub fn close(&mut self) {
@@ -6068,6 +6078,87 @@ mod tests {
         println!("WAVE62_TYPED_BOUNDS: Early=(20,60) Late=(87,60), three unique live actions");
         println!("WAVE62_TRANSACTION: late fuel refusal at return pc=17; field, text, frame and generation preserved; stale/foreign/cold/close checked");
         println!("WAVE62_WITHOUT_WIRE: public Daymark linker refusal and default nested-frame failure unchanged");
+
+        use crate::portable_nested_v1::{NestedHostError, NestedHostV1, decode_frame_v1};
+        let mut host = NestedHostV1::new(start()).unwrap();
+        let mut foreign = NestedHostV1::new(start()).unwrap();
+        let decode = |h: &NestedHostV1<'_>| decode_frame_v1(h.frame_bytes().unwrap()).unwrap();
+        let first = decode(&host);
+        let status_index = 3;
+        assert_eq!(first.leaves[status_index].caption, "No time picked");
+        assert_eq!(first.leaves.iter().filter(|leaf| leaf.action.is_some()).count(), 3);
+        assert_eq!((first.leaves[1].rect.x, first.leaves[1].rect.y,
+                    first.leaves[2].rect.x, first.leaves[2].rect.y), (20, 60, 87, 60));
+        assert!(matches!(first.click_packet(0, 128), Err(NestedHostError::Unroutable)));
+        assert!(matches!(first.click_packet(status_index, 128), Err(NestedHostError::Unroutable)));
+        let early_packet = first.click_packet(1, 128).unwrap();
+        let foreign_packet = decode(&foreign).click_packet(1, 128).unwrap();
+        let pristine = host.frame_bytes().unwrap().to_vec();
+        assert_eq!(host.click_packet(&foreign_packet), Err(NestedHostError::ForeignOrStale));
+        assert_eq!(host.click_packet(&early_packet[..23]), Err(NestedHostError::InvalidEvent));
+        let mut unavailable = early_packet;
+        unavailable[20..22].copy_from_slice(&17u16.to_be_bytes());
+        assert_eq!(host.click_packet(&unavailable), Err(NestedHostError::Unroutable));
+        assert!(host.frame_bytes() == Some(pristine.as_slice()), "rejected event changed the prior publication");
+
+        let mut outcomes = Vec::new();
+        for (label_index, expected) in [(1, "Early slot picked"), (2, "Late slot picked"),
+                                       (4, "No time picked"), (1, "Early slot picked")] {
+            let frame = decode(&host);
+            let packet = frame.click_packet(label_index, 128).unwrap();
+            if label_index == 2 {
+                let live_bytes = host.frame_bytes().unwrap().to_vec();
+                let budget = frame.click_packet(label_index, (full_steps - 1) as u16).unwrap();
+                assert!(matches!(host.click_packet(&budget),
+                    Err(NestedHostError::Vm(PortableError::Fuel { pc: 17, .. }))));
+                assert!(host.frame_bytes() == Some(live_bytes.as_slice()), "fuel refusal changed the prior publication");
+                assert_eq!(decode(&host).leaves[status_index].caption, "Early slot picked");
+            }
+            let event = host.click_packet(&packet).unwrap();
+            assert!(event.trace.iter().any(|e| e.caller.method == "onClick" && e.selected.method == "setText"));
+            let next = decode(&host);
+            assert_eq!(next.generation, frame.generation + 1);
+            assert_eq!(next.leaves[status_index].caption, expected);
+            outcomes.push(expected);
+            let after = host.frame_bytes().unwrap().to_vec();
+            assert_eq!(host.click_packet(&packet), Err(NestedHostError::ForeignOrStale));
+            assert!(host.frame_bytes() == Some(after.as_slice()), "a stale event changed the current publication");
+        }
+        assert_eq!(decode(&foreign).leaves[status_index].caption, "No time picked");
+        foreign.click_packet(&foreign_packet).unwrap();
+        assert_eq!(decode(&foreign).leaves[status_index].caption, "Early slot picked");
+        let generation_last = decode(&host);
+        let packet_last = generation_last.click_packet(4, 128).unwrap();
+        host.close();
+        assert!(host.frame_bytes().is_none());
+        assert_eq!(host.click_packet(&packet_last), Err(NestedHostError::Closed));
+        let mut new_host = NestedHostV1::new(start()).unwrap();
+        assert_eq!(decode(&new_host).leaves[status_index].caption, "No time picked");
+        // The cold endpoint has generation 1 again, but cannot accept the
+        // original endpoint's generation-1 action even with the same index.
+        assert_eq!(decode(&new_host).generation, first.generation);
+        assert_eq!(new_host.click_packet(&early_packet), Err(NestedHostError::ForeignOrStale));
+
+        let mut gated = start();
+        let before = gated.frame().unwrap().clone();
+        let original_action = action(&gated, buttons[1]);
+        let forced = gated.click_with_publication(original_action, 128, |candidate| {
+            let caption = candidate.leaves.iter().find(|leaf| leaf.resource_id == Some(status)).unwrap();
+            assert_eq!(caption.text, "Late slot picked"); // guest write actually staged
+            assert_eq!(candidate.generation, before.generation + 1);
+            Err::<(), _>(Input(PortableInputError::FrameRejected))
+        });
+        assert_eq!(forced, Err(Input(PortableInputError::FrameRejected)));
+        assert_eq!(gated.frame(), Some(&before));
+        assert_eq!(status_and_choice(&gated), ("No time picked".into(), 0));
+        assert_eq!(action(&gated, buttons[1]), original_action);
+        gated.click(original_action, 128).unwrap();
+        assert_eq!(status_and_choice(&gated), ("Late slot picked".into(), 2));
+
+        println!("WAVE63_TYPED_V1_CALLBACKS: {}", outcomes.join(" | "));
+        println!("WAVE63_ROUTE_GATES: actionless, bad packet, wrong endpoint, stale generation, fuel, close and cold proved");
+        println!("WAVE63_PRECOMMIT: forced publication refusal saw staged guest text; before frame, route, decision and generation survived");
+        println!("WAVE63_PRIVATE_ONLY: no worker route, SVG actions, original Daymark Activity, or Tk");
     }
 
     const CAPTURED_LISTENER: &str = "Lcom/example/portablebutton/TapScreen$Counter;";
