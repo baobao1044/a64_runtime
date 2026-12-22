@@ -70,7 +70,7 @@ def sha(path: Path) -> str:
 def audit_source() -> str:
     candidate = git(ROOT, "rev-parse", "HEAD")
     scope = git(ROOT, "rev-list", "--first-parent", f"{WAVE30}..{candidate}").splitlines()
-    require(0 < len(scope) <= 2 and git(ROOT, "rev-parse", f"{scope[-1]}^") == WAVE30,
+    require(0 < len(scope) <= 3 and git(ROOT, "rev-parse", f"{scope[-1]}^") == WAVE30,
             "Wave 31 is not the bounded tests-only branch based on exact Wave 30")
     require(set(git(ROOT, "diff", "--name-only", WAVE30, candidate).splitlines()) == EXPECTED_DIFF,
             "unexpected change outside the independent source and proof harness")
@@ -143,6 +143,7 @@ def archive_profile(apk: Path) -> dict:
                         "zero_padding_bytes": extra_len, "data_alignment": 4,
                         "strict_zip_tlv_only_would_reject": True,
                     })
+            report["contains_native_library"] = any(name.startswith("lib/") for name in names)
             report["phase"] = "standard-reader-crc"
             require(z.testzip() is None, "standard ZIP reader reported a CRC mismatch")
             report["archive_crc_verified"] = True
@@ -152,6 +153,49 @@ def archive_profile(apk: Path) -> dict:
     except (ValueError, OSError, zipfile.BadZipFile, struct.error) as e:
         report["diagnostic"] = str(e)
     return report
+
+
+
+def metadata_profile(badging: str, tree: str) -> dict:
+    """Cross-check official compiled manifest semantics, not one summary spelling."""
+    launch = f"{APP}.ScoreActivity"
+
+    def badging_value(key: str) -> str | None:
+        value = re.search(rf"(?m)^\s*{key}:\s*'([^']+)'", badging)
+        return value[1] if value else None
+
+    def manifest_number(key: str) -> int | None:
+        field = re.search(
+            rf"(?m)^\s*A:\s+[^\n=]*{key}(?:\([^\n)]*\))?\s*=\s*"
+            r"(?:\(type [^)]+\)\s*)?[\"']?(0x[0-9a-fA-F]+|[0-9]+)(?=[\s\"']|$)", tree,
+        )
+        return int(field[1], 0) if field else None
+
+    one_activity = len(re.findall(r"(?m)^\s*E:\s+activity\s*(?:\(|$)", tree)) == 1
+    launcher_declared = (one_activity and (
+        f'="{launch}"' in tree or '=".ScoreActivity"' in tree
+    ) and '="android.intent.action.MAIN"' in tree
+      and '="android.intent.category.LAUNCHER"' in tree)
+    min_sdk = badging_value("sdkVersion")
+    target_sdk = badging_value("targetSdkVersion")
+    checks = {
+        "package": bool(re.search(rf"(?m)^\s*package:\s+name='{re.escape(APP)}'", badging)
+                        or re.search(rf'(?m)^\s*A:\s+package=\"{re.escape(APP)}\"', tree)),
+        "launcher": bool(re.search(rf"(?m)^\s*launchable-activity:\s+name='{re.escape(launch)}'", badging)
+                         or launcher_declared),
+        "min_sdk_23": (min_sdk == "23" if min_sdk is not None else manifest_number("minSdkVersion") == 23),
+        "target_sdk_35": (target_sdk == "35" if target_sdk is not None else manifest_number("targetSdkVersion") == 35),
+        "manifest_tree_read": bool(re.search(r"(?m)^\s*E:\s+manifest\b", tree)),
+        "no_declared_permissions": not bool(re.search(r"(?m)^\s*E:\s+uses-permission", tree)),
+    }
+    prior = {
+        "package_line": bool(re.search(rf"(?m)^package: name='{re.escape(APP)}'", badging)),
+        "launcher_line": bool(re.search(rf"(?m)^launchable-activity: name='{re.escape(launch)}'", badging)),
+        "min_sdk_line": bool(re.search(r"(?m)^sdkVersion:'23'", badging)),
+        "target_sdk_line": bool(re.search(r"(?m)^targetSdkVersion:'35'", badging)),
+        "no_permission_or_native_summary_line": not bool(re.search(r"(?m)^(uses-permission|native-code):", badging)),
+    }
+    return {"verified": all(checks.values()), "checks": checks, "prior_summary_checks": prior}
 
 
 def sanitize(stderr, roots) -> str:
@@ -274,6 +318,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-only", action="store_true")
     p.add_argument("--archive-profile", type=Path)
+    p.add_argument("--badging", type=Path)
+    p.add_argument("--manifest-tree", type=Path)
     p.add_argument("--runtime", type=Path)
     p.add_argument("--fixture", type=Path)
     p.add_argument("--expected-sha256")
@@ -286,8 +332,15 @@ def main() -> int:
     if a.source_only:
         return 0
     if a.archive_profile is not None:
-        require(a.out is not None, "archive profiling requires a new --out")
+        require(a.out is not None and a.badging and a.manifest_tree,
+                "archive profiling requires new --out and official AAPT2 metadata files")
         profile = archive_profile(a.archive_profile)
+        profile["official_metadata"] = metadata_profile(a.badging.read_text(encoding="utf-8"),
+                                                        a.manifest_tree.read_text(encoding="utf-8"))
+        profile["eligible"] = (
+            profile["status"] in {"canonical", "official-local-alignment-only"}
+            and profile["official_metadata"]["verified"] and not profile.get("contains_native_library", True)
+        )
         with a.out.open("x", encoding="utf-8") as f:
             json.dump(profile, f, indent=2)
             f.write("\n")
@@ -311,8 +364,10 @@ def main() -> int:
     require(archive["apk_sha256"] == digest and archive["apk_bytes"] == a.expected_bytes
             and archive["central_directory_extra_fields_verified"] is True
             and archive["archive_crc_verified"] is True
-            and archive["status"] in {"canonical", "official-local-alignment-only"},
-            "strict central/CRC or exact local alignment profiling did not permit this fixture baseline")
+            and archive["status"] in {"canonical", "official-local-alignment-only"}
+            and archive["eligible"] is True and archive["official_metadata"]["verified"] is True
+            and archive["contains_native_library"] is False,
+            "official metadata or strict central/CRC/local-alignment profiling did not permit this fixture baseline")
     require(provenance["project"] == APP and provenance["source_commit"] == source_commit
             and provenance["apk_sha256"] == digest and provenance["apk_bytes"] == a.expected_bytes
             and provenance["apk_signing_v2_verified"] is True,

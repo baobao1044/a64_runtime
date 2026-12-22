@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Build ordinary AGP debug APK, verify, and pin the exact bytes
         id: pin
@@ -36,6 +36,7 @@ jobs:
             owned-apk/SHA256SUMS
             owned-apk/signing-verification.txt
             owned-apk/sdk-badging.txt
+            owned-apk/sdk-manifest-tree.txt
             owned-apk/build-provenance.json
             owned-apk/zip-profile.json
           if-no-files-found: error
@@ -51,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           path: wave31
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

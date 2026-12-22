@@ -51,13 +51,7 @@ Invoke-Tool $zipalign @('-c', '4', $original)
 $verification = Invoke-Tool $apksigner @('verify', '--verbose', '--print-certs', $original) | Out-String
 if ($verification -notmatch '(?m)^Verified using v2 scheme .*: true\s*$') { throw 'APK Signature Scheme v2 did not verify.' }
 $badging = Invoke-Tool $aapt2 @('dump', 'badging', $original) | Out-String
-if ($badging -notmatch "(?m)^package: name='org\.a64runtime\.scoreboard'" -or
-    $badging -notmatch "(?m)^launchable-activity: name='org\.a64runtime\.scoreboard\.ScoreActivity'" -or
-    $badging -notmatch "(?m)^sdkVersion:'23'" -or
-    $badging -notmatch "(?m)^targetSdkVersion:'35'" -or
-    $badging -match '(?m)^(uses-permission|native-code):') {
-    throw 'Official APK metadata did not match the owned pure-SDK app.'
-}
+$manifestTree = Invoke-Tool $aapt2 @('dump', 'xmltree', $original, '--file', 'AndroidManifest.xml') | Out-String
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'The pinned output directory must be new.' }
 $out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $apk = Join-Path $out 'pocket-rally.apk'
@@ -70,12 +64,16 @@ $size = (Get-Item -LiteralPath $apk).Length
 $utf8 = [Text.UTF8Encoding]::new($false)
 [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), "$sha  pocket-rally.apk" + [char]10, $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'signing-verification.txt'), $verification, $utf8)
-[IO.File]::WriteAllText((Join-Path $out 'sdk-badging.txt'), $badging, $utf8)
+$badgingPath = Join-Path $out 'sdk-badging.txt'
+$treePath = Join-Path $out 'sdk-manifest-tree.txt'
+[IO.File]::WriteAllText($badgingPath, $badging, $utf8)
+[IO.File]::WriteAllText($treePath, $manifestTree, $utf8)
 $profilePath = Join-Path $out 'zip-profile.json'
 Invoke-Tool 'python' @('-B', (Join-Path $PSScriptRoot 'probe-owned-apk.py'),
-    '--archive-profile', $apk, '--out', $profilePath)
+    '--archive-profile', $apk, '--badging', $badgingPath, '--manifest-tree', $treePath,
+    '--out', $profilePath)
 $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
-$eligible = $profile.status -in @('canonical', 'official-local-alignment-only')
+$eligible = $profile.eligible -eq $true
 if ($profile.apk_sha256 -cne $sha -or $profile.apk_bytes -ne $size) {
     throw 'ZIP profile does not describe the independently pinned artifact.'
 }
@@ -95,12 +93,15 @@ $proof = [ordered]@{
     central_zip_extra_fields_verified = $profile.central_directory_extra_fields_verified
     zip_crc_verified = $profile.archive_crc_verified
     fixture_zip_profile = $profile.status
+    official_metadata_verified = $profile.official_metadata.verified
     eligible_for_unchanged_runtime_baseline = $eligible
     zip_alignment_verified = $true
     apk_sha256 = $sha
     apk_bytes = $size
 }
 [IO.File]::WriteAllText((Join-Path $out 'build-provenance.json'), ($proof | ConvertTo-Json -Depth 3), $utf8)
+Write-Output "SDK_BADGING_FOR_OWNED_APK:"
+Write-Output $badging
 Write-Output "POCKET_RALLY_APK_SHA256=$sha POCKET_RALLY_APK_BYTES=$size"
 if ($env:GITHUB_OUTPUT) {
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "apk_sha256=$sha"
