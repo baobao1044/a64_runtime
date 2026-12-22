@@ -1,0 +1,97 @@
+name: Paired public Win64 DBT microbenchmark
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-41
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: f5b48c5941ed784f7ba502e580c5e4ef41696bca
+  CANDIDATE: 855f1635e6dfe4f0f1d2b6f3bde434d68b85e232
+  HARNESS: 6302dd25fac7bc1d6fb1ebeb07d158bbe4150dc8
+  TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+
+jobs:
+  single-win64-host:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Verify exact checkouts and build the same unmodified benchmark twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          mkdir -p proof
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          {
+            printf 'runner=%s arch=%s image_version=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "${ImageVersion:-unknown}"
+            printf 'baseline=%s\ncandidate=%s\nharness_git_blob=%s\n' "$BASELINE" "$CANDIDATE" "$HARNESS"
+            rustc "+$TOOLCHAIN" -Vv
+            cargo "+$TOOLCHAIN" --version
+            python --version
+          } | tee proof/provenance.txt
+          for role in baseline candidate; do
+            test "$(git -C "$role" rev-parse HEAD:examples/block_bench.rs)" = "$HARNESS"
+            test -z "$(git -C "$role" status --porcelain --untracked-files=no)"
+            (
+              cd "$role"
+              cargo "+$TOOLCHAIN" build --offline --locked --release --lib --example block_bench
+              rustc "+$TOOLCHAIN" --edition 2024 -C opt-level=3 \
+                --extern a64_runtime=target/release/liba64_runtime.rlib \
+                -L dependency=target/release/deps \
+                ../audit/scripts/wave41-dbt/oracle.rs -o "../proof/oracle-$role.exe"
+            )
+            sha256sum "$role/target/release/examples/block_bench.exe" >> proof/provenance.txt
+            test -z "$(git -C "$role" status --porcelain --untracked-files=no)"
+          done
+      - name: Check exact A64 output, memory and backend counters outside timing
+        shell: bash
+        run: |
+          set -euo pipefail
+          for role in baseline candidate; do
+            "./proof/oracle-$role.exe" | tee "proof/oracle-$role.txt"
+          done
+      - name: Record twelve balanced pairs of independent Win64 processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B audit/scripts/wave41-dbt/test_compare.py
+          python -B audit/scripts/wave41-dbt/compare.py \
+            --baseline baseline/target/release/examples/block_bench.exe \
+            --candidate candidate/target/release/examples/block_bench.exe \
+            --out proof/timings --pairs 12 | tee proof/timings-summary.txt
+      - name: Preserve only public provenance, benchmark rows and witness receipts
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave41-win64-paired-dbt-evidence
+          path: |
+            proof/provenance.txt
+            proof/oracle-*.txt
+            proof/timings-summary.txt
+            proof/timings/*.txt
+            proof/timings/*.json
+          if-no-files-found: error
+          retention-days: 30
