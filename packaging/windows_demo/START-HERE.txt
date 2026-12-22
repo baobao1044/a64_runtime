@@ -1,0 +1,58 @@
+A64 Runtime | Windows x64 Settings demo (exact Wave 37)
+
+This bundle packages the Settings / Summary demo only. Pocket Rally does
+not boot on this revision. This is a CI artifact, not a GitHub release or
+Android emulator. It contains no APK, SDK, system image, installer, or
+Python runtime.
+
+What you need
+  - Windows x64. The bundle was verified on a hosted Windows x64 runner.
+  - A currently supported 64-bit Python with Tkinter (no pip packages).
+    The verification also checks the older Python 3.10 compatibility floor;
+    do not choose Python 3.10 for a new installation.
+    Run py -3 -m tkinter to check Tk. If py is unavailable, use the
+    equivalent installed python command, and check python --version.
+  - The unchanged first-party Settings APK, downloaded separately:
+
+    https://github.com/baobao1044/a64_runtime/actions/runs/50858470631/artifacts/17462832469
+
+    Extract settings-summary.apk from that artifact. It must be exactly
+    10,359 bytes with SHA-256:
+    0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9
+
+    The demo does not install, re-sign, or modify this file. If the
+    artifact has expired, ask the repo owner for the same pinned bytes.
+    Do not replace it with a different copy.
+
+Run it
+  1. Extract this demo ZIP to any regular folder, keeping its paths.
+     You may compare its SHA-256 with the CI receipt using Get-FileHash.
+  2. In PowerShell, set the two local paths and launch:
+
+     $Demo = 'C:\Downloads\A64 demo folder'
+     $Apk = 'C:\Downloads\Settings APK\settings-summary.apk'
+     Get-FileHash -Algorithm SHA256 -LiteralPath $Apk
+     py -3 -B "$Demo\runtime_frontend\window.py" --settings-apk "$Apk"
+
+  3. Choose Settings / Summary, then Mo phien (Mở phiên).
+     Press Increment twice, press Show summary, then Back.
+     Settings retains 2. Press Increment and Show summary again for
+     Summary: 3. Close and reopen the session to start at 0.
+
+  Settings / Summary is the only app this bundle is intended to run.
+  Other sample choices in the existing frontend require separate
+  fixtures and are intentionally unavailable in this bundle.
+
+For a CLI-only startup check:
+     & "$Demo\target\release\a64_runtime.exe"
+
+If Windows reports a missing Microsoft runtime DLL, use Microsoft's
+official x64 Visual C++ Redistributable rather than a DLL download site:
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+SHA256SUMS.txt verifies bundle members. PROVENANCE.json records the source
+commit, toolchain, imported Windows DLLs, and the exact CI run. The
+Windows binary was rebuilt from exact public Wave 37 source in this run;
+it is not claimed to be byte-identical to an earlier runner's build.
+CI verified real withdrawn Tk callbacks, not a visible desktop or an
+Android device.

@@ -1,0 +1,254 @@
+name: Exact public Wave 37 regression and Windows Settings demo
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-39
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME_SOURCE: 855f1635e6dfe4f0f1d2b6f3bde434d68b85e232
+  ZIP_NAME: a64-runtime-wave37-windows-x64-demo.zip
+
+jobs:
+  release-library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME_SOURCE }}
+          path: runtime
+          persist-credentials: false
+      - name: Full Release library from the exact public revision
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME_SOURCE"
+          test -z "$(git -C runtime status --porcelain --untracked-files=no)"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'Exact runtime source: %s\n' "$RUNTIME_SOURCE"
+            rustc "+1.100.1-$TRIPLE" -Vv
+            (cd runtime && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib -- --test-threads=2 --color never)
+          } 2>&1 | tee proof/release.txt
+          test -z "$(git -C runtime status --porcelain --untracked-files=no)"
+      - name: Preserve exact full Release evidence
+        if: ${{ always() && hashFiles('proof/release.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave39-wave37-release-${{ matrix.label }}
+          path: proof/release.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  owned-native-regressions:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME_SOURCE }}
+          path: runtime
+          persist-credentials: false
+      - name: Pin current source and its public ancestry for the existing graphics comparator
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME_SOURCE"
+          test -z "$(git -C runtime status --porcelain --untracked-files=no)"
+          # The existing texture probe uses a local --shared clone. A
+          # shallow checkout loses its detached diagnostic commit there;
+          # fetch only the exact runtime's public ancestry, not other refs.
+          git -C runtime fetch --unshallow --no-tags origin "$RUNTIME_SOURCE"
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME_SOURCE"
+          git -C runtime cat-file -e '053034eb2d8e962f4457b972be439567b1808255^{commit}'
+          git -C runtime cat-file -e f2d132d315034b1065d145135126adac650500cf:fixtures/arm_alloc/libconsumer.so
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          printf 'Exact runtime source: %s\n' "$RUNTIME_SOURCE" > proof/source.txt
+      - name: Re-run cooperative owned guest pthread TLS on Wave 37
+        working-directory: runtime
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_pthread_tls/probe.py --triple "$TRIPLE" --out ../proof/pthread-tls.json
+      - name: Re-run exact software graphics and same-ELF texture check on Wave 37
+        if: ${{ success() || (failure() && hashFiles('proof/source.txt') != '') }}
+        working-directory: runtime
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_egl_tex_redefine/probe.py --triple "$TRIPLE" --out ../proof/software-graphics.json
+      - name: Verify both measured current-runtime commit attestations
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git -C runtime status --porcelain --untracked-files=no)"
+          python -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          expected = os.environ["RUNTIME_SOURCE"]
+          with Path("proof/pthread-tls.json").open(encoding="utf-8") as f:
+              assert json.load(f)["commit"] == expected
+          with Path("proof/software-graphics.json").open(encoding="utf-8") as f:
+              proof = json.load(f)
+              assert proof["tested_commit"] == expected
+              assert proof["baseline"] == "053034eb2d8e962f4457b972be439567b1808255"
+              assert proof["unmodified_regressions"]["tested_commit"] == expected
+          PY
+      - name: Preserve platform-specific native and software observations
+        if: ${{ always() && hashFiles('proof/source.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave39-wave37-owned-tls-gles-${{ matrix.label }}
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30
+
+  package-windows-zip:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 19
+    outputs:
+      artifact_id: ${{ steps.demo.outputs.artifact-id }}
+      zip_sha256: ${{ steps.pack.outputs.zip_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: packager
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME_SOURCE }}
+          path: runtime
+          persist-credentials: false
+      - name: Test the ZIP allowlist and checksum controls
+        shell: pwsh
+        run: python -B -m unittest discover -s packager/packaging/windows_demo -p test_pack_demo.py -v
+      - name: Build exact Wave 37 CLI and verify signed-input transport
+        working-directory: runtime
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:RUNTIME_SOURCE) { throw 'Wrong exact public source.' }
+          if (git status --porcelain --untracked-files=no) { throw 'Runtime source is dirty.' }
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test portable_input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B runtime_frontend/test_portable_input.py -v
+      - name: Create audited raw demo ZIP without APKs
+        id: pack
+        shell: pwsh
+        run: python -B packager/packaging/windows_demo/pack_demo.py --source runtime --out "packaged/$env:ZIP_NAME"
+      - name: Store the raw demo ZIP as a CI artifact, not a release
+        id: demo
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: packaged/${{ env.ZIP_NAME }}
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: Assert ZIP bytes equal the uploaded artifact digest
+        shell: pwsh
+        env:
+          BUILT_SHA: ${{ steps.pack.outputs.zip_sha256 }}
+          UPLOADED_SHA: ${{ steps.demo.outputs.artifact-digest }}
+        run: |
+          if ($env:BUILT_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:BUILT_SHA -cne $env:UPLOADED_SHA) {
+            throw 'Raw GitHub artifact bytes differ from the audited ZIP.'
+          }
+
+  verify-redownload-windows:
+    needs: package-windows-zip
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 14
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.15.3', '3.10.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: packager
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME_SOURCE }}
+          path: runtime-source-only
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+          check-latest: false
+      - name: Re-download only the exact raw demo archive on a fresh runner
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package-windows-zip.outputs.artifact_id }}
+          path: 'downloaded demo ZIP'
+          skip-decompress: true
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Retrieve exact original Settings APK separately
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: 'original APK artifact'
+      - name: Verify the archive and replay actual signed Settings and hidden Tk from spaced paths
+        shell: pwsh
+        env:
+          ZIP_SHA: ${{ needs.package-windows-zip.outputs.zip_sha256 }}
+          ZIP_ARTIFACT: ${{ needs.package-windows-zip.outputs.artifact_id }}
+          EXPECT_PYTHON: ${{ matrix.python }}
+          SELECTED_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          $python = (Resolve-Path -LiteralPath $env:SELECTED_PYTHON).Path
+          & $python -VV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -B packager/packaging/windows_demo/verify_demo.py --source runtime-source-only --download-dir "downloaded demo ZIP" --sha256 $env:ZIP_SHA --artifact-id $env:ZIP_ARTIFACT --apk "original APK artifact/settings-summary.apk" --expect-python $env:EXPECT_PYTHON --evidence proof/demo.json
+      - name: Preserve exact extraction and signed headless proof
+        if: ${{ always() && hashFiles('proof/demo.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave39-wave37-demo-python-${{ matrix.python }}
+          path: proof/demo.json
+          if-no-files-found: error
+          retention-days: 30
