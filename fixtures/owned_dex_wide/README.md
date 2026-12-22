@@ -5,7 +5,13 @@ The Windows build job uses preinstalled Android SDK 35 Build Tools
 ([D8](https://developer.android.com/tools/d8),
 [AAPT2](https://developer.android.com/tools/aapt2), dexdump) and JDK 17. It
 freezes one small ZIP containing the compiler's `classes.dex` and binary
-manifest before either test runner uses it. This is an unsigned diagnostic
+manifest before either test runner uses it. Both hosts replay the
+[original frozen artifact](https://github.com/baobao1044/a64_runtime/actions/runs/51014602835/artifacts/17528242413)
+(`owned-wide-dex.zip` SHA-256
+`923307bdc1af8e1d6bd8da3dd26188aaca6e25d009da520a22e8b6e5fa7f72f8`).
+The original Windows compiler checkout used CRLF; the verifier checks its
+exact source hashes against that representation of the pinned Git blobs
+without rebuilding or changing the archive. This is an unsigned diagnostic
 container, not an installable package or a fixture for the signed launcher.
 
 The existing `apk_exec_probe` executes the compiled DEX: `reading(II)J` forms

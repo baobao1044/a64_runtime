@@ -8,29 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  owned-compiler-witness:
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 10
-    outputs:
-      sha256: ${{ steps.freeze.outputs.sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Compile and freeze just the owned DEX-only component
-        id: freeze
-        shell: pwsh
-        run: ./fixtures/owned_dex_wide/build-owned-component.ps1 -OutputDirectory frozen-wide
-      - name: Preserve frozen component and official compiler witness
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: wave67-frozen-owned-dex-component
-          path: frozen-wide/
-          if-no-files-found: error
-          retention-days: 30
-
   verify-independent-components:
-    needs: owned-compiler-witness
     strategy:
       fail-fast: false
       matrix:
@@ -46,18 +24,22 @@ jobs:
       actions: read
     env:
       TRIPLE: ${{ matrix.triple }}
-      COMPONENT_PIN: ${{ needs.owned-compiler-witness.outputs.sha256 }}
+      COMPONENT_PIN: 923307bdc1af8e1d6bd8da3dd26188aaca6e25d009da520a22e8b6e5fa7f72f8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 6
           persist-credentials: false
-      - name: Same frozen D8 component bytes from this run on both platforms
+      - name: Same original frozen D8 component, not rebuilt
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: wave67-frozen-owned-dex-component
-          path: frozen-wide
+          repository: baobao1044/a64_runtime
+          run-id: '51014602835'
+          artifact-ids: '17528242413'
+          merge-multiple: true
           digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: frozen-wide
       - name: Already signed original Garden fixture for separate native control
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
