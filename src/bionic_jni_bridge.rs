@@ -15,11 +15,11 @@ use crate::guest_gles_bridge::{
     BlendFactor, BufferTarget, CullMode, DepthFunc, DrawMode, EGL_HEIGHT, EGL_WIDTH, EglCommand,
     EglCommandResult, FramebufferAttachment, FramebufferTarget, GL_INVALID_ENUM, GlesCap, GlesCommand,
     GlesCommandResult, GlesStringName, GuestGlesContext, IndexType, RenderbufferFormat, ShaderKind,
-    StencilFunc, StencilOp, TextureFilter, TextureParams, TextureWrap,
+    RenderBackendKind, StencilFunc, StencilOp, TextureFilter, TextureParams, TextureWrap,
 };
 use crate::guest_machine::MachineError;
 use crate::guest_mem::{GuestMemory, MemError, Perms};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -2426,6 +2426,7 @@ pub struct BionicJniBridge {
     gl_next_id: u32,
     gl_buf_map: BTreeMap<u32, u32>,
     gl_tex_map: BTreeMap<u32, u32>,
+    gl_software_rgba8_base_textures: BTreeSet<u32>,
     gl_shader_src: BTreeMap<u32, (ShaderKind, Vec<u8>)>,
     gl_shader_map: BTreeMap<u32, u32>,
     gl_prog_attach: BTreeMap<u32, (Option<u32>, Option<u32>)>,
@@ -4514,6 +4515,7 @@ impl BionicJniBridge {
             gl_next_id: 1,
             gl_buf_map: BTreeMap::new(),
             gl_tex_map: BTreeMap::new(),
+            gl_software_rgba8_base_textures: BTreeSet::new(),
             gl_shader_src: BTreeMap::new(),
             gl_shader_map: BTreeMap::new(),
             gl_prog_attach: BTreeMap::new(),
@@ -10858,6 +10860,7 @@ impl BionicJniBridge {
                 for i in 0..n {
                     let gid = self.arena.memory().read_u32(a1 + i * 4)?;
                     self.gl_tex_params.remove(&gid);
+                    self.gl_software_rgba8_base_textures.remove(&gid);
                     if let Some(real_t) = self.gl_tex_map.remove(&gid) {
                         let _ = self.exec_gl(GlesCommand::DeleteTexture(real_t));
                     }
@@ -11141,11 +11144,51 @@ impl BionicJniBridge {
                 let width = cpu.read(x(3), Width::X64) as u32;
                 let height = cpu.read(x(4), Width::X64) as u32;
                 let format = cpu.read(x(6), Width::X64) as u32;
+                let border = cpu.read(x(5), Width::X64) as u32;
+                let kind = cpu.read(x(7), Width::X64) as u32;
+                let target = a0 as u32;
+                let level = a1 as u32;
+                let internal = a2 as u32;
                 let addr = self
                     .arena
                     .memory()
                     .read_u64(cpu.read(sp(), Width::X64))
                     .unwrap_or(0);
+                let software = self
+                    .gles
+                    .as_ref()
+                    .is_none_or(|gl| gl.backend_kind() == RenderBackendKind::Software);
+                let level_zero_2d_bytes =
+                    target == 0x0DE1 && level == 0 && border == 0 && kind == 0x1401;
+                let rgba8 = format == 0x1908 && matches!(internal, 0x1908 | 0x8058);
+                if software
+                    && let Some(gid) = self.gl_active_tex
+                    && self.gl_software_rgba8_base_textures.contains(&gid)
+                    && let Some(&texture) = self.gl_tex_map.get(&gid)
+                {
+                    if target != 0x0DE1 || kind != 0x1401 {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                    if level != 0 || border != 0 {
+                        self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_VALUE;
+                        return Ok(0);
+                    }
+                    if rgba8 {
+                        let _ = self.exec_gl(GlesCommand::ReplaceTextureBaseRgba8 {
+                            texture,
+                            addr,
+                            width,
+                            height,
+                        });
+                        return Ok(0);
+                    }
+                    // Leave existing packed R/RG/RGB upload routes unchanged.
+                    if !matches!(format, 0x1903 | 0x8227 | 0x1907) {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                }
                 let cmd = match format {
                     0x1907 => GlesCommand::UploadTextureRgb8 {
                         addr,
@@ -11172,6 +11215,11 @@ impl BionicJniBridge {
                     && let Some(gid) = self.gl_active_tex
                 {
                     self.gl_tex_map.insert(gid, real_t);
+                    if software && rgba8 && level_zero_2d_bytes {
+                        self.gl_software_rgba8_base_textures.insert(gid);
+                    } else {
+                        self.gl_software_rgba8_base_textures.remove(&gid);
+                    }
                 }
                 Ok(0)
             }
@@ -13052,3 +13100,7 @@ mod owned_clear_color;
 #[cfg(test)]
 #[path = "../fixtures/arm_egl_tex_parameter_f/owned_tex_parameter_f.rs"]
 mod owned_tex_parameter_f;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_redefine/owned_tex_redefine.rs"]
+mod owned_tex_redefine;

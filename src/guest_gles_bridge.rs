@@ -578,6 +578,12 @@ pub enum GlesCommand {
         width: u32,
         height: u32,
     },
+    ReplaceTextureBaseRgba8 {
+        texture: u32,
+        addr: u64,
+        width: u32,
+        height: u32,
+    },
     UploadTextureRgb8 {
         addr: u64,
         width: u32,
@@ -6492,6 +6498,62 @@ impl GuestGlesContext {
         Ok(id)
     }
 
+    /// Redefine level zero of an existing software color texture. Stage the full
+    /// client image before committing; all other levels and object state stay put.
+    fn replace_texture_base_rgba8(
+        &mut self,
+        mem: &GuestMemory,
+        texture: u32,
+        addr: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GlesError> {
+        if self.angle.is_some() {
+            return Err(GlesError::UnsupportedHost("software RGBA8 redefinition only"));
+        }
+        let tex = self.textures.get(&texture).ok_or(GlesError::InvalidTexture(texture))?;
+        if tex.depth_data.is_some() || tex.immutable_levels != 0 {
+            return Err(GlesError::InvalidAttribSpec("expected a mutable color texture"));
+        }
+        if addr == 0 || self.bound_pixel_unpack_buffer.is_some() {
+            return Err(GlesError::InvalidAttribSpec("RGBA8 redefinition requires client bytes"));
+        }
+        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+            return Err(GlesError::InvalidDimensions { width, height });
+        }
+        let old_dims = (tex.width, tex.height);
+        let row_bytes = (width as usize) * 4;
+        let align = self.unpack_alignment as usize;
+        let stride = row_bytes.div_ceil(align) * align;
+        let mut source = vec![0; stride * (height as usize - 1) + row_bytes];
+        mem.read(addr, &mut source)?;
+        let rgba8 = if stride == row_bytes {
+            source
+        } else {
+            let mut packed = Vec::with_capacity(row_bytes * height as usize);
+            for row in source.chunks(stride) {
+                packed.extend_from_slice(&row[..row_bytes]);
+            }
+            packed
+        };
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.width = width;
+        tex.height = height;
+        tex.rgba8 = rgba8;
+        if old_dims != (width, height) {
+            for fbo in self.framebuffers.values_mut() {
+                if fbo.color_attachment == Some(texture) {
+                    // Drop only implicit side buffers for the old shape.
+                    // Explicit texture/renderbuffer attachments keep their data and IDs.
+                    fbo.depth.clear();
+                    fbo.stencil.clear();
+                    fbo.depth_dims = (0, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn tex_sub_image_2d_rgba8(
         &mut self,
         mem: &GuestMemory,
@@ -7314,6 +7376,15 @@ impl GuestGlesContext {
             } => Ok(GlesCommandResult::Handle(
                 self.upload_texture_rgba8(mem, *addr, *width, *height)?,
             )),
+            GlesCommand::ReplaceTextureBaseRgba8 {
+                texture,
+                addr,
+                width,
+                height,
+            } => {
+                self.replace_texture_base_rgba8(mem, *texture, *addr, *width, *height)?;
+                Ok(GlesCommandResult::Unit)
+            }
             GlesCommand::UploadTextureRgb8 {
                 addr,
                 width,
@@ -13188,3 +13259,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_redefine/texture_test_view.rs"]
+mod texture_test_view;
