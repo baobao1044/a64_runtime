@@ -248,6 +248,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn signed_bind_transaction_and_disconnect_sequence() {
         let input = format!(
             "CALL 1 1 {0} 35\nCALL 2 1 wrong.descriptor 35\nCALL 3 1 - 35\nCALL 4 5 {0} 35\nDISCONNECT\nCALL 5 1 {0} 35\nRECONNECT\nCALL 6 1 {0} 92\nCALL 7 1 {0} 2147483647\nQUIT\n",
@@ -263,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn independent_compiled_trace_for_actual_guest_success_and_descriptor() {
         let input = format!(
             "DESCRIBE 1\nCALL 2 1 - 35\nCALL 3 1 {0} 35\nCALL 4 5 - 35\nQUIT\n",
@@ -303,6 +305,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn malformed_framing_is_terminal_and_no_further_command_runs() {
         for input in [
             "CALL 2 1 com.example.binderactivity.IEcho 35\nQUIT\n",
@@ -317,5 +320,14 @@ mod tests {
             let text = String::from_utf8(output).unwrap();
             assert_eq!(text.lines().count(), 1, "{text}");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_signed_binder_activity_stays_closed_without_cng() {
+        let mut out = Vec::new();
+        let err = serve(FIXTURE, &b"QUIT\n"[..], &mut out).unwrap_err();
+        assert!(err.starts_with("signature verification:") && err.contains("UnsupportedPlatform"), "{err}");
+        assert!(out.is_empty());
     }
 }

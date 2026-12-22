@@ -495,6 +495,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn signed_guest_callback_calls_real_guest_endpoint_and_resets_same_field() {
         let dex = dex();
         let activity = "Lcom/example/binderactivity/MainActivity;";
@@ -539,6 +540,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn real_remote_exception_handler_throws_without_field_publication() {
         let program = ConnectionProgram::from_dex(&dex()).unwrap();
         let mut session = BinderSession::new(true).unwrap();
@@ -563,6 +565,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn unbound_foreign_stale_and_fuel_limited_callbacks_do_not_publish() {
         let dex = dex();
         let program = ConnectionProgram::from_dex(&dex).unwrap();
@@ -622,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn malformed_resolved_references_handlers_and_registers_rejected() {
         let dex = dex();
         let meta = dex::find_binder_callback_metadata(&dex).unwrap();
@@ -640,6 +644,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn authoritative_request_comes_from_executed_dex_literal_not_host_default() {
         let dex = dex();
         let mut meta = dex::find_binder_callback_metadata(&dex).unwrap();
