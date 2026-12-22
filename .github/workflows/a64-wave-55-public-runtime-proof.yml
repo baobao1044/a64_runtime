@@ -1,0 +1,118 @@
+name: Exact public Wave54 runtime proof
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-55
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME: cc5757580b562af9785b82ac7fd7a0374420b680
+
+jobs:
+  current-release-and-owned-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - name: Verify and prepare the exact runtime and locked host toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          git -C runtime fetch --no-tags --depth 1 origin 08e55e04316b1a9050a02769741eca762995161d
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          mkdir -p "proof-native"
+      - name: Locked Release suite and actual owned current native probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B driver/scripts/check-wave55-public-proof.py --runtime runtime --triple "$TRIPLE" \
+            --out proof-native | tee proof-native/run.txt
+      - name: Preserve only per-platform evidence, not executables
+        if: ${{ always() && hashFiles('proof-native/run.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave55-exact-wave54-${{ matrix.label }}
+          path: proof-native/*
+          if-no-files-found: error
+          retention-days: 30
+
+  original-signed-settings-and-jni:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Retrieve the original signed Settings APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-settings
+      - name: Build the exact worker for this proof only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          mkdir -p proof-signed
+          (
+            cd runtime
+            cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          ) 2>&1 | tee proof-signed/worker-build.txt
+      - name: Original APK actual transport and withdrawn Tk, plus owned signed JNI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B driver/scripts/check-wave55-settings.py --runtime runtime \
+            --apk pinned-settings/settings-summary.apk --out proof-signed | tee proof-signed/run.txt
+      - name: Preserve only proof, not the worker or APK
+        if: ${{ always() && hashFiles('proof-signed/worker-build.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave55-exact-wave54-original-settings-jni
+          path: proof-signed/*
+          if-no-files-found: error
+          retention-days: 30
