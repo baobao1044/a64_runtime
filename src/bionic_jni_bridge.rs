@@ -13209,3 +13209,7 @@ mod owned_uniform_1f;
 #[cfg(test)]
 #[path = "../fixtures/arm_pthread_tsd/owned_tsd.rs"]
 mod owned_tsd;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_once/owned_once.rs"]
+mod owned_once;

@@ -1,0 +1,68 @@
+name: Owned AArch64 pthread_once token and retry evidence
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-48
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 19439ed734c7429c02d15181d5d2e66e69fb1c40
+
+jobs:
+  logical-pthread-once:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Pin public source and official compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate fetch --deepen 3 --no-tags origin "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'candidate=%s\nbase=%s\nrunner=%s\n' "$GITHUB_SHA" "$BASELINE" "$RUNNER_OS"
+            rustc "+1.100.1-$TRIPLE" -Vv
+          } | tee proof/provenance.txt
+      - name: Run actual owned Clang PLT once and independent guest TSD control
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_pthread_once/probe.py --triple "$TRIPLE"             --out proof/pthread-once.json | tee proof/pthread-once.txt
+      - name: Run independent original guest PT_TLS and legacy bridge controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_pthread_tls/probe.py --triple "$TRIPLE"             --out proof/elf-pt-tls.json | tee proof/elf-pt-tls.txt
+          (
+            cd candidate
+            cargo "+1.100.1-$TRIPLE" test --offline --locked --release --test stage2b_native_bionic               pthread_mutex_once_and_tls_keys_enforce_contracts -- --exact
+          ) 2>&1 | tee proof/legacy-once.txt
+      - name: Preserve sanitized per-platform results
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave48-pthread-once-${{ matrix.label }}
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30
