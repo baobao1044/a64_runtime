@@ -10,7 +10,7 @@ use crate::elf_dynlink::{self, DlTable, DynlinkError, LinkedImage};
 use crate::guest_arena::{ArenaError, GuestArena, MAX_ALLOC_BYTES};
 use crate::guest_c_abi::{self, GuestCAbiError, MAX_MEMCPY_BYTES};
 use crate::guest_cpu::{CpuState, PcError, Reg, Reg31Role, Width};
-use crate::guest_dbt::{DbtEngine, DbtStop};
+use crate::guest_dbt::{DbtEngine, DbtStop, VecRegs};
 use crate::guest_gles_bridge::{
     BlendFactor, BufferTarget, CullMode, DepthFunc, DrawMode, EGL_HEIGHT, EGL_WIDTH, EglCommand,
     EglCommandResult, FramebufferAttachment, FramebufferTarget, GlesCap, GlesCommand,
@@ -2337,6 +2337,7 @@ fn days_from_civil(year: i64, month0: i64, mday: i64) -> i64 {
 pub struct BionicJniBridge {
     arena: GuestArena,
     engine: DbtEngine,
+    aapcs64_gl_clear_color: bool,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
@@ -4264,6 +4265,17 @@ impl BionicJniBridge {
         Self::from_linked(linked)
     }
 
+    /// Link owned DSOs with AAPCS64 S0..S3 arguments for `glClearColor` only.
+    ///
+    /// The caller explicitly selects this convention for the whole guest. All
+    /// other modeled trap signatures stay unchanged. `link` and `from_linked`
+    /// retain the legacy GPR bit convention and APK entry points do not opt in.
+    pub fn link_with_aapcs64_gl_clear_color(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.aapcs64_gl_clear_color = true;
+        Ok(bridge)
+    }
+
     /// Construct a bridge from an already-linked `LinkedImage`.
     pub fn from_linked(mut image: LinkedImage) -> Result<Self, BridgeError> {
         // 1. Map TRAP_PAGE (Perms::EXECUTE) with [BRK #trap_id; RET] stubs.
@@ -4370,6 +4382,7 @@ impl BionicJniBridge {
         Ok(Self {
             arena,
             engine: DbtEngine::new(),
+            aapcs64_gl_clear_color: false,
             dsos: image.dsos,
             exports: image.exports,
             dl_table,
@@ -5064,14 +5077,18 @@ impl BionicJniBridge {
         let mut remaining = budget;
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
+        // One FP/SIMD bank per guest call, shared by its successive trap slices.
+        let mut vecs = self.aapcs64_gl_clear_color.then(VecRegs::default);
 
         loop {
-            let stop = self.engine.run_with_traps(
-                &mut cpu,
-                self.arena.memory_mut(),
-                RETURN_SENTINEL,
-                remaining,
-            )?;
+            let mem = self.arena.memory_mut();
+            let stop = if let Some(vecs) = vecs.as_mut() {
+                self.engine
+                    .run_with_traps_with_vec(&mut cpu, mem, RETURN_SENTINEL, remaining, vecs)?
+            } else {
+                self.engine
+                    .run_with_traps(&mut cpu, mem, RETURN_SENTINEL, remaining)?
+            };
             #[cfg(test)]
             {
                 let report = match &stop {
@@ -5104,6 +5121,7 @@ impl BionicJniBridge {
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
+                        vecs.as_ref(),
                         &mut remaining,
                         &mut total_instructions,
                         &mut trap_calls,
@@ -6896,6 +6914,7 @@ impl BionicJniBridge {
         &mut self,
         trap: TrapId,
         cpu: &mut CpuState,
+        vecs: Option<&VecRegs>,
         remaining: &mut u64,
         total_instructions: &mut u64,
         trap_calls: &mut u64,
@@ -10579,12 +10598,17 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::GlClearColor => {
-                let _ = self.exec_gl(GlesCommand::ClearColor {
-                    r: f32::from_bits(a0 as u32),
-                    g: f32::from_bits(a1 as u32),
-                    b: f32::from_bits(a2 as u32),
-                    a: f32::from_bits(cpu.read(x(3), Width::X64) as u32),
-                });
+                let bits = match vecs {
+                    Some(vecs) => std::array::from_fn(|i| vecs.lo[i] as u32),
+                    None => [
+                        a0 as u32,
+                        a1 as u32,
+                        a2 as u32,
+                        cpu.read(x(3), Width::X64) as u32,
+                    ],
+                };
+                let [r, g, b, a] = bits.map(f32::from_bits);
+                let _ = self.exec_gl(GlesCommand::ClearColor { r, g, b, a });
                 Ok(0)
             }
             TrapId::GlClearDepthf => {
@@ -12987,3 +13011,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../fixtures/arm_egl_pbuffer/owned_pbuffer.rs"]
 mod owned_pbuffer;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_clear_color/owned_clear_color.rs"]
+mod owned_clear_color;

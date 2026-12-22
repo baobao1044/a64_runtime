@@ -5527,6 +5527,28 @@ impl DbtEngine {
         return_sentinel: u64,
         budget: u64,
     ) -> Result<DbtStop, MachineError> {
+        self.run_trap_loop(cpu, mem, return_sentinel, budget, None)
+    }
+
+    pub(crate) fn run_with_traps_with_vec(
+        &mut self,
+        cpu: &mut CpuState,
+        mem: &mut GuestMemory,
+        return_sentinel: u64,
+        budget: u64,
+        vecs: &mut VecRegs,
+    ) -> Result<DbtStop, MachineError> {
+        self.run_trap_loop(cpu, mem, return_sentinel, budget, Some(vecs))
+    }
+
+    fn run_trap_loop(
+        &mut self,
+        cpu: &mut CpuState,
+        mem: &mut GuestMemory,
+        return_sentinel: u64,
+        budget: u64,
+        mut vecs: Option<&mut VecRegs>,
+    ) -> Result<DbtStop, MachineError> {
         if return_sentinel & 3 != 0 {
             return Err(MachineError::InvalidSentinel(return_sentinel));
         }
@@ -5552,9 +5574,12 @@ impl DbtEngine {
                     },
                 });
             }
-            if step_dbt_with_monitor(cpu, mem, return_sentinel, &mut monitor)?
-                == StepOutcome::Returned
-            {
+            let outcome = if let Some(vecs) = vecs.as_deref_mut() {
+                step_dbt_with_vec(cpu, mem, return_sentinel, &mut monitor, vecs)?
+            } else {
+                step_dbt_with_monitor(cpu, mem, return_sentinel, &mut monitor)?
+            };
+            if outcome == StepOutcome::Returned {
                 return Ok(DbtStop::Returned(DbtReport {
                     instructions: retired,
                     x0: cpu.read(x0, Width::X64),
@@ -10719,7 +10744,18 @@ mod win64 {
             budget: u64,
         ) -> Result<DbtStop, MachineError> {
             let mut vecs = VecRegs::default();
-            self.run_inner(cpu, mem, return_sentinel, budget, true, &mut vecs)
+            self.run_with_traps_with_vec(cpu, mem, return_sentinel, budget, &mut vecs)
+        }
+
+        pub(crate) fn run_with_traps_with_vec(
+            &mut self,
+            cpu: &mut CpuState,
+            mem: &mut GuestMemory,
+            return_sentinel: u64,
+            budget: u64,
+            vecs: &mut VecRegs,
+        ) -> Result<DbtStop, MachineError> {
+            self.run_inner(cpu, mem, return_sentinel, budget, true, vecs)
         }
 
         fn run_inner(
