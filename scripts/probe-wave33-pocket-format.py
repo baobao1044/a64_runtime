@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 
 BASE = "fa1f7ad32b1831f928b8f817cdefbb55087dbb88"
+FEATURE = "000d403cc2c18d0a06485d82c17ea0696df2734f"
 APK_PIN = "f1e6dd65956df19ff5ed930ff3a861e5b3be23d25dbe2b09de7450e353d1e836"
 ARSC_PIN = "ddccca841341acb717e4364efceef6bd8d1ea8899f2ae6e18c9e6edaa7ce3b81"
 APK_SIZE = 11880
@@ -40,21 +41,34 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def sanitized_dex_error(stderr: bytes) -> str | None:
+    # Rust main returning Result prints a debug-quoted Error: wrapper.
+    # Normalize the one expected printable content without publishing raw stderr.
+    if len(stderr) > 512:
+        return None
+    error = stderr.decode("utf-8", "replace").strip()
+    if error.startswith("Error: "):
+        try:
+            error = json.loads(error.removeprefix("Error: "))
+        except ValueError:
+            return None
+    if not isinstance(error, str):
+        return None
+    pattern = re.escape(STOP_PREFIX) + r'([a-zA-Z0-9 _-]{1,120})"\)\)'
+    return error if re.fullmatch(pattern, error) else None
+
+
 def observe(root: Path, apk: Path) -> dict:
     exe = root / "target/release/a64_runtime.exe"
     before = digest(exe)
     args = ["apk-portable-input-verified", str(apk), APK_PIN, "1024"]
     proc = subprocess.run([str(exe), *args], input=b"CLOSE\n", capture_output=True,
                           cwd=root, timeout=35, check=False)
-    error = proc.stderr.decode("utf-8", "replace").strip()
-    # Only publish the one short expected DEX error, never protocol payloads,
-    # opaque per-session handles, paths, or arbitrary runner output.
-    match = re.fullmatch(re.escape(STOP_PREFIX) + r'([a-zA-Z0-9_ .<>;:/()\[\]-]{1,180})"\)\)', error)
     require(digest(exe) == before, "runtime executable changed during the observed stop")
     return {
         "commit": git(root, "rev-parse", "HEAD"), "executable_sha256": before,
         "exit": proc.returncode, "stdout_bytes": len(proc.stdout),
-        "first_error": error if match else None,
+        "first_error": sanitized_dex_error(proc.stderr),
     }
 
 
@@ -68,10 +82,14 @@ def main() -> None:
     root, baseline, apk = (p.resolve(strict=True) for p in (args.candidate, args.baseline, args.apk))
     require(os.name == "nt", "signed comparison must execute on hosted Windows x64")
     candidate = git(root, "rev-parse", "HEAD")
-    require(git(root, "show", "-s", "--format=%P", candidate) == BASE
+    require(git(root, "show", "-s", "--format=%P", candidate) == FEATURE
+            and git(root, "show", "-s", "--format=%P", FEATURE) == BASE
             and git(baseline, "rev-parse", "HEAD") == BASE, "wrong exact baseline or candidate parent")
     require(set(git(root, "diff", "--name-only", BASE, candidate).splitlines()) == EXPECTED_DIFF,
             "unexpected change set outside formatted resources and proof")
+    require(set(git(root, "diff", "--name-only", FEATURE, candidate).splitlines()) == {
+        ".github/workflows/a64-wave-33-pocket-format.yml", "scripts/probe-wave33-pocket-format.py",
+    }, "proof correction changed the tested runtime or unrelated paths")
     for checkout in (root, baseline):
         require(not git(checkout, "status", "--porcelain", "--untracked-files=no"), "tracked checkout is dirty")
     require(apk.stat().st_size == APK_SIZE and digest(apk) == APK_PIN, "immutable signed APK pin mismatch")
