@@ -1,0 +1,154 @@
+name: Signed owned Unicode ARSC, AXML, DEX and host text
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-45
+
+permissions:
+  contents: read
+
+jobs:
+  freeze-fixture:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    outputs:
+      apk_sha256: ${{ steps.pin.outputs.apk_sha256 }}
+      apk_bytes: ${{ steps.pin.outputs.apk_bytes }}
+      artifact_id: ${{ steps.snapshot.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Build, independently verify and pin one ordinary owned APK
+        id: pin
+        shell: pwsh
+        run: ./fixtures/unicode_board/build-owned-apk.ps1 -OutputDirectory pinned-unicode
+      - name: Freeze only the exact fixture and public compilation receipts
+        id: snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave45-signed-unicode-board
+          path: pinned-unicode/*
+          if-no-files-found: error
+          retention-days: 30
+
+  signed-win64-host:
+    needs: freeze-fixture
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: 855f1635e6dfe4f0f1d2b6f3bde434d68b85e232
+            label: public-wave37
+          - revision: 1c0fd87a0bf639eec38c3ccd8b1413e39d389b32
+            label: public-wave44
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    env:
+      RUNTIME_PIN: ${{ matrix.revision }}
+      APK_SHA: ${{ needs.freeze-fixture.outputs.apk_sha256 }}
+      APK_BYTES: ${{ needs.freeze-fixture.outputs.apk_bytes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.revision }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.freeze-fixture.outputs.artifact_id }}
+          path: pinned-apk
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Build the exact existing public runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME_PIN"
+          test -z "$(git -C runtime status --porcelain --untracked-files=no)"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          (cd runtime; cargo +1.100.1-x86_64-pc-windows-msvc build --release --offline --locked --bin a64_runtime)
+      - name: Validate actual signed boot, Unicode SVG, and withdrawn Tk product labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B audit/fixtures/unicode_board/probe.py windows --runtime runtime \
+            --apk pinned-apk/unicode-board.apk --sha256 "$APK_SHA" --bytes "$APK_BYTES" \
+            --out proof/unicode-board.json
+      - name: Preserve only sanitized Unicode text evidence
+        if: ${{ always() && hashFiles('proof/unicode-board.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave45-signed-text-${{ matrix.label }}-win64
+          path: proof/unicode-board.json
+          if-no-files-found: error
+          retention-days: 30
+
+  portable-linux-decode:
+    needs: freeze-fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUNTIME_PIN: 1c0fd87a0bf639eec38c3ccd8b1413e39d389b32
+      APK_SHA: ${{ needs.freeze-fixture.outputs.apk_sha256 }}
+      APK_BYTES: ${{ needs.freeze-fixture.outputs.apk_bytes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1c0fd87a0bf639eec38c3ccd8b1413e39d389b32
+          path: runtime
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.freeze-fixture.outputs.artifact_id }}
+          path: pinned-apk
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Decode exact compiled members without treating Linux as signed runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME_PIN"
+          python -B audit/fixtures/unicode_board/probe.py inspect --apk pinned-apk/unicode-board.apk \
+            --sha256 "$APK_SHA" --bytes "$APK_BYTES" --out proof/member-oracle.json --extract decoded-members
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          (
+            cd runtime
+            cargo +1.100.1-x86_64-unknown-linux-gnu build --release --offline --locked --lib
+            rustc +1.100.1-x86_64-unknown-linux-gnu --edition 2024 \
+              --extern a64_runtime=target/release/liba64_runtime.rlib -L dependency=target/release/deps \
+              ../audit/fixtures/unicode_board/portable_decode.rs -o ../unicode-decode
+          )
+          printf '%s\n' "$RUNTIME_PIN" > proof/portable-source.txt
+          ./unicode-decode decoded-members | tee proof/portable-decoded.json
+      - name: Preserve portable member decoding, not signed execution
+        if: ${{ always() && hashFiles('proof/member-oracle.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave45-compiled-member-decode-linux-x64
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30
