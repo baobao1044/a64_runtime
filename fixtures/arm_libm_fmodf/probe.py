@@ -15,6 +15,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = "53591696a40c588cbf7dddcb3b4fafc377e5f5a1"
 BASE_TREE = "649f0d84624095ad441908095e2e9f4aa8582bd2"
+BASELINE_ELF_SHA = {
+    "x86_64-unknown-linux-gnu": "53ad6703e2f8998a125d769359a32fc7ebb3d1b9a75d357e6496ab6a4720aec6",
+    "x86_64-pc-windows-msvc": "b2db6c74df96b6878a28a3832557a5c423e1bf35a48126a44b105c89d7adb8b7",
+}
 TOOLS = runpy.run_path(str(HERE.parent / "arm_egl_clear_color" / "probe.py"))
 run, llvm, require = (TOOLS[k] for k in ("run", "llvm", "require"))
 TEST = "bionic_jni_bridge::owned_fmodf_observer::real_owned_fmodf_plt_two_fp_inputs_and_return"
@@ -114,6 +118,9 @@ def witness(root, elf, compiled, pin, candidate, log):
         require(result.returncode == 0 and len(rows) == 1 and "test result: ok. 1 passed; 0 failed" in result.stdout,
                 "owned real caller did not complete: inspect observer transcript")
         require(sha(elf) == compiled["elf_sha256"], "ELF changed while measured")
+        if candidate:
+            require("OWNED_FMODF_UNRELATED_LEGACY_SINF_AND_GLES [255, 0, 0, 255]" in result.stdout.splitlines(),
+                    "the exact fmodf opt-in must not alter legacy sinf or glClearColor")
         row = rows[0]
         require(row["opt_in"] == candidate and row["plt_traps"] == 12 and
                 ((row["native_entries"] > 0 and row["interpreter_steps"] < row["retired"]) if
@@ -146,6 +153,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="owned-fmodf-comparison-") as work:
         elf, compiled = compilation(Path(work), pin, args.triple)
+        require(compiled["elf_sha256"] == BASELINE_ELF_SHA[args.triple],
+                "host compiler must reproduce the original measured baseline ELF")
         before = witness(baseline, elf, compiled, pin, False, out / "baseline-elf.txt")
         proof = {"baseline": BASE, "driver": git(ROOT, "rev-parse", "HEAD"), "host": args.triple,
                  "compiled_once": compiled, "baseline_real_plt": before,
@@ -159,6 +168,15 @@ def main():
             require(after["inputs_bits"] == before["inputs_bits"] and after["actual_bits"] == before["oracle_bits"]
                     and after["chain_output_bits"] == after["chain_oracle_bits"], "after does not meet oracle")
             proof["same_elf_candidate_real_plt"] = after
+            proof["fmodf_opt_in_kept_unrelated_legacy_sinf_and_red_gles"] = True
+            # Same known, positive sinf-only production opt-in, independently
+            # compiled and executed, not inferred from the fmodf case above.
+            sinf = runpy.run_path(str(HERE.parent / "arm_libm_sinf" / "probe.py"))
+            sinf_dir = Path(work) / "sinf-control"
+            sinf_dir.mkdir()
+            sinf_elf, sinf_compiler = sinf["build"](sinf_dir, pin, args.triple)
+            proof["existing_sinf_only_control"] = sinf["witness"](
+                ROOT, pin, sinf_elf, sinf_compiler["elf_sha256"], True)
             path.write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
         print("WAVE72 " + json.dumps(proof))
 

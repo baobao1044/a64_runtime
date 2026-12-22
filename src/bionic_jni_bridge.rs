@@ -2352,6 +2352,7 @@ pub struct BionicJniBridge {
     engine: DbtEngine,
     gles_float_abi: GlesFloatAbi,
     sinf_aapcs64: bool,
+    fmodf_aapcs64: bool,
     uniform_1f_aapcs64: bool,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
@@ -4315,6 +4316,15 @@ impl BionicJniBridge {
         Ok(bridge)
     }
 
+    /// Link owned DSOs with the ordinary AAPCS64 `fmodf` S0/S1 arguments
+    /// and S0 return, only for the already modeled `fmodf` import.
+    /// The default link path and the other exact ABI opt-ins stay unchanged.
+    pub fn link_with_aapcs64_fmodf(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.fmodf_aapcs64 = true;
+        Ok(bridge)
+    }
+
     /// Link an owned DSO with the software glUniform1f PLT import only.
     /// Uses signed W0 for the location and S0 for the float. This does not
     /// expose the symbol to default link, runtime name lookup, or APK paths.
@@ -4442,6 +4452,7 @@ impl BionicJniBridge {
             engine: DbtEngine::new(),
             gles_float_abi: GlesFloatAbi::Legacy,
             sinf_aapcs64: false,
+            fmodf_aapcs64: false,
             uniform_1f_aapcs64,
             dsos: image.dsos,
             exports: image.exports,
@@ -5145,6 +5156,7 @@ impl BionicJniBridge {
         let mut trap_calls = 0u64;
         // One FP/SIMD bank per guest call, shared by its successive trap slices.
         let mut vecs = (self.sinf_aapcs64
+            || self.fmodf_aapcs64
             || self.uniform_1f_aapcs64
             || self.gles_float_abi != GlesFloatAbi::Legacy)
             .then(VecRegs::default);
@@ -5191,6 +5203,7 @@ impl BionicJniBridge {
                     // modeled traps to switch from their legacy GPR ABI.
                     let expose_fp = self.gles_float_abi != GlesFloatAbi::Legacy
                         || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf)
+                        || (self.fmodf_aapcs64 && trap_id == TrapId::LibmFmodf)
                         || (self.uniform_1f_aapcs64 && trap_id == TrapId::GlUniform1f);
                     let ret = self.dispatch_trap(
                         trap_id,
@@ -9039,6 +9052,14 @@ impl BionicJniBridge {
             TrapId::LibmCoshf => Ok(u64::from(f32::from_bits(a0 as u32).cosh().to_bits())),
             TrapId::LibmExpf => Ok(u64::from(f32::from_bits(a0 as u32).exp().to_bits())),
             TrapId::LibmExp2f => Ok(u64::from(f32::from_bits(a0 as u32).exp2().to_bits())),
+            TrapId::LibmFmodf if self.fmodf_aapcs64 => {
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let result = f32::from_bits(regs.lo[0] as u32) % f32::from_bits(regs.lo[1] as u32);
+                regs.lo[0] = u64::from(result.to_bits());
+                regs.hi[0] = 0;
+                // Only S0 is the AAPCS64 result. The dispatcher still writes X0.
+                Ok(a0)
+            }
             TrapId::LibmFmodf => Ok(u64::from(
                 (f32::from_bits(a0 as u32) % f32::from_bits(a1 as u32)).to_bits(),
             )),

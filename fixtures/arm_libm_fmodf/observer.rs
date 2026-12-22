@@ -83,6 +83,26 @@ fn real_owned_fmodf_plt_two_fp_inputs_and_return() {
     assert!(native > 0 && fallback < retired, "{native} {fallback} {retired}");
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     assert_eq!((native, fallback), (0, retired));
+    if EXPECT_FP_RESULT {
+        let old_sinf = bridge.call(TrapId::LibmSinf.stub_addr(), &[0x3f80_0000], 32).unwrap();
+        assert_eq!(old_sinf.trap_calls, 1);
+        assert!((old_sinf.x0 as u32).abs_diff(0x3f57_6aa4) <= 1);
+        let mut gl = GuestGlesContext::new();
+        gl.create_surface(1, 1).unwrap();
+        bridge.attach_gles(gl);
+        for (entry, args) in [
+            (TrapId::GlClearColor, &[0x3f80_0000, 0, 0, 0x3f80_0000][..]),
+            (TrapId::GlClear, &[0x4000][..]),
+        ] {
+            let r = bridge.call(entry.stub_addr(), args, 32).unwrap();
+            assert_eq!((r.x0, r.trap_calls), (0, 1));
+        }
+        let mut memory = GuestMemory::new();
+        memory.map(DATA, 4, Perms::READ_WRITE, &[]).unwrap();
+        bridge.gles().unwrap().read_pixels_rgba8(&mut memory, DATA, 1, 1).unwrap();
+        assert_eq!(memory.read_u32(DATA).unwrap().to_le_bytes(), [255, 0, 0, 255]);
+        println!("OWNED_FMODF_UNRELATED_LEGACY_SINF_AND_GLES [255, 0, 0, 255]");
+    }
     println!(
         "OWNED_FMODF_PROOF {{\"opt_in\":{EXPECT_FP_RESULT},\"inputs_bits\":{inputs:?},\"actual_bits\":{actual:?},\"oracle_bits\":{oracle:?},\"chain_input_bits\":{:?},\"chain_output_bits\":{},\"chain_oracle_bits\":{},\"w0_w1_bits\":[{W0},{W1}],\"legacy_w0_bits\":{LEGACY},\"retired\":{retired},\"native_entries\":{native},\"interpreter_steps\":{fallback},\"plt_traps\":{}}}",
         CHAIN.map(f32::to_bits), again.x0, 1.5f32.to_bits(), traps + again.trap_calls,

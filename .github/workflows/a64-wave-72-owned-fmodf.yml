@@ -1,4 +1,4 @@
-name: Baseline owned fmodf AArch64 ABI observation
+name: Owned fmodf exact opt-in and same-ELF ABI comparison
 on:
   push:
     branches:
@@ -45,18 +45,31 @@ jobs:
           rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
           mkdir proof
           rustc "+1.100.1-$TRIPLE" -Vv | tee proof/host-toolchain.txt
-      - name: Actual compiler ARM64 PLT call, baseline before production changes
+      - name: Same compiled ARM64 PLT caller on exact baseline and exact opt-in
         shell: bash
         run: |
           set -euo pipefail
           python -B driver/fixtures/arm_libm_fmodf/probe.py --baseline baseline \
-            --triple "$TRIPLE" --out proof | tee proof/run.txt
+            --triple "$TRIPLE" --out proof --compare-current | tee proof/run.txt
           test -z "$(git -C baseline status --porcelain --untracked-files=no)"
-      - name: Preserve the owned baseline ABI observation, not the ELF or any APK
+      - name: Existing software GLES FP and legacy pixel regression
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B driver/fixtures/arm_egl_clear_color/probe.py --triple "$TRIPLE" \
+            --out proof/existing-gles.json | tee proof/existing-gles.txt
+      - name: Locked full Release library
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd driver && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib) 2>&1 | tee proof/full-release.txt
+      - name: Preserve only the owned ABI and regression receipts
         if: ${{ always() && hashFiles('proof/**') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wave72-owned-fmodf-baseline-${{ matrix.label }}
+          name: wave72-owned-fmodf-comparison-${{ matrix.label }}
           path: proof/
           if-no-files-found: error
           retention-days: 30
