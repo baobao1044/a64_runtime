@@ -13217,3 +13217,7 @@ mod owned_once;
 #[cfg(test)]
 #[path = "../fixtures/arm_pthread_tls_tsd/owned_combined.rs"]
 mod owned_combined;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_owned_vfs/owned_vfs.rs"]
+mod owned_vfs;
