@@ -1,0 +1,24 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/main_column"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:padding="24dp" android:gravity="center" android:orientation="vertical">
+    <TextView android:id="@+id/heading"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/title" android:textSize="28sp"/>
+    <LinearLayout android:id="@+id/slot_row"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <Button android:id="@+id/early_slot"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/early" android:textAllCaps="false"/>
+        <Button android:id="@+id/late_slot"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/late" android:textAllCaps="false"/>
+    </LinearLayout>
+    <TextView android:id="@+id/status"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/unpicked" android:textSize="20sp"/>
+    <Button android:id="@+id/clear_choice"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/clear" android:textAllCaps="false"/>
+</LinearLayout>

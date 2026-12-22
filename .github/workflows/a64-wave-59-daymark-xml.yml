@@ -1,0 +1,151 @@
+name: Independent Daymark nested Android XML baseline
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-59
+
+permissions:
+  contents: read
+
+env:
+  BASE: 3fe9eb2dd625195b665ff7c695342643634bd29b
+
+jobs:
+  freeze-apk:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    outputs:
+      apk_pin: ${{ steps.freeze.outputs.apk_sha256 }}
+      apk_bytes: ${{ steps.freeze.outputs.apk_bytes }}
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and freeze the unmodified authored SDK fixture with official tooling
+        id: freeze
+        shell: pwsh
+        run: ./fixtures/daymark/build-owned-apk.ps1 -OutputDirectory original-daymark
+      - name: Upload the exact independently pinned signed APK before trying the runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: archive
+        with:
+          name: daymark-independent-owned-signed-apk
+          path: |
+            original-daymark/daymark.apk
+            original-daymark/SHA256SUMS
+            original-daymark/build-provenance.json
+            original-daymark/signing-verification.txt
+            original-daymark/sdk-badging.txt
+            original-daymark/sdk-layout-tree.txt
+            original-daymark/sdk-resources.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  original-windows-baseline:
+    needs: freeze-apk
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.freeze-apk.outputs.artifact_id }}
+          path: daymark
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: settings
+      - name: Locked Release build of the exact untouched public Wave 58 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$BASE"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          mkdir proof
+          (cd runtime && cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime) 2>&1 | tee proof/worker-build.txt
+      - name: Observe the original signed Daymark boot, separate from any component results
+        shell: bash
+        env:
+          DAYMARK_PIN: ${{ needs.freeze-apk.outputs.apk_pin }}
+          DAYMARK_BYTES: ${{ needs.freeze-apk.outputs.apk_bytes }}
+        run: |
+          python -B driver/fixtures/daymark/probe.py boot --runtime runtime --apk daymark/daymark.apk \
+            --pin "$DAYMARK_PIN" --size "$DAYMARK_BYTES" --out proof/daymark-exact-wave58.json
+      - name: Original signed Settings positive control on that same worker
+        if: ${{ always() && hashFiles('proof/daymark-exact-wave58.json') != '' }}
+        shell: bash
+        working-directory: runtime
+        run: |
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk ../settings/settings-summary.apk --out ../proof/settings-control.json
+      - name: Preserve sanitized first result without executable bits
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: daymark-original-exact-wave58-windows
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
+
+  original-layout-components:
+    needs: [freeze-apk, original-windows-baseline]
+    if: ${{ always() && needs.freeze-apk.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      DAYMARK_PIN: ${{ needs.freeze-apk.outputs.apk_pin }}
+      DAYMARK_BYTES: ${{ needs.freeze-apk.outputs.apk_bytes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.freeze-apk.outputs.artifact_id }}
+          path: daymark
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Strict metadata on both hosts; Windows-only authenticated component attach refusal
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          python -B fixtures/daymark/probe.py component --runtime . --apk daymark/daymark.apk \
+            --pin "$DAYMARK_PIN" --size "$DAYMARK_BYTES" --triple "$TRIPLE" --out proof/daymark-components.json
+      - name: Preserve distinct host component evidence
+        if: ${{ always() && hashFiles('proof/component-test.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: daymark-nested-layout-components-${{ matrix.triple }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

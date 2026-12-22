@@ -1,0 +1,3 @@
+In English with left-to-right layout, launch Daymark. Top to bottom: Daymark; one row containing Early on the left and Late on the right; No time picked; Clear choice. The two slot buttons are siblings within slot_row, not direct children of the main column.
+Tap Late -> Late slot picked. Tap Early -> Early slot picked. Tap Clear choice -> No time picked. Tap Early again -> Early slot picked.
+An Activity recreation with saved instance state retains the choice. To check a cold launch, remove the task, force-stop, then open again: No time picked. No app data clearing is required.

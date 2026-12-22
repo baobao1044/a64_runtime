@@ -5414,6 +5414,90 @@ mod tests {
         println!("controlled guest: original Pocket Rally XML produced Pocket Rally | 0 | Pair (+2) | Bonus (+5); exact attached View IDs, null miss and typed cast verified");
     }
 
+    #[test]
+    #[ignore = "requires the exact official-build frozen owned Daymark artifact (Python pin preflight)"]
+    fn original_daymark_nested_layout_metadata_and_atomic_attach_refusal() {
+        let bytes = std::fs::read(std::env::var_os("A64_WAVE59_APK").unwrap()).unwrap();
+        #[cfg(windows)]
+        {
+            let pin = std::env::var("A64_WAVE59_PIN").unwrap();
+            assert_eq!(pin.len(), 64);
+            let fingerprint: [u8; 32] = std::array::from_fn(|i| {
+                u8::from_str_radix(&pin[2 * i..2 * i + 2], 16).unwrap()
+            });
+            crate::verified_splits::inspect_verified_set(&[&bytes]).unwrap();
+            assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), fingerprint);
+            println!("DAYMARK_WINDOWS_SIGNED_COMPONENT: original signed APK verified with the existing admission code");
+        }
+        let compiled_id = |name: &str| {
+            let path = format!("A64_WAVE59_{name}");
+            u32::from_str_radix(&std::env::var(path).unwrap(), 16).unwrap()
+        };
+        let layout = compiled_id("LAYOUT_DAYMARK");
+        let table = crate::apk::read_resource_table(&bytes).unwrap();
+        let path = crate::arsc_label::resolve_layout_path(table, layout).unwrap();
+        assert_eq!(path, "res/layout/daymark.xml");
+        let xml = crate::apk::read_res_xml(&bytes, &path).unwrap();
+        let tree = crate::axml_layout::inflate_portable_layout(&xml, table).unwrap();
+
+        let check_node = |n: &crate::axml_layout::InflatedNode,
+                          name: &str, ty: &str, caption: Option<&str>, orientation: Option<&str>| {
+            let id = compiled_id(name);
+            assert_eq!(n.id, Some(id));
+            crate::arsc_label::require_declared_view_id(table, id).unwrap();
+            assert_eq!(n.tag, ty);
+            assert_eq!(n.text.as_deref(), caption);
+            assert_eq!(n.orientation.as_deref(), orientation);
+        };
+        check_node(&tree, "ID_MAIN_COLUMN", "LinearLayout", None, Some("vertical"));
+        assert_eq!(tree.children.len(), 4);
+        let [heading, row, status, clear] = tree.children.as_slice() else { unreachable!() };
+        check_node(heading, "ID_HEADING", "TextView", Some("Daymark"), None);
+        check_node(row, "ID_SLOT_ROW", "LinearLayout", None, Some("horizontal"));
+        check_node(status, "ID_STATUS", "TextView", Some("No time picked"), None);
+        check_node(clear, "ID_CLEAR_CHOICE", "Button", Some("Clear choice"), None);
+        let [early, late] = row.children.as_slice() else { panic!("expected two horizontal siblings") };
+        check_node(early, "ID_EARLY_SLOT", "Button", Some("Early"), None);
+        check_node(late, "ID_LATE_SLOT", "Button", Some("Late"), None);
+        let nodes = [heading, early, late, status, clear];
+        assert!(nodes.iter().all(|node| node.children.is_empty()));
+        assert_eq!(nodes.iter().copied().chain([row, &tree]).map(|n| n.id.unwrap())
+            .collect::<BTreeSet<_>>().len(), 7);
+        println!("DAYMARK_STRICT_AXML: vertical[Daymark, horizontal[Early, Late], No time picked, Clear choice]; seven generated ARSC identities");
+
+        #[cfg(windows)]
+        {
+            // Controlled owned VM, not the compiled Daymark Activity. Feed the
+            // actual original authenticated XML via the existing attachment path.
+            let status_id = compiled_id("ID_STATUS");
+            let (unit, _) = portable_xml_activity_unit(layout, status_id);
+            let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+            let entry = vm.identify_activity(TAP_SCREEN).unwrap();
+            let attach = vm.unit.methods.iter().position(|reference| reference.name == "setContentView"
+                && reference.param_kind == PortableParamKind::Ints).unwrap() as u16;
+            for _ in 0..2 {
+                let mut run = Execution::new(128, &vm.static_initializers);
+                let receiver = run.new_object(entry.class).unwrap();
+                let activity = receiver.reference().unwrap();
+                run.objects[activity].status = Status::Ready;
+                run.lifecycle = Some(activity);
+                run.text = Some(TextScene { archive: Some(&bytes), ..TextScene::new(Some(table), true) });
+                let args = [receiver, Value::Int(layout as i32)];
+                let site = Site { method: entry.on_create, pc: 8, opcode: 0x6e };
+                for _ in 0..2 {
+                    assert_eq!(vm.invoke_text(site, TextCall::AttachResource, attach, &args, &mut run),
+                        Err(Runtime("unsupported portable XML layout leaf")));
+                    let scene = run.text.as_ref().unwrap();
+                    assert!(scene.attached.is_none() && scene.views.is_empty());
+                    assert!(run.trace.is_empty());
+                    assert_eq!(scene.lookup_view(activity, status_id),
+                        Err(PortableError::Text(PortableTextError::MissingAttachment)));
+                }
+            }
+            println!("DAYMARK_WINDOWS_ATTACH_REFUSED: repeated real nested XML attach rejects without committing any View, attachment, lookup or trace");
+        }
+    }
+
     const CAPTURED_LISTENER: &str = "Lcom/example/portablebutton/TapScreen$Counter;";
 
     fn portable_owned_object_int_callback() -> (PortableDexUnit, [u16; 2]) {
