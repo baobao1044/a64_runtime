@@ -15,6 +15,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = "b3b5ccc9bae5687c8ff697095f83811ae1124c70"
 BASE_TREE = "93fbc746bd3a0f52dc60e27f8073747992e6618e"
+BASELINE_ELFS = {
+    "x86_64-pc-windows-msvc": (3168, "abffaeb4f2adca131558026a481221d4e65e59e3b07b6c16f2f29418045d0a9d"),
+    "x86_64-unknown-linux-gnu": (3176, "15fb7f4024b9d8be7cf8ea1050bf1e65f7c34932aede7893eeaa316812078711"),
+}
 TOOLS = runpy.run_path(str(HERE.parent / "arm_egl_clear_color" / "probe.py"))
 run, llvm, require = (TOOLS[k] for k in ("run", "llvm", "require"))
 TEST = "bionic_jni_bridge::owned_fp_composition_observer::real_owned_fp_pipeline_composes_exact_calls"
@@ -151,6 +155,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="owned-fp-composition-") as scratch:
         elf, compiled = compile_elf(Path(scratch), pin, args.triple)
+        if args.compare_current:
+            require((compiled["elf_bytes"], compiled["elf_sha256"]) == BASELINE_ELFS[args.triple],
+                    "host must reproduce the exact originally measured ELF")
         before = witness(baseline, elf, compiled["elf_sha256"], pin, False, out / "before.txt")
         proof = {"baseline_revision": BASE, "driver": git(ROOT, "rev-parse", "HEAD"), "host": args.triple,
                  "compiled_once": compiled, "baseline": before, "software_only": True}

@@ -4325,6 +4325,21 @@ impl BionicJniBridge {
         Ok(bridge)
     }
 
+    /// Link owned DSOs with the three existing exact AAPCS64 conventions
+    /// for `sinf`, `fmodf`, and `glClearColor` together.
+    ///
+    /// This does not change any other trap signatures or import visibility;
+    /// the default, individual opt-ins, and APK paths are unchanged.
+    pub fn link_with_aapcs64_sinf_fmodf_and_gl_clear_color(
+        dsos: &[(&str, &[u8])],
+    ) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.sinf_aapcs64 = true;
+        bridge.fmodf_aapcs64 = true;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColor;
+        Ok(bridge)
+    }
+
     /// Link an owned DSO with the software glUniform1f PLT import only.
     /// Uses signed W0 for the location and S0 for the float. This does not
     /// expose the symbol to default link, runtime name lookup, or APK paths.
