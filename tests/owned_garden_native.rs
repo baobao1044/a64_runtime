@@ -1,5 +1,5 @@
 use a64_runtime::{
-    bionic_jni_bridge::{BionicJniBridge, BridgeError, EDOM, RETURN_SENTINEL, STACK_TOP},
+    bionic_jni_bridge::{BionicJniBridge, BridgeError, EINVAL, RETURN_SENTINEL, STACK_TOP},
     elf_dynlink,
     guest_cpu::{CpuState, Reg, Reg31Role, Width},
     guest_dbt::{DbtEngine, DbtStop},
@@ -115,7 +115,7 @@ fn original_garden_native_export() {
     let (mut cold, cold_entry, cold_args) = load();
     let mut warm_backend = DbtEngine::new();
     let mut cold_backend = DbtEngine::new();
-    warm.set_errno(EDOM).unwrap();
+    warm.set_errno(EINVAL).unwrap();
     assert_eq!(cold.errno().unwrap(), 0);
     assert!(matches!(
         warm.call(entry, &args, 0),

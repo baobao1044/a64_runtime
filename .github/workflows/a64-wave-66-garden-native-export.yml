@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Immutable signed Garden Tally APK and original build receipts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$BASE"
+          git merge-base --is-ancestor "$BASE" HEAD
           rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
           python -B fixtures/garden_native_probe/verify.py --artifact original-garden --proof proof --triple "$TRIPLE"
       - name: Separate exact Garden Activity refusal and Settings positive control

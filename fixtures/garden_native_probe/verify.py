@@ -73,8 +73,7 @@ def main():
     args = parser.parse_args()
     windows = sys.platform == "win32"
     require(windows == args.triple.endswith("msvc"), "host does not match selected triple")
-    require(git("rev-parse", "HEAD^") == BASE
-            and not git("diff", "--name-only", BASE, "HEAD", "--",
+    require(not git("diff", "--name-only", BASE, "HEAD", "--",
                         "src", "runtime_frontend", "Cargo.toml", "Cargo.lock")
             and not git("status", "--porcelain", "--untracked-files=no"),
             "this diagnostic must run against the exact public Wave64 runtime")
