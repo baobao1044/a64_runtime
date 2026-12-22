@@ -239,7 +239,10 @@ This test-only check builds the unchanged Wave 16 Windows x64 executable and
 reuses the original signed Wave 3 APK. Two rounds each run 1, 2 and 4
 independent private worker processes. Active instances use distinct counters
 and make repeated real Summary/Back transitions. Checks cover scene isolation,
-old and foreign action rejection, and cold restart at Settings 0. Reports
+old and foreign action rejection, and cold restart at Settings 0. A separate
+two-process interleaving leaves A at Summary: 2 while B boots at 0 and reaches
+Summary: 1; A goes Back and closes while B stays on its own scene and can
+still go Back and increment. Reports
 contain bounded command counts, expected rejects, failures, and observed
 protocol round-trip timing, never live routing identities or raw worker logs.
 This is a repeat check at at most four isolated host processes, not a

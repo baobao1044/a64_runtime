@@ -219,6 +219,96 @@ def batch(exe, apk, cwd, width, round_index):
     }
 
 
+def divergent_pair(exe, apk, cwd):
+    """Hold a genuine Summary open in A while B starts and advances separately."""
+    records = [
+        {"kind": "divergent", "worker": label, "commands": 0, "accepted": 0,
+         "expected_rejections": 0, "unexpected_errors": 0, "failure_phases": [],
+         "phase": "boot"}
+        for label in ("A", "B")
+    ]
+    a_record, b_record = records
+    verified = []
+    workers = []
+    active = a_record
+    started = time.perf_counter()
+    try:
+        a = MeasuredWorker(exe, apk, cwd, a_record)
+        workers.append(a)
+        a_actions, a_settings, _ = settings(a, "boot", 0)
+        for count in (1, 2):
+            actions, marker, _ = a.measure(
+                "A_increment", f"CLICK {a_actions[0]} {FUEL}", lambda: settings(a, "click", count),
+            )
+            check((actions, marker) == (a_actions, a_settings), "A unexpectedly replaced its Settings actions.")
+        a_summary, _ = a.measure(
+            "A_forward_to_two", f"CLICK {a_actions[1]} {FUEL}", lambda: summary_frame(a, "click", 2),
+        )
+
+        active = b_record
+        b = MeasuredWorker(exe, apk, cwd, b_record)
+        workers.append(b)
+        b_actions, b_settings, _ = settings(b, "boot", 0)
+        check(set((*b_actions, b_settings)).isdisjoint((*a_actions, a_settings, a_summary)),
+              "B unexpectedly shared routing with A.")
+        b_next, b_marker, _ = b.measure(
+            "B_increment", f"CLICK {b_actions[0]} {FUEL}", lambda: settings(b, "click", 1),
+        )
+        check((b_next, b_marker) == (b_actions, b_settings), "B unexpectedly replaced its Settings actions.")
+        b_summary, _ = b.measure(
+            "B_forward_to_one", f"CLICK {b_actions[1]} {FUEL}", lambda: summary_frame(b, "click", 1),
+        )
+        check(b_summary != a_summary, "A and B shared a Summary marker.")
+
+        active = a_record
+        marker, _ = a.measure("A_summary_still_two", "STATE", lambda: summary_frame(a, "state", 2))
+        check(marker == a_summary, "B's work changed A's live Summary.")
+        verified.append("A stayed at Summary: 2 while B booted at 0 and reached Summary: 1")
+        a_restored, a_new_marker, steps = a.measure(
+            "A_back_to_two", f"BACK {a_summary}", lambda: settings(a, "back", 2),
+        )
+        check(steps == 0 and set((*a_restored, a_new_marker)).isdisjoint(
+            (*a_actions, a_settings, a_summary, *b_actions, b_settings, b_summary)),
+            "A's Back did not isolate and refresh its Settings actions.")
+
+        active = b_record
+        marker, _ = b.measure("B_unchanged_after_A_back", "STATE", lambda: summary_frame(b, "state", 1))
+        check(marker == b_summary, "A's Back changed B's live Summary.")
+        verified.append("Back on A left B's Summary: 1 and its frame identity unchanged")
+
+        active = a_record
+        a.measured_close()
+        active = b_record
+        marker, _ = b.measure("B_unchanged_after_A_close", "STATE", lambda: summary_frame(b, "state", 1))
+        check(marker == b_summary, "Closing A changed B's live Summary.")
+        b_restored, b_new_marker, steps = b.measure(
+            "B_back_to_one", f"BACK {b_summary}", lambda: settings(b, "back", 1),
+        )
+        check(steps == 0 and set((*b_restored, b_new_marker)).isdisjoint(
+            (*b_actions, b_settings, b_summary, *a_restored, a_new_marker)),
+            "B's Back did not isolate and refresh its Settings actions.")
+        actions, marker, _ = b.measure(
+            "B_continue_to_two", f"CLICK {b_restored[0]} {FUEL}", lambda: settings(b, "click", 2),
+        )
+        check((actions, marker) == (b_restored, b_new_marker), "B did not continue using its restored scene.")
+        b.measured_close()
+        verified.append("after A closed, B still showed 1, returned to Settings 1 and incremented to 2")
+    except Exception:
+        record_failure(active)
+    finally:
+        for worker in workers:
+            try:
+                worker.finish()
+            except Exception:
+                worker.record["phase"] = "shutdown_or_apk_pin"
+                record_failure(worker.record)
+            worker.record["command_latency_ms"] = timing(worker.latencies)
+        for record in records:
+            record.pop("phase")
+    return {"peak_live_processes": len(workers), "sessions": records, "verified": verified,
+            "wall_ms": round((time.perf_counter() - started) * 1000, 3)}
+
+
 def artifact_path(path):
     fixture = path.resolve(strict=True)
     apk = fixture / "settings-summary.apk" if fixture.is_dir() else fixture
@@ -268,7 +358,9 @@ def main():
         for width in WIDTHS:
             for round_index in range(1, ROUNDS + 1):
                 proof["batches"].append(batch(exe, apk, cwd, width, round_index))
+        proof["divergent_interleaving"] = divergent_pair(exe, apk, cwd)
         records = [row for item in proof["batches"] for row in [*item["sessions"], item["fresh"]]]
+        records.extend(proof["divergent_interleaving"]["sessions"])
         proof["totals"] = {
             key: sum(record[key] for record in records)
             for key in ("commands", "accepted", "expected_rejections", "unexpected_errors")
