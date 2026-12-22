@@ -15,7 +15,7 @@ fn owned_clang_vfs_open_descriptions_alias_and_eof() {
     for sym in ["open", "read", "lseek", "close", "syscall"] {
         assert!(imports.contains_key(sym));
     }
-    assert!(!imports.contains_key("dup"), "scope is SYS_DUP via syscall PLT");
+    let direct_dup_available = imports.contains_key("dup");
     b.vfs_add_readonly_file(PATH, FILE).unwrap();
     b.memory_mut().map(DATA, 4096, Perms::READ_WRITE, &[]).unwrap();
     assert_eq!((b.vfs_open_fd_count(), b.vfs_opens.len()), (0, 0));
@@ -65,6 +65,6 @@ fn owned_clang_vfs_open_descriptions_alias_and_eof() {
     assert_eq!(observations[0], observations[1]);
     let (scalars, strings) = &observations[0];
     println!(
-        "OWNED_VFS_PROOF {{\"read_bytes\":{strings:?},\"scalars_after_fds\":{scalars:?},\"backend_per_round\":{backend:?},\"separate_open_descriptions\":true,\"dup_survives_original_close\":true,\"sentinels_preserved\":true,\"open_descriptions_cleaned\":true,\"identical_second_round\":true,\"libc_dup_available\":false,\"uses_sys_dup_plt\":true}}"
+        "OWNED_VFS_PROOF {{\"read_bytes\":{strings:?},\"scalars_after_fds\":{scalars:?},\"backend_per_round\":{backend:?},\"separate_open_descriptions\":true,\"dup_survives_original_close\":true,\"sentinels_preserved\":true,\"open_descriptions_cleaned\":true,\"identical_second_round\":true,\"libc_dup_available\":{direct_dup_available},\"uses_sys_dup_plt\":true}}"
     );
 }

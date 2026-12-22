@@ -9,7 +9,7 @@ permissions:
 
 env:
   BASELINE: 9f43feb994c67527c2cf25fbdc85be54a8db6956
-  EXPECT_DUP: absent
+  EXPECT_DUP: present
 
 jobs:
   owned-direct-dup:

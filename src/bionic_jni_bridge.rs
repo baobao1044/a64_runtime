@@ -859,10 +859,11 @@ pub enum TrapId {
     Wcsnrtombs = 491,
     Strftime = 492,
     GlUniform1f = 493,
+    Dup = 494,
 }
 
 impl TrapId {
-    const ALL: [Self; 493] = [
+    const ALL: [Self; 494] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1356,6 +1357,7 @@ impl TrapId {
         Self::Wcsnrtombs,
         Self::Strftime,
         Self::GlUniform1f,
+        Self::Dup,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -1853,6 +1855,7 @@ impl TrapId {
             491 => Some(Self::Wcsnrtombs),
             492 => Some(Self::Strftime),
             493 => Some(Self::GlUniform1f),
+            494 => Some(Self::Dup),
             _ => None,
         }
     }
@@ -3336,6 +3339,7 @@ impl BionicJniBridge {
             ("sched_yield".to_owned(), TrapId::SchedYield.stub_addr()),
             ("open".to_owned(), TrapId::Open.stub_addr()),
             ("close".to_owned(), TrapId::Close.stub_addr()),
+            ("dup".to_owned(), TrapId::Dup.stub_addr()),
             ("read".to_owned(), TrapId::Read.stub_addr()),
             ("write".to_owned(), TrapId::Write.stub_addr()),
             ("lseek".to_owned(), TrapId::Lseek.stub_addr()),
@@ -8697,6 +8701,10 @@ impl BionicJniBridge {
             }
             TrapId::Close => {
                 let rc = self.sys_close(a0);
+                Ok(self.wrap_errno(rc))
+            }
+            TrapId::Dup => {
+                let rc = self.sys_dup(a0);
                 Ok(self.wrap_errno(rc))
             }
             TrapId::Read => {

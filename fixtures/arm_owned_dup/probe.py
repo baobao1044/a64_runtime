@@ -22,6 +22,11 @@ TSD = runpy.run_path(str(HERE.parent / "arm_pthread_tsd" / "probe.py"))
 llvm, require, git, sha, run = (TSD[k] for k in ("llvm", "require", "git", "sha", "run"))
 CALLS = {"open": 3, "read": 8, "dup": 3, "lseek": 8, "close": 4, "fcntl": 2, "__errno": 2}
 SCALARS = [3, 2, 3, 2, 5, 6, 6, 3, 0, 4, 10, 0, 0, 5, 0, 0, 0, 4, 4, 0]
+# Measured against immutable Wave53 in baseline run 50991236782.
+PINNED_ELF_SHA = {
+    "x86_64-pc-windows-msvc": "6b066765d3f95eb352ae8081c738028dd46bab5d00ffe5a68cb3e86252827fb6",
+    "x86_64-unknown-linux-gnu": "ce9a5a21ce4be8c57cc9e2135a3a33d0071cc521372011c783cbfd71f818a229",
+}
 
 
 def build(work, pin, triple):
@@ -125,6 +130,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="owned-direct-dup-") as folder:
         checked = Path(folder)
         elf, compiled = build(checked, pin, a.triple)
+        require(compiled["elf_sha256"] == PINNED_ELF_SHA[a.triple],
+                "not the exact ELF already observed on the reviewed baseline")
         before = baseline_witness(a.baseline.resolve(), pin, elf, compiled["elf_sha256"])
         require(before == {"mode": "absent", "owner": "libowned_direct_dup.so",
                            "unresolved": "dup", "guest_executed": False},
@@ -151,7 +158,8 @@ def main():
             require(routed_row["read_bytes"] == after["read_bytes"]
                     and routed_row["scalars_after_fds"] == SCALARS
                     and routed_row["dup_survives_original_close"] and routed_row["uses_sys_dup_plt"]
-                    and routed_row["open_descriptions_cleaned"] and routed_row["identical_second_round"],
+                    and routed_row["open_descriptions_cleaned"] and routed_row["identical_second_round"]
+                    and routed_row["libc_dup_available"],
                     "existing SYS_DUP guest regression")
             proof.update({"after": after, "routed_elf": routed_build, "routed_control": routed_row})
         a.out.parent.mkdir(parents=True, exist_ok=True)
