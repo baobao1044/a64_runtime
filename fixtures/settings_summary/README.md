@@ -232,3 +232,20 @@ Back to retained Settings 2 with zero guest steps, a real Increment to 3,
 actual Summary: 3, and a second Back to 3. A new worker starts at Settings 0
 with no saved scene and rejects the previous worker's actions. The
 comparison saves only sanitized host SVGs.
+
+## Wave 17: bounded Windows session repeat and isolation check
+
+This test-only check builds the unchanged Wave 16 Windows x64 executable and
+reuses the original signed Wave 3 APK. Two rounds each run 1, 2 and 4
+independent private worker processes. Active instances use distinct counters
+and make repeated real Summary/Back transitions. Checks cover scene isolation,
+old and foreign action rejection, and cold restart at Settings 0. Reports
+contain bounded command counts, expected rejects, failures, and observed
+protocol round-trip timing, never live routing identities or raw worker logs.
+This is a repeat check at at most four isolated host processes, not a
+throughput benchmark, an Android-device run, or a vendor-app test.
+
+A separate non-gating Windows job runs the unchanged Wave 16 Release
+library tests, omitting platform-specific ignored tests as usual. The
+library suite includes owned loopback-only fixtures; it neither runs vendor
+APKs nor installs or attempts the live ANGLE integration dependencies.

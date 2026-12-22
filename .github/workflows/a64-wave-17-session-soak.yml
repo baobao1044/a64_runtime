@@ -1,0 +1,129 @@
+name: Owned portable session isolation soak
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-17
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pinned-session-soak:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: f5b48c5941ed784f7ba502e580c5e4ef41696bca
+          path: wave16
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wave17
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-apk
+      - name: Install and verify the pinned standard Windows Rust compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+      - name: Build the unchanged Wave 16 runtime
+        working-directory: wave16
+        shell: pwsh
+        run: cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+      - name: Repeat independent signed-APK sessions in groups of 1, 2 and 4
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B wave17/fixtures/settings_summary/soak-portable-sessions.py --runtime wave16/target/release/a64_runtime.exe --fixture pinned-apk --out soak-proof
+          $exit = $LASTEXITCODE
+          if (Test-Path -LiteralPath soak-proof/soak.json) {
+            Get-Content -LiteralPath soak-proof/soak.json -Raw
+          }
+          if ($exit -ne 0) { exit $exit }
+      - name: Preserve sanitized soak summary
+        if: ${{ always() && hashFiles('soak-proof/soak.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: settings-summary-session-soak
+          path: soak-proof/soak.json
+          retention-days: 30
+          if-no-files-found: error
+
+  unchanged-release-library:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: f5b48c5941ed784f7ba502e580c5e4ef41696bca
+          persist-credentials: false
+      - name: Install pinned standard Windows Rust compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure unchanged Windows Release library tests
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $expected = 'f5b48c5941ed784f7ba502e580c5e4ef41696bca'
+          $actual = (git rev-parse HEAD)
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw 'Unexpected runtime revision.' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime checkout is not clean.' }
+          $toolchain = @(rustc +1.100.1-x86_64-pc-windows-msvc -Vv)
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Windows Rust compiler unavailable.' }
+          $env:CARGO_TERM_COLOR = 'never'
+          $env:RUST_BACKTRACE = '0'
+          $log = Join-Path $env:RUNNER_TEMP 'a64-release-library.log'
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --lib -j 2 -- --test-threads=2 *> $log
+          $exit = $LASTEXITCODE
+          $lines = @(Get-Content -LiteralPath $log)
+          $failed = @($lines | ForEach-Object {
+            if ($_ -match '^test ([A-Za-z0-9_:]+) \.\.\. FAILED$') { $Matches[1] }
+          })
+          $summary = @($lines | Where-Object {
+            $_ -match '^test result: (ok|FAILED)\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out; finished in [0-9.]+s$'
+          })
+          $categories = @{}
+          foreach ($name in @('UnsupportedPlatform', 'UnsupportedHost', 'ANGLE', 'D3D11', 'loopback')) {
+            $categories[$name] = [bool]($lines -match [regex]::Escape($name))
+          }
+          $report = [ordered]@{
+            runtime_commit = $actual
+            toolchain = $toolchain
+            command = 'cargo test --offline --locked --release --lib -j 2 -- --test-threads=2'
+            cargo_exit_code = $exit
+            test_summary = $summary
+            failing_test_names = $failed
+            positive_keyword_hits_in_private_cargo_log = $categories
+            vendor_apk_run = $false
+            live_angle_integration_test_run = $false
+          }
+          New-Item -ItemType Directory -Path release-proof -Force | Out-Null
+          $json = $report | ConvertTo-Json -Depth 4
+          Set-Content -Path release-proof/windows-release-library.json -Value $json -Encoding utf8
+          Write-Output $json
+          Remove-Item -LiteralPath $log
+          if ($exit -ne 0) { exit $exit }
+      - name: Preserve sanitized broad regression summary
+        if: ${{ always() && hashFiles('release-proof/windows-release-library.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wave16-windows-release-library-baseline
+          path: release-proof/windows-release-library.json
+          retention-days: 30
+          if-no-files-found: error
