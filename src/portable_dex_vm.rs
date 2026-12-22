@@ -54,6 +54,7 @@ const MAX_INTENT_KEY_BYTES: usize = 128;
 const MAX_BUNDLE_ENTRIES: usize = 16;
 const MAX_BUNDLE_KEY_BYTES: usize = 128;
 const MAX_OBJECTS: usize = 64;
+const MAX_RESOURCE_LAYOUT_CHILDREN: usize = 16;
 const MAX_DEPTH: usize = 24;
 const MAX_FUEL: u64 = 4096;
 
@@ -245,7 +246,31 @@ impl PortableProgram {
         Self::from_linked(unit, origins)
     }
 
-    fn from_linked(unit: PortableDexUnit, class_units: Vec<Option<u32>>) -> Result<Self> {
+    fn from_linked(mut unit: PortableDexUnit, mut class_units: Vec<Option<u32>>) -> Result<Self> {
+        // A layout can name framework widgets that no DEX type table names.
+        // Intern only this fixed modeled set, without changing any DEX IDs.
+        let has_layout_call = unit.methods.iter().any(|r| {
+            if !dex::portable_activity_layout_attach(&r.name, r.params, r.returns, r.param_kind) {
+                return false;
+            }
+            let mut owner = r.owner;
+            for _ in 0..=MAX_DEPTH {
+                if unit.types.get(usize::from(owner)).is_some_and(|d| d == ACTIVITY) {
+                    return true;
+                }
+                let Some(class) = unit.classes.iter().find(|c| c.type_id == owner) else { break; };
+                owner = class.super_type;
+            }
+            false
+        });
+        if has_layout_call {
+            for widget in [LINEAR_LAYOUT, TEXT_VIEW, BUTTON] {
+                if !unit.types.iter().any(|ty| ty == widget) {
+                    unit.types.push(widget.into());
+                    class_units.push(None);
+                }
+            }
+        }
         if unit.types.len() > MAX_TYPES
             || unit.methods.len() > MAX_METHODS
             || unit.fields.len() > MAX_FIELDS
@@ -379,7 +404,7 @@ impl PortableProgram {
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
                 ) && !click_def && !start_override && !owned_object_int_def)
-                    || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder | PortableReturn::Integer)
+                    || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder | PortableReturn::Integer | PortableReturn::View)
                     || (r.returns == PortableReturn::Intent && !launch_override)
                 {
                     return Err(InvalidUnit(
@@ -829,9 +854,10 @@ impl PortableProgram {
         resource_table: Option<&'a [u8]>,
         fuel: u64,
     ) -> Result<PortableInputSession<'a>> {
-        self.start_input_activity_inner(class, resource_table, fuel, None)
+        self.start_input_activity_inner(class, resource_table, fuel, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_verified_input_activity<'a>(
         &'a self,
         class: &str,
@@ -839,7 +865,20 @@ impl PortableProgram {
         fuel: u64,
         destinations: &'a VerifiedActivityDestinations,
     ) -> Result<PortableInputSession<'a>> {
-        self.start_input_activity_inner(class, resource_table, fuel, Some(destinations))
+        self.start_input_activity_inner(class, resource_table, fuel, Some(destinations), None)
+    }
+
+    /// Only the already-authenticated signed worker may provide the package
+    /// archive. Guest code supplies a numeric layout ID, never a file path.
+    pub(crate) fn start_verified_layout_input_activity<'a>(
+        &'a self,
+        class: &str,
+        resource_table: Option<&'a [u8]>,
+        fuel: u64,
+        destinations: &'a VerifiedActivityDestinations,
+        archive: &'a [u8],
+    ) -> Result<PortableInputSession<'a>> {
+        self.start_input_activity_inner(class, resource_table, fuel, Some(destinations), Some(archive))
     }
 
     fn start_input_activity_inner<'a>(
@@ -848,11 +887,12 @@ impl PortableProgram {
         resource_table: Option<&'a [u8]>,
         fuel: u64,
         destinations: Option<&'a VerifiedActivityDestinations>,
+        archive: Option<&'a [u8]>,
     ) -> Result<PortableInputSession<'a>> {
         let entry = self.identify_activity(class)?;
         let mut run = Execution::new(fuel, &self.static_initializers);
         run.verified_destinations = destinations;
-        run.text = Some(TextScene::new(resource_table, true));
+        run.text = Some(TextScene { archive, ..TextScene::new(resource_table, true) });
         let activity = self.cold_activity(entry, None, &mut run)?.reference()?;
         let session = NEXT_INPUT_SESSION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -1060,6 +1100,7 @@ pub(crate) fn decode_portable_body(
             | 0x15
             | 0x1a
             | 0x1c
+            | 0x1f
             | 0x22
             | 0x23
             | 0x29
@@ -1306,10 +1347,13 @@ impl Execution<'_> {
     fn text_activity(&self) -> Option<usize> {
         self.lifecycle.or(self.click_activity)
     }
-    fn at_object_limit(&self) -> bool {
+    fn object_count(&self) -> usize {
         self.objects.len() + self.intents.len() + self.bundles.len() + self.builders.len()
             + self.boxed_ints.len() + self.object_arrays.len()
-            + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
+            + self.text.as_ref().map_or(0, |t| t.views.len())
+    }
+    fn at_object_limit(&self) -> bool {
+        self.object_count() >= MAX_OBJECTS
     }
     fn boxed_int(&mut self, value: i32) -> Result<Value> {
         // Match the required Integer.valueOf identity range within this
@@ -1438,6 +1482,7 @@ struct Constructor {
 #[derive(Clone, Default)]
 struct TextView {
     type_id: u16,
+    resource_id: Option<u32>,
     context: Option<usize>,
     listener: Option<usize>,
     text: Option<String>,
@@ -1461,6 +1506,7 @@ struct LinearLayout {
 #[derive(Clone)]
 struct TextScene<'a> {
     resources: Option<&'a [u8]>,
+    archive: Option<&'a [u8]>,
     allow_input: bool,
     views: Vec<TextView>,
     attached: Option<usize>,
@@ -1470,14 +1516,34 @@ impl<'a> TextScene<'a> {
     fn same_structure(&self, other: &Self) -> bool {
         self.attached == other.attached && self.views.len() == other.views.len()
             && self.views.iter().zip(&other.views).all(|(a, b)| {
-                (a.type_id, a.context, a.listener, a.parent, &a.layout)
-                    == (b.type_id, b.context, b.listener, b.parent, &b.layout)
+                (a.type_id, a.resource_id, a.context, a.listener, a.parent, &a.layout)
+                    == (b.type_id, b.resource_id, b.context, b.listener, b.parent, &b.layout)
             })
+    }
+
+    fn lookup_view(&self, activity: usize, resource_id: u32) -> Result<Value> {
+        let root = self.attached.ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let root_view = self.views.get(root).filter(|v| v.context == Some(activity) && v.parent.is_none())
+            .ok_or(Runtime("invalid current View root"))?;
+        let mut result = if root_view.resource_id == Some(resource_id) { Some(root) } else { None };
+        let mut seen = BTreeSet::from([root]);
+        if let Some(layout) = &root_view.layout {
+            for &id in &layout.children {
+                let view = self.views.get(id).filter(|v| v.context == Some(activity)
+                    && v.parent == Some(root) && v.layout.is_none() && seen.insert(id))
+                    .ok_or(Runtime("invalid attached View tree"))?;
+                if view.resource_id == Some(resource_id) && result.replace(id).is_some() {
+                    return Err(Runtime("duplicate attached View ID"));
+                }
+            }
+        }
+        Ok(result.map_or(Value::Null, Value::TextView))
     }
 
     fn new(resources: Option<&'a [u8]>, allow_input: bool) -> Self {
         Self {
             resources,
+            archive: None,
             allow_input,
             views: Vec::new(),
             attached: None,
@@ -1762,6 +1828,8 @@ enum TextCall {
     SetText,
     SetTextResource,
     Attach,
+    AttachResource,
+    FindView,
     GetString,
     GetFormattedString,
     SetListener,
@@ -2029,6 +2097,9 @@ impl PortableProgram {
                     }
                     regs[idx(dst)] = Value::ActivityClass(ty.0);
                 }
+                Op::CheckCast { value, ty } => {
+                    regs[idx(value)] = self.check_cast_view(site, regs[idx(value)], ty.0, run)?;
+                }
                 Op::NewInstance { dst, ty } => {
                     if self.unit.types.get(usize::from(ty.0)).is_some_and(|t| t == BUNDLE) {
                         regs[idx(dst)] = run.new_bundle()?;
@@ -2268,7 +2339,7 @@ impl PortableProgram {
                     dst,
                 } => {
                     let val = result.ok_or(Runtime("missing immediately pending object result"))?;
-                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_) | Value::StringBuilder(_) | Value::BoxedInt(_)) {
+                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_) | Value::StringBuilder(_) | Value::BoxedInt(_) | Value::TextView(_) | Value::Null) {
                         return Err(Runtime("move-result-object received an unsupported value"));
                     }
                     regs[idx(dst)] = val;
@@ -2297,10 +2368,26 @@ impl PortableProgram {
         }
     }
 
+    fn check_cast_view(&self, site: Site, value: Value, target: u16, run: &Execution<'_>) -> Result<Value> {
+        if !self.unit.types.get(usize::from(target)).is_some_and(|name|
+            matches!(name.as_str(), VIEW | TEXT_VIEW | BUTTON | LINEAR_LAYOUT))
+        {
+            return Err(self.unsupported(site, UnsupportedReason::Signature));
+        }
+        match value {
+            Value::Null | Value::Zero => Ok(Value::Null),
+            Value::TextView(id) if run.text.as_ref().and_then(|scene| scene.views.get(id))
+                .is_some_and(|v| v.context.is_some() && v.context == run.text_activity()
+                    && self.view_assignable(v.type_id, target)) => Ok(value),
+            _ => Err(Runtime("check-cast requires a compatible initialized View")),
+        }
+    }
+
     fn view_assignable(&self, actual: u16, target: u16) -> bool {
         matches!(
             (self.ty(actual), self.ty(target)),
             (BUTTON, BUTTON | TEXT_VIEW | VIEW) | (TEXT_VIEW, TEXT_VIEW | VIEW)
+                | (LINEAR_LAYOUT, LINEAR_LAYOUT | VIEW)
         )
     }
 
@@ -2346,6 +2433,14 @@ impl PortableProgram {
             )
         {
             return Some(TextCall::GetFormattedString);
+        }
+        if kind == InvokeKind::Virtual && activity_owner {
+            if dex::portable_activity_layout_attach(&r.name, r.params, r.returns, r.param_kind) {
+                return Some(TextCall::AttachResource);
+            }
+            if dex::portable_activity_layout_lookup(&r.name, r.params, r.returns, r.param_kind) {
+                return Some(TextCall::FindView);
+            }
         }
         if r.params != 1 {
             return None;
@@ -2397,6 +2492,57 @@ impl PortableProgram {
         }
     }
 
+    fn plan_layout_views(
+        &self, root: &crate::axml_layout::InflatedNode, activity: usize, start: usize, budget: usize,
+    ) -> Result<Vec<TextView>> {
+        if root.tag != "LinearLayout" || root.orientation.as_deref() != Some("vertical")
+            || root.text.is_some() || root.children.is_empty()
+            || (root.layout_width.as_deref(), root.layout_height.as_deref())
+                != (Some("match_parent"), Some("match_parent"))
+        {
+            return Err(Runtime("unsupported portable XML layout root"));
+        }
+        if root.children.len() > MAX_RESOURCE_LAYOUT_CHILDREN || root.children.len() + 1 > budget {
+            return Err(PortableError::Text(PortableTextError::ViewLimit));
+        }
+        let sdk_type = |descriptor| self.unit.types.iter().position(|ty| ty == descriptor)
+            .map(|n| n as u16).ok_or(Runtime("missing modeled XML widget type"));
+        let mut ids = BTreeSet::new();
+        let mut build_view = |node: &crate::axml_layout::InflatedNode, ty, parent| {
+            if let Some(id) = node.id && (id == 0 || !ids.insert(id)) {
+                return Err(Runtime("invalid or duplicate XML View ID"));
+            }
+            if let Some(text) = &node.text {
+                validate_text(text)?;
+            }
+            Ok(TextView {
+                type_id: sdk_type(ty)?, resource_id: node.id, context: Some(activity),
+                parent, text: node.text.clone(), ..TextView::default()
+            })
+        };
+        let mut first = build_view(root, LINEAR_LAYOUT, None)?;
+        first.layout = Some(LinearLayout {
+            orientation: LayoutOrientation::Vertical,
+            children: (start + 1..=start + root.children.len()).collect(),
+        });
+        let mut views = vec![first];
+        for child in &root.children {
+            if !child.children.is_empty() || child.orientation.is_some()
+                || (child.layout_width.as_deref(), child.layout_height.as_deref())
+                    != (Some("wrap_content"), Some("wrap_content"))
+            {
+                return Err(Runtime("unsupported portable XML layout leaf"));
+            }
+            let ty = match child.tag.as_str() {
+                "TextView" => TEXT_VIEW,
+                "Button" => BUTTON,
+                _ => return Err(Runtime("unsupported portable XML widget")),
+            };
+            views.push(build_view(child, ty, Some(start))?);
+        }
+        Ok(views)
+    }
+
     fn invoke_text(
         &self,
         site: Site,
@@ -2418,7 +2564,8 @@ impl PortableProgram {
         }
         let class = receiver.class;
         let symbol = self.reference(id);
-        if matches!(call, TextCall::Attach | TextCall::GetString | TextCall::GetFormattedString)
+        if matches!(call, TextCall::Attach | TextCall::AttachResource | TextCall::FindView
+            | TextCall::GetString | TextCall::GetFormattedString)
             && (!self.is_subtype(class, symbol.owner)
                 || self.find_member(class, symbol, true).is_some())
         {
@@ -2439,6 +2586,7 @@ impl PortableProgram {
             _ => None,
         };
 
+        let view_budget = MAX_OBJECTS.saturating_sub(run.object_count());
         let scene = run
             .text
             .as_mut()
@@ -2574,6 +2722,31 @@ impl PortableProgram {
                     return Err(Runtime("LinearLayout root rendering is not supported"));
                 }
                 scene.attached = Some(*view);
+                (DispatchKind::Virtual, class)
+            }
+            (TextCall::AttachResource, [Value::Ref(context), number])
+                if startup && scene.allow_input && *context == activity =>
+            {
+                if scene.attached.is_some() {
+                    return Err(Runtime("XML layout requires an unattached Activity"));
+                }
+                let id = number.int()? as u32;
+                let archive = scene.archive.ok_or(Runtime("XML layout requires the authenticated package"))?;
+                let table = scene.resources.ok_or(PortableError::Text(PortableTextError::MissingResourceTable))?;
+                let bad = |_| PortableError::Text(PortableTextError::InvalidResource(id));
+                let path = crate::arsc_label::resolve_layout_path(table, id).map_err(bad)?;
+                let xml = crate::apk::read_res_xml(archive, &path)
+                    .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(id)))?;
+                let tree = crate::axml_layout::inflate_portable_layout(&xml, table)
+                    .map_err(|_| PortableError::Text(PortableTextError::InvalidResource(id)))?;
+                let root = scene.views.len();
+                let staged = self.plan_layout_views(&tree, activity, root, view_budget)?;
+                scene.views.extend(staged);
+                scene.attached = Some(root);
+                (DispatchKind::Virtual, class)
+            }
+            (TextCall::FindView, [Value::Ref(context), number]) if *context == activity => {
+                result = Some(scene.lookup_view(activity, number.int()? as u32)?);
                 (DispatchKind::Virtual, class)
             }
             (TextCall::GetString, [Value::Ref(context), number]) if *context == activity => {
@@ -3057,7 +3230,7 @@ impl PortableProgram {
         if let Some(call) = self.text_call(reference, kind) {
             return self.invoke_text(site, call, id, args, run);
         }
-        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder | PortableReturn::Integer)
+        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder | PortableReturn::Integer | PortableReturn::View)
             || !matches!(
                 reference.param_kind,
                 PortableParamKind::Ints | PortableParamKind::Bundle
@@ -5024,6 +5197,157 @@ mod tests {
         // Original CharSequence-only bytecode still works without any table.
         let original = PortableProgram::from_dex(&dex).unwrap();
         assert!(original.run_text_activity(TEXT_LITERAL, None, 128).is_ok());
+    }
+
+    fn portable_xml_activity_unit(layout: u32, tally: u32) -> (PortableDexUnit, [u16; 3]) {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let activity = unit.types.iter().position(|t| t == TAP_SCREEN).unwrap() as u16;
+        let text = unit.types.iter().position(|t| t == TEXT_VIEW).unwrap_or_else(|| {
+            unit.types.push(TEXT_VIEW.into()); unit.types.len() - 1
+        }) as u16;
+        let inflate = unit.methods.len() as u16;
+        let (lookup, set_text) = (inflate + 1, inflate + 2);
+        for (owner, name, returns, param_kind) in [
+            (activity, "setContentView", PortableReturn::Void, PortableParamKind::Ints),
+            (activity, "findViewById", PortableReturn::View, PortableParamKind::Ints),
+            (text, "setText", PortableReturn::Void, PortableParamKind::CharSequence),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params: 1, returns, param_kind, bundle_param: false,
+            });
+        }
+        let assigned = unit.strings.len() as u16;
+        unit.strings.push("0".into()); // explicitly assigned guest text, absent from XML
+        let on_create = patch(&mut unit, 7);
+        on_create.body.registers = 5;
+        on_create.body.code = vec![
+            0x206f, 1, 0x0043, // real Activity super (v3, v4)
+            0x0014, layout as u16, (layout >> 16) as u16,
+            0x206e, inflate, 0x0003, // v3.setContentView(v0)
+            0x0014, tally as u16, (tally >> 16) as u16,
+            0x206e, lookup, 0x0003, 0x010c, // v1 = v3.findViewById(v0)
+            0x206e, lookup, 0x0003, 0x020c, // v2 = same call
+            0x2132, 3, 0x000e,              // same identity or leave no text to render
+            0x011f, text,                   // checked cast exact SDK TextView
+            0x021a, assigned, 0x206e, set_text, 0x0021, 0x000e,
+        ];
+        (unit, [inflate, lookup, set_text])
+    }
+
+    #[test]
+    fn portable_xml_layout_shape_and_staging_fail_closed_without_archive() {
+        let (unit, [_, lookup, _]) = portable_xml_activity_unit(1, 2);
+        let mut wrong_owner = unit.clone();
+        wrong_owner.methods[usize::from(lookup)].owner =
+            wrong_owner.types.iter().position(|t| t == BUTTON).unwrap() as u16;
+        assert!(matches!(link_owned_callback_with_literal_sibling(wrong_owner), Err(PortableError::Link(_))));
+
+        // The two roles of an Activity for this slice are not inferred from
+        // a member name, and a resource table alone never supplies an archive.
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        assert!(matches!(vm.start_input_activity(TAP_SCREEN, None, 128),
+            Err(Runtime("XML layout requires the authenticated package"))));
+        let scene = TextScene::new(None, true);
+        assert_eq!(scene.lookup_view(0, 1), Err(PortableError::Text(PortableTextError::MissingAttachment)));
+        let node = |tag: &str, id| crate::axml_layout::InflatedNode {
+            tag: tag.into(), id, text: None, orientation: None,
+            layout_width: Some("wrap_content".into()), layout_height: Some("wrap_content".into()),
+            children: Vec::new(),
+        };
+        let mut root = node("LinearLayout", None);
+        root.orientation = Some("vertical".into());
+        root.layout_width = Some("match_parent".into());
+        root.layout_height = Some("match_parent".into());
+        root.children = vec![node("TextView", Some(17)), node("Button", Some(17))];
+        assert!(matches!(vm.plan_layout_views(&root, 0, 0, 9),
+            Err(Runtime("invalid or duplicate XML View ID"))));
+        root.children[1].id = Some(19);
+        assert!(matches!(vm.plan_layout_views(&root, 0, 0, 2),
+            Err(PortableError::Text(PortableTextError::ViewLimit))));
+        root.children[1].children.push(node("TextView", None));
+        assert!(matches!(vm.plan_layout_views(&root, 0, 0, 9),
+            Err(Runtime("unsupported portable XML layout leaf"))));
+        assert!(scene.views.is_empty() && scene.attached.is_none());
+    }
+
+    #[test]
+    #[ignore = "supply the immutable SHA-256 verified original Pocket Rally APK"]
+    fn portable_xml_layout_inflates_pinned_pocket_rally_archive_for_controlled_guest() {
+        let bytes = std::fs::read(std::env::var_os("A64_WAVE36_POCKET_APK").unwrap()).unwrap();
+        assert_eq!(bytes.len(), 11880);
+        #[cfg(windows)]
+        {
+            crate::verified_splits::inspect_verified_set(&[&bytes]).unwrap();
+            const PIN: &str = "f1e6dd65956df19ff5ed930ff3a861e5b3be23d25dbe2b09de7450e353d1e836";
+            let expected: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&PIN[2*i..2*i+2], 16).unwrap());
+            assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), expected);
+        }
+        const LAYOUT: u32 = 0x7f020000;
+        const TALLY: u32 = 0x7f010002;
+        const PAIR: u32 = 0x7f010001;
+        const BONUS: u32 = 0x7f010000;
+        let table = crate::apk::read_resource_table(&bytes).unwrap();
+        let path = crate::arsc_label::resolve_layout_path(table, LAYOUT).unwrap();
+        let xml = crate::apk::read_res_xml(&bytes, &path).unwrap();
+        let parsed = crate::axml_layout::inflate_portable_layout(&xml, table).unwrap();
+        assert_eq!(parsed.children.iter().map(|n| (n.id, n.text.as_deref())).collect::<Vec<_>>(),
+            [(None, Some("Pocket Rally")), (Some(TALLY), None),
+             (Some(PAIR), Some("Pair (+2)")), (Some(BONUS), Some("Bonus (+5)"))]);
+        for id in [TALLY, PAIR, BONUS] {
+            crate::arsc_label::require_declared_view_id(table, id).unwrap();
+        }
+        assert!(crate::arsc_label::require_declared_view_id(table, LAYOUT).is_err());
+        assert!(crate::arsc_label::require_declared_view_id(table, 0x7f010003).is_err());
+
+        let (unit, _) = portable_xml_activity_unit(LAYOUT, TALLY);
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let allowed = VerifiedActivityDestinations::for_test(&[]);
+        let mut session = vm.start_verified_layout_input_activity(TAP_SCREEN, Some(table), 128, &allowed, &bytes).unwrap();
+        let rows = session.rows().unwrap();
+        assert_eq!(rows.iter().map(|r| (r.text.as_str(), r.button, r.handle.is_some())).collect::<Vec<_>>(),
+            [("Pocket Rally", false, false), ("0", false, false), ("Pair (+2)", true, false), ("Bonus (+5)", true, false)]);
+        assert_eq!(session.start_trace().iter().filter(|edge| edge.selected.method == "findViewById").count(), 2);
+        assert_eq!(session.start_trace().iter().filter(|edge| edge.selected.method == "setContentView").count(), 1);
+        let activity = session.activity;
+        let scene = session.run.text.as_ref().unwrap();
+        let tally = scene.lookup_view(activity, TALLY).unwrap();
+        let pair = scene.lookup_view(activity, PAIR).unwrap();
+        let bonus = scene.lookup_view(activity, BONUS).unwrap();
+        assert_eq!(scene.lookup_view(activity, TALLY), Ok(tally));
+        assert_ne!(tally, pair);
+        assert_ne!(pair, bonus);
+        assert_eq!(scene.lookup_view(activity, LAYOUT), Ok(Value::Null));
+        let detached = TextView { resource_id: Some(77), context: Some(activity), ..TextView::default() };
+        session.run.text.as_mut().unwrap().views.push(detached);
+        assert_eq!(session.run.text.as_ref().unwrap().lookup_view(activity, 77), Ok(Value::Null));
+        assert!(session.run.text.as_ref().unwrap().lookup_view(activity + 1, TALLY).is_err());
+        let site = Site { method: 7, pc: 0, opcode: 0x1f };
+        let text = vm.unit.types.iter().position(|t| t == TEXT_VIEW).unwrap() as u16;
+        let button = vm.unit.types.iter().position(|t| t == BUTTON).unwrap() as u16;
+        session.run.click_activity = Some(activity);
+        assert_eq!(vm.check_cast_view(site, Value::Null, text, &session.run), Ok(Value::Null));
+        assert_eq!(vm.check_cast_view(site, pair, text, &session.run), Ok(pair));
+        assert_eq!(vm.check_cast_view(site, tally, button, &session.run),
+            Err(Runtime("check-cast requires a compatible initialized View")));
+        assert!(vm.check_cast_view(site, Value::Int(42), text, &session.run).is_err());
+
+        let entry = vm.identify_activity(TAP_SCREEN).unwrap();
+        let mut failed = Execution::new(128, &vm.static_initializers);
+        let instance = failed.new_object(entry.class).unwrap();
+        let index = instance.reference().unwrap();
+        failed.objects[index].status = Status::Ready;
+        failed.lifecycle = Some(index);
+        failed.text = Some(TextScene { archive: Some(&bytes), ..TextScene::new(Some(table), true) });
+        let method = vm.unit.methods.iter().position(|r| r.name == "setContentView"
+            && r.param_kind == PortableParamKind::Ints).unwrap() as u16;
+        assert_eq!(vm.invoke_text(Site { method: vm.identify_activity(TAP_SCREEN).unwrap().on_create,
+            pc: 8, opcode: 0x6e }, TextCall::AttachResource, method, &[instance, Value::Int(TALLY as i32)], &mut failed),
+            Err(PortableError::Text(PortableTextError::InvalidResource(TALLY))));
+        assert!(failed.trace.is_empty());
+        assert!(failed.text.as_ref().unwrap().views.is_empty());
+        assert!(failed.text.as_ref().unwrap().attached.is_none());
+        println!("controlled guest: original Pocket Rally XML produced Pocket Rally | 0 | Pair (+2) | Bonus (+5); exact attached View IDs, null miss and typed cast verified");
     }
 
     const CAPTURED_LISTENER: &str = "Lcom/example/portablebutton/TapScreen$Counter;";

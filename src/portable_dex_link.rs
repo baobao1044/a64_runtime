@@ -8,7 +8,8 @@ use crate::{
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_BUNDLE, PORTABLE_INTEGER, PORTABLE_INTENT,
         PORTABLE_LINEAR_LAYOUT,
         PORTABLE_OBJECT_ARRAY, PORTABLE_STRING_BUILDER, portable_activity_formatted_get_string,
-        portable_activity_get_intent, portable_activity_start_activity, portable_bundle_reference,
+        portable_activity_get_intent, portable_activity_layout_attach, portable_activity_layout_lookup,
+        portable_activity_start_activity, portable_bundle_reference,
         portable_intent_context_class_constructor, portable_intent_reference,
         portable_integer_to_string_reference, portable_integer_value_of_reference,
         portable_owned_class_descriptor, portable_owned_object_int_static_flags,
@@ -578,7 +579,8 @@ impl<'a> Local<'a> {
                 continue;
             }
             let (old, table) = match insn.op {
-                Op::NewInstance { ty, .. } | Op::ConstClass { ty, .. } | Op::NewObjectArray { ty, .. } => {
+                Op::NewInstance { ty, .. } | Op::ConstClass { ty, .. }
+                | Op::NewObjectArray { ty, .. } | Op::CheckCast { ty, .. } => {
                     (ty.0, self.types.as_slice())
                 }
                 Op::GetField { field, .. } | Op::PutField { field, .. }
@@ -614,6 +616,10 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     use PortableParamKind::{Bundle, CharSequence, Context, Ints, OnClickListener, View};
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
+    }
+    if method.returns == PortableReturn::View {
+        return (owner == ACTIVITY || portable_owned_class_descriptor(owner))
+            && portable_activity_layout_lookup(&method.name, method.params, method.returns, method.param_kind);
     }
     if matches!(method.param_kind, PortableParamKind::OwnedObjectInt(_)) {
         return portable_owned_class_descriptor(owner) && member_name(&method.name)
@@ -772,7 +778,7 @@ fn valid_declaration(
     if matches!(
         reference.returns,
         PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder
-            | PortableReturn::Integer
+            | PortableReturn::Integer | PortableReturn::View
     )
         || !matches!(
             reference.param_kind,
@@ -962,6 +968,11 @@ fn validate_linked(
             PortableParamKind::View => key.name == "setContentView" && activity_owner,
             PortableParamKind::OnClickListener => {
                 matches!(owner_desc.as_str(), VIEW | TEXT_VIEW | BUTTON)
+            }
+            PortableParamKind::Ints if key.returns == PortableReturn::View
+                || portable_activity_layout_attach(key.name, key.params, key.returns, key.param_kind) =>
+            {
+                activity_owner
             }
             PortableParamKind::Ints if key.returns == PortableReturn::String || get_intent => {
                 activity_owner

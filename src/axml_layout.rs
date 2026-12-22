@@ -17,17 +17,22 @@ const RES_XML_CDATA_TYPE: u16 = 0x0104;
 const NO_INDEX: u32 = u32::MAX;
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 
+const ATTR_TEXT_SIZE: u32 = 0x0101_0095;
+const ATTR_GRAVITY: u32 = 0x0101_00af;
 const ATTR_ORIENTATION: u32 = 0x0101_00c4;
 const ATTR_ID: u32 = 0x0101_00d0;
+const ATTR_PADDING: u32 = 0x0101_00d5;
 const ATTR_LAYOUT_WIDTH: u32 = 0x0101_00f4;
 const ATTR_LAYOUT_HEIGHT: u32 = 0x0101_00f5;
 const ATTR_TEXT: u32 = 0x0101_014f;
+const ATTR_TEXT_ALL_CAPS: u32 = 0x0101_038c;
 
 const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
 const TYPE_DIMENSION: u8 = 0x05;
 const TYPE_INT_DEC: u8 = 0x10;
 const TYPE_INT_HEX: u8 = 0x11;
+const TYPE_INT_BOOLEAN: u8 = 0x12;
 
 const MAX_INPUT: usize = 1024 * 1024;
 const MAX_STRINGS: usize = 65_536;
@@ -453,6 +458,16 @@ struct OpenElem {
 /// Inflate a compiled Android Binary XML layout into an `InflatedNode` tree,
 /// optionally resolving `@string/...` references from `resources.arsc`.
 pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNode, AxmlError> {
+    inflate_layout_profile(xml, resources, false)
+}
+
+/// Strict opt-in subset for the portable VM. Keep the existing diagnostic
+/// parser's permissive resolution rules unchanged.
+pub(crate) fn inflate_portable_layout(xml: &[u8], table: &[u8]) -> R<InflatedNode> {
+    inflate_layout_profile(xml, Some(table), true)
+}
+
+fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) -> R<InflatedNode> {
     if xml.len() > MAX_INPUT {
         return Err(AxmlError::Limit("AXML exceeds 1 MiB"));
     }
@@ -552,6 +567,11 @@ pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNo
                 let name_idx = u32_at(c, head + 4)?;
                 let _ = lookup_ns(sp, ns_idx, &ns_stack)?;
                 let tag = lookup_xml_name(sp, name_idx)?.to_owned();
+                if portable && (ns_idx != NO_INDEX
+                    || !matches!(tag.as_str(), "LinearLayout" | "TextView" | "Button"))
+                {
+                    return Err(AxmlError::Format("unsupported portable layout element"));
+                }
 
                 let attr_start = usize::from(u16_at(c, head + 8)?);
                 let attr_size = usize::from(u16_at(c, head + 10)?);
@@ -603,6 +623,45 @@ pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNo
 
                     let is_android = attr_ns == Some(ANDROID_NS);
                     if !is_android {
+                        if portable {
+                            return Err(AxmlError::Format("unsupported portable layout attribute namespace"));
+                        }
+                        continue;
+                    }
+                    if portable {
+                        let table = resources.ok_or(AxmlError::Format("portable layout requires resources"))?;
+                        match attr_name {
+                            "id" if res_id == ATTR_ID && val_type == TYPE_REFERENCE && val_data != 0 => {
+                                arsc_label::require_declared_view_id(table, val_data).map_err(AxmlError::Resource)?;
+                                id = Some(val_data);
+                            }
+                            "text" if res_id == ATTR_TEXT && val_type == TYPE_STRING => {
+                                text = Some(lookup_str(sp, val_data)?.to_owned());
+                            }
+                            "text" if res_id == ATTR_TEXT && val_type == TYPE_REFERENCE && val_data != 0 => {
+                                text = Some(arsc_label::resolve_string(table, val_data).map_err(AxmlError::Resource)?);
+                            }
+                            "orientation" if res_id == ATTR_ORIENTATION
+                                && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX) && val_data <= 1 =>
+                            {
+                                orientation = Some(if val_data == 0 { "horizontal" } else { "vertical" }.into());
+                            }
+                            "layout_width" if res_id == ATTR_LAYOUT_WIDTH => {
+                                layout_width = decode_layout_dim(sp, val_type, val_data)?;
+                            }
+                            "layout_height" if res_id == ATTR_LAYOUT_HEIGHT => {
+                                layout_height = decode_layout_dim(sp, val_type, val_data)?;
+                            }
+                            // Explicit display-only metadata is validated but
+                            // not represented by the row-based host surface.
+                            "gravity" if res_id == ATTR_GRAVITY
+                                && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX) => {}
+                            "padding" if res_id == ATTR_PADDING && val_type == TYPE_DIMENSION => {}
+                            "textSize" if res_id == ATTR_TEXT_SIZE && val_type == TYPE_DIMENSION => {}
+                            "textAllCaps" if res_id == ATTR_TEXT_ALL_CAPS
+                                && val_type == TYPE_INT_BOOLEAN && val_data == 0 => {}
+                            _ => return Err(AxmlError::Format("unsupported portable layout attribute or value")),
+                        }
                         continue;
                     }
                     if res_id == ATTR_ID || attr_name == "id" {

@@ -127,6 +127,10 @@ pub enum Op {
         dst: Register,
         string: StringId,
     },
+    CheckCast {
+        value: Register,
+        ty: TypeId,
+    },
     NewInstance {
         dst: Register,
         ty: TypeId,
@@ -471,6 +475,10 @@ fn decode_with_profile(
                 },
                 2,
             ),
+            0x1f if profile == DecodeProfile::Portable => (
+                Op::CheckCast { value: reg(u16::from(a))?, ty: TypeId(read(1)?) },
+                2,
+            ),
             0x22 => {
                 let ty = TypeId(read(1)?);
                 (
@@ -733,6 +741,15 @@ fn decode_with_profile(
 mod tests {
     use super::*;
     use crate::{apk, dex};
+
+    #[test]
+    fn only_portable_profile_decodes_exact_checked_cast_operands() {
+        let words = [0x031f, 0x0015, 0x000e];
+        let cast = decode_portable(4, &words).unwrap().instruction_at(0).unwrap().op;
+        assert_eq!(cast, Op::CheckCast { value: Register(3), ty: TypeId(21) });
+        assert_eq!(decode(4, &words), Err(DecodeError::Unsupported { pc: 0, opcode: 0x1f }));
+        assert_eq!(decode_portable(3, &words), Err(DecodeError::BadRegister { pc: 0, index: 3 }));
+    }
 
     #[test]
     fn only_portable_profile_decodes_exact_bounded_object_array_operations() {

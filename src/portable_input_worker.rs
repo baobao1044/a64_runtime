@@ -219,11 +219,12 @@ pub fn serve<R: BufRead, W: Write>(
     let prepared = prepare_verified_activity(archive, expected_sha256)?;
     let mut session = prepared
         .program
-        .start_verified_input_activity(
+        .start_verified_layout_input_activity(
             &prepared.class,
             prepared.resources,
             boot_fuel,
             &prepared.destinations,
+            archive,
         )
         .map_err(|e| format!("portable input boot: {e:?}"))?;
     let mut issuer = TokenIssuer::new()?;

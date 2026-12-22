@@ -5809,6 +5809,7 @@ pub enum PortableReturn {
     Intent,
     StringBuilder,
     Integer,
+    View,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -5970,6 +5971,20 @@ pub(crate) fn portable_integer_value_of_reference(
         && name == "valueOf"
         && params == 1
         && returns == PortableReturn::Integer
+        && kind == PortableParamKind::Ints
+}
+
+pub(crate) fn portable_activity_layout_lookup(
+    name: &str, params: u8, returns: PortableReturn, kind: PortableParamKind,
+) -> bool {
+    name == "findViewById" && params == 1 && returns == PortableReturn::View
+        && kind == PortableParamKind::Ints
+}
+
+pub(crate) fn portable_activity_layout_attach(
+    name: &str, params: u8, returns: PortableReturn, kind: PortableParamKind,
+) -> bool {
+    name == "setContentView" && params == 1 && returns == PortableReturn::Void
         && kind == PortableParamKind::Ints
 }
 
@@ -6275,6 +6290,12 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             param_kind != PortableParamKind::IntObjectArray || formatted_get_string,
             "unsupported formatted resource method reference",
         )?;
+        let lookup_view = portable_activity_layout_lookup(name, params, returns, param_kind)
+            && activity_owner();
+        let attach_layout = portable_activity_layout_attach(name, params, returns, param_kind)
+            && activity_owner();
+        check(returns != PortableReturn::View || lookup_view,
+            "unsupported portable View return method reference")?;
         let set_content = name == "setContentView"
             && params == 1
             && returns == PortableReturn::Void
@@ -6324,6 +6345,8 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || get_string
                 || formatted_get_string
                 || set_content
+                || lookup_view
+                || attach_layout
                 || get_intent
                 || start_activity,
             "unsupported framework Activity reference",
@@ -6633,9 +6656,20 @@ impl<'a> Reader<'a> {
             PORTABLE_INTENT => PortableReturn::Intent,
             PORTABLE_STRING_BUILDER => PortableReturn::StringBuilder,
             PORTABLE_INTEGER => PortableReturn::Integer,
+            PORTABLE_VIEW => PortableReturn::View,
             _ => return Err(DexError("unsupported portable return type")),
         };
         let off = word(self.b, row + 8)?;
+        if returns == PortableReturn::View {
+            let Some([parameter]) = type_lists.get(&off).map(Vec::as_slice) else {
+                return Err(DexError("unsupported portable View return prototype"));
+            };
+            check(portable_type(types, usize::from(*parameter))? == "I"
+                && self.same_string(word(self.b, row)?, "LI")?,
+                "unsupported portable View return prototype")?;
+            return Ok((1, returns, PortableParamKind::Ints));
+        }
+
         // These two prototype shapes are admitted only for exact Bundle
         // owners and names by method-reference and package-link checks.
         if returns == PortableReturn::Int
@@ -7038,6 +7072,7 @@ impl<'a> Reader<'a> {
                                     | PortableReturn::Intent
                                     | PortableReturn::StringBuilder
                                     | PortableReturn::Integer
+                                    | PortableReturn::View
                             )),
                     "guest definition of a modeled text method is unsupported",
                 )?;
@@ -7855,6 +7890,7 @@ mod portable_bundle_metadata_tests {
             (12, "Lorg/a64runtime/scoreboard/ScoreActivity;", "access$012", 1),
             (13, "Lorg/a64runtime/scoreboard/ScoreActivity;", "access$100", 13),
             (15, "Lorg/a64runtime/scoreboard/ScoreActivity;", "findViewById", 2),
+            (20, "Lorg/a64runtime/scoreboard/ScoreActivity;", "setContentView", 6),
         ] {
             let row = reader.tables[4].at(method_id).unwrap();
             assert_eq!(types[usize::from(w16(&raw, row).unwrap())], owner);
@@ -7868,10 +7904,10 @@ mod portable_bundle_metadata_tests {
         let activity = types.iter().position(|ty| ty == "Lorg/a64runtime/scoreboard/ScoreActivity;").unwrap();
         assert_eq!(reader.portable_prototype(1, &types, &lists),
             Ok((2, PortableReturn::Int, PortableParamKind::OwnedObjectInt(activity as u16))));
-        assert_eq!(reader.portable_prototype(2, &types, &lists).unwrap_err().0,
-            "unsupported portable return type");
+        assert_eq!(reader.portable_prototype(2, &types, &lists),
+            Ok((1, PortableReturn::View, PortableParamKind::Ints)));
         assert_eq!(read_portable_unit_for_link(&raw).unwrap_err().0,
-            "unsupported portable return type");
+            "unsupported portable parameter type");
         assert_eq!(reader.portable_prototype(13, &types, &lists).unwrap_err().0,
             "unsupported portable parameter type");
         let classes = reader.portable_class_rows(&types, &lists).unwrap();
@@ -7906,7 +7942,11 @@ mod portable_bundle_metadata_tests {
             [0x2071, 12, 0x0010]);
         assert_eq!((9..12).map(|pc| insn(0x3c8, pc)).collect::<Vec<_>>(),
             [0x1071, 13, 0]);
-        println!("Pocket Rally classes2.dex: real owned accessor #12 has read/add/write/return; recognized prototype #1, first rejected is prototype #2 ScoreActivity.findViewById(int):View");
+        assert_eq!((5..8).map(|pc| insn(0x46c, pc)).collect::<Vec<_>>(),
+            [0x206e, 20, 0x0002]);
+        assert_eq!((10..16).map(|pc| insn(0x46c, pc)).collect::<Vec<_>>(),
+            [0x206e, 15, 0x0002, 0x000c, 0x001f, 5]);
+        println!("Pocket Rally classes2.dex: resource attach → View lookup → TextView check-cast; findViewById prototype #2 recognized, first rejected #13 ScoreActivity.access$100(ScoreActivity):void");
     }
 }
 
