@@ -419,12 +419,28 @@ impl DlTable {
     }
 }
 
+/// The validated, file-backed initializer, not a snapshot of live guest TLS.
+#[derive(Debug)]
+pub(crate) struct LinkedTlsTemplate {
+    bytes: Box<[u8]>,
+    pub mem_len: usize,
+    pub tp_offset: u64,
+    pub alignment: u64,
+}
+
+impl LinkedTlsTemplate {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 #[derive(Debug)]
 pub struct LinkedImage {
     pub memory: GuestMemory,
     pub dsos: Vec<LoadedDso>,
     pub tp: Option<u64>,
     pub tls_offset: Option<u64>,
+    pub(crate) tls_template: Option<LinkedTlsTemplate>,
     pub exports: BTreeMap<String, u64>,
     pub(crate) dso_exports: Vec<BTreeMap<String, u64>>,
     pub(crate) elf_sonames: Vec<Option<String>>,
@@ -1977,7 +1993,7 @@ fn link_dsos_inner(
         }
     }
 
-    let (tp, tls_offset) = if let Some((bytes, t)) = tls_owner {
+    let (tp, tls_offset, tls_template) = if let Some((bytes, t)) = tls_owner {
         if t.vaddr_mod_align != 0 {
             return Err(DynlinkError::InvalidTls(
                 "PT_TLS p_vaddr not aligned to p_align",
@@ -1992,9 +2008,18 @@ fn link_dsos_inner(
         let start = host_usize(tp_off)?;
         init_buf[start..start + tpl.len()].copy_from_slice(tpl);
         memory.map(tp_addr, total_len, Perms::READ_WRITE, &init_buf)?;
-        (Some(tp_addr), Some(tp_off))
+        (
+            Some(tp_addr),
+            Some(tp_off),
+            Some(LinkedTlsTemplate {
+                bytes: tpl.into(),
+                mem_len: total_len - start,
+                tp_offset: tp_off,
+                alignment: t.align,
+            }),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Export table: preserve first global definition (or first weak if no global)
@@ -2030,6 +2055,7 @@ fn link_dsos_inner(
         dsos: loaded_dsos,
         tp,
         tls_offset,
+        tls_template,
         exports,
         dso_exports,
         elf_sonames,
@@ -2300,6 +2326,27 @@ mod tests {
         // Consumer's GOT slot at bias + 0x20378 must point to provider's exported function!
         let got_slot = linked.dsos[1].load_bias + 0x20378;
         assert_eq!(linked.memory.read_u64(got_slot).unwrap(), p_fn);
+    }
+
+    #[test]
+    fn linked_tls_template_is_independent_of_live_guest_memory() {
+        let mut imports = BTreeMap::new();
+        imports.insert("host_malloc".to_owned(), 0x1fff_0000);
+        imports.insert("ext_data".to_owned(), 0x1fff_1000);
+        for has_tls in [false, true] {
+            let dso = build_synthetic_dso(true, None, has_tls, None);
+            let mut linked = link_dsos(&[("libsynthetic.so", &dso)], &imports).unwrap();
+            assert_eq!(linked.tls_template.is_some(), has_tls);
+            if let Some(template) = &linked.tls_template {
+                let tp = linked.tp.unwrap();
+                assert_eq!(linked.tls_offset, Some(template.tp_offset));
+                assert_eq!(template.tp_offset, 32);
+                assert_eq!(template.alignment, 32);
+                assert_eq!(template.mem_len, 16);
+                linked.memory.write_u32(tp + template.tp_offset, 99).unwrap();
+                assert_eq!(template.bytes(), &0x1234_5678u32.to_le_bytes());
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,108 @@
+name: Independent compiled DEX wide and original native jlong components
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-67
+
+permissions:
+  contents: read
+
+jobs:
+  verify-independent-components:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      COMPONENT_PIN: 923307bdc1af8e1d6bd8da3dd26188aaca6e25d009da520a22e8b6e5fa7f72f8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Same original frozen D8 component, not rebuilt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51014602835'
+          artifact-ids: '17528242413'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: frozen-wide
+      - name: Already signed original Garden fixture for separate native control
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-garden
+      - name: Already signed original Settings positive control
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-settings
+      - name: Pin toolchain and ensure no product changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 1b91f2e97339c46877e8f4beea67f931b4792360 HEAD
+          test -z "$(git diff --name-only 4411726bf7c7e4e2039bf1be18f253617878511f HEAD -- src runtime_frontend Cargo.toml Cargo.lock)"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Run separate original checked native jlong export
+        shell: bash
+        run: |
+          python -B fixtures/garden_native_probe/verify.py --artifact original-garden --proof proof/native --triple "$TRIPLE"
+      - name: Execute genuine compiler wide DEX call and reconstitute both words
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python -B fixtures/owned_dex_wide/component.py verify --frozen frozen-wide \
+            --pin "$COMPONENT_PIN" --out proof/dex --triple "$TRIPLE"
+      - name: Windows signed Garden denial and original Settings back/cold compatibility
+        if: ${{ !cancelled() && runner.os == 'Windows' && hashFiles('proof/native/native-measurement.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime
+          python -B - <<'PY'
+          import json, pathlib, runpy
+          from hashlib import sha256
+          base = runpy.run_path("scripts/check-wave58-dex-diagnostic.py")
+          root = pathlib.Path.cwd()
+          apk = root / "original-garden/garden-tally.apk"
+          result = base["observe"](root, "wave58", apk)
+          result["runtime"] = "4411726bf7c7e4e2039bf1be18f253617878511f"
+          result["original_apk_unchanged"] = sha256(apk.read_bytes()).hexdigest() == base["PIN"]
+          pathlib.Path("proof/original-garden-activity.json").write_text(json.dumps(result, indent=2) + "\n")
+          assert result["passes"] and result["original_apk_unchanged"]
+          PY
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk original-settings/settings-summary.apk --out proof/settings-control.json
+      - name: Preserve sanitized independent runtime receipts
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave67-wide-components-${{ matrix.triple }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

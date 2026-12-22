@@ -1,0 +1,76 @@
+name: Owned two-screen qualification baseline
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-2
+
+permissions:
+  contents: read
+
+jobs:
+  build-fixture:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    outputs:
+      apk_sha256: ${{ steps.pin.outputs.apk_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test-sign, verify, and pin owned APK
+        id: pin
+        shell: pwsh
+        run: ./fixtures/settings_summary/build-qualification.ps1 -OutputDirectory qualified-apk
+      - name: Preserve the exact signed APK and its pin
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: settings-summary-apk
+          path: |
+            qualified-apk/settings-summary.apk
+            qualified-apk/SHA256SUMS
+            qualified-apk/signing-verification.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  unchanged-wave1:
+    runs-on: windows-2025-vs2026
+    needs: build-fixture
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wave2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5bb0e33fa3bd4a0e621c8bd265fa2a4ca77c82a9
+          path: wave1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: settings-summary-apk
+          path: pinned-apk
+      - name: Build the unchanged Wave 1 Windows Release runtime
+        working-directory: wave1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+      - name: Record signed input startup or first stop
+        shell: pwsh
+        env:
+          APK_PIN: ${{ needs.build-fixture.outputs.apk_sha256 }}
+        run: |
+          python -B wave2/fixtures/settings_summary/run-qualification-baseline.py --wave1 wave1 --fixture pinned-apk --expected-sha256 "$env:APK_PIN" --out baseline-proof
+      - name: Preserve baseline evidence
+        if: ${{ always() && hashFiles('baseline-proof/baseline.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: settings-summary-wave1-baseline
+          path: baseline-proof/baseline.json
+          if-no-files-found: error
+          retention-days: 30

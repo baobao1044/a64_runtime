@@ -127,7 +127,25 @@ pub enum Op {
         dst: Register,
         string: StringId,
     },
+    CheckCast {
+        value: Register,
+        ty: TypeId,
+    },
     NewInstance {
+        dst: Register,
+        ty: TypeId,
+    },
+    NewObjectArray {
+        dst: Register,
+        len: Register,
+        ty: TypeId,
+    },
+    PutObjectArray {
+        src: Register,
+        array: Register,
+        index: Register,
+    },
+    ConstClass {
         dst: Register,
         ty: TypeId,
     },
@@ -135,6 +153,10 @@ pub enum Op {
         kind: ValueKind,
         dst: Register,
         object: Register,
+        field: FieldId,
+    },
+    GetStaticInt {
+        dst: Register,
         field: FieldId,
     },
     PutField {
@@ -271,15 +293,20 @@ pub(crate) fn decode_legacy_integer(
     decode_with_profile(registers, code, DecodeProfile::LegacyInteger)
 }
 
+pub(crate) fn decode_portable(registers: u16, code: &[u16]) -> Result<DecodedMethod, DecodeError> {
+    decode_with_profile(registers, code, DecodeProfile::Portable)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeProfile {
     Structural,
+    Portable,
     LegacyInteger,
 }
 
 impl DecodeProfile {
     fn permits(self, opcode: u8) -> bool {
-        self == Self::Structural
+        self != Self::LegacyInteger
             || matches!(
                 opcode,
                 0x00 | 0x01 | 0x0f | 0x12..=0x14 | 0x28..=0x2a | 0x38 | 0x39 | 0x90..=0x92 | 0xd8
@@ -441,12 +468,42 @@ fn decode_with_profile(
                     width,
                 )
             }
+            0x1c if profile == DecodeProfile::Portable => (
+                Op::ConstClass {
+                    dst: reg(u16::from(a))?,
+                    ty: TypeId(read(1)?),
+                },
+                2,
+            ),
+            0x1f if profile == DecodeProfile::Portable => (
+                Op::CheckCast { value: reg(u16::from(a))?, ty: TypeId(read(1)?) },
+                2,
+            ),
             0x22 => {
                 let ty = TypeId(read(1)?);
                 (
                     Op::NewInstance {
                         dst: reg(u16::from(a))?,
                         ty,
+                    },
+                    2,
+                )
+            }
+            0x23 if profile == DecodeProfile::Portable => (
+                Op::NewObjectArray {
+                    dst: reg(low)?,
+                    len: reg(high)?,
+                    ty: TypeId(read(1)?),
+                },
+                2,
+            ),
+            0x4d if profile == DecodeProfile::Portable => {
+                let bc = read(1)?;
+                (
+                    Op::PutObjectArray {
+                        src: reg(u16::from(a))?,
+                        array: reg(bc & 255)?,
+                        index: reg(bc >> 8)?,
                     },
                     2,
                 )
@@ -527,6 +584,13 @@ fn decode_with_profile(
                     2,
                 )
             }
+            0x60 if profile == DecodeProfile::Portable => (
+                Op::GetStaticInt {
+                    dst: reg(u16::from(a))?,
+                    field: FieldId(read(1)?),
+                },
+                2,
+            ),
             0x52 | 0x54 | 0x59 | 0x5b => {
                 let field = FieldId(read(1)?);
                 let value = reg(low)?;
@@ -677,6 +741,31 @@ fn decode_with_profile(
 mod tests {
     use super::*;
     use crate::{apk, dex};
+
+    #[test]
+    fn only_portable_profile_decodes_exact_checked_cast_operands() {
+        let words = [0x031f, 0x0015, 0x000e];
+        let cast = decode_portable(4, &words).unwrap().instruction_at(0).unwrap().op;
+        assert_eq!(cast, Op::CheckCast { value: Register(3), ty: TypeId(21) });
+        assert_eq!(decode(4, &words), Err(DecodeError::Unsupported { pc: 0, opcode: 0x1f }));
+        assert_eq!(decode_portable(3, &words), Err(DecodeError::BadRegister { pc: 0, index: 3 }));
+    }
+
+    #[test]
+    fn only_portable_profile_decodes_exact_bounded_object_array_operations() {
+        let words = [0x2223, 19, 0x014d, 0x0402, 0x000e];
+        assert_eq!(decode(5, &words), Err(DecodeError::Unsupported { pc: 0, opcode: 0x23 }));
+        let ops = decode_portable(5, &words).unwrap();
+        assert_eq!(ops.instruction_at(0).unwrap().op,
+            Op::NewObjectArray { dst: Register(2), len: Register(2), ty: TypeId(19) });
+        assert_eq!(ops.instruction_at(2).unwrap().op,
+            Op::PutObjectArray { src: Register(1), array: Register(2), index: Register(4) });
+        assert_eq!(decode_portable(4, &words), Err(DecodeError::BadRegister { pc: 2, index: 4 }));
+        assert_eq!(decode_portable(5, &[0x2223]), Err(DecodeError::Truncated { pc: 0 }));
+        assert_eq!(decode_portable(5, &[0x014d]), Err(DecodeError::Truncated { pc: 0 }));
+        assert_eq!(decode_portable(5, &[0x0024, 19, 0, 0x000e]),
+            Err(DecodeError::Unsupported { pc: 0, opcode: 0x24 }));
+    }
 
     #[test]
     fn actual_d8_caller_and_secondary_method_produce_typed_local_ops() {
@@ -961,6 +1050,22 @@ mod tests {
                 Err(DecodeError::Unsupported { pc: 0, opcode })
             );
         }
+    }
+
+    #[test]
+    fn portable_explicit_intent_const_class_is_portable_only() {
+        let code = [0x011c, 0x1234, 0x000e];
+        let decoded = decode_portable(2, &code).unwrap();
+        assert_eq!(
+            decoded.instructions()[0].op,
+            Op::ConstClass { dst: Register(1), ty: TypeId(0x1234) }
+        );
+        assert_eq!(decoded.instructions()[0].next_pc, 2);
+        assert_eq!(decode(2, &code), Err(DecodeError::Unsupported { pc: 0, opcode: 0x1c }));
+        assert_eq!(
+            decode_legacy_integer(2, &code),
+            Err(DecodeError::Unsupported { pc: 0, opcode: 0x1c })
+        );
     }
 
     #[test]

@@ -1,0 +1,118 @@
+name: Original owned Garden AArch64 native export
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-66
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BASE: 4411726bf7c7e4e2039bf1be18f253617878511f
+  GARDEN_SHA256: 318c1676de905f9330d3c27368bef230c40b6601dff1a34a8a484d0caf8de0f6
+
+jobs:
+  original-native-member:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Immutable signed Garden Tally APK and original build receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-garden
+      - name: Immutable signed Settings regression control
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-settings
+      - name: Verify exact Windows APK signature and alignment with preinstalled tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+          $jdk = $env:JAVA_HOME_17_X64
+          if (-not $sdk -or -not $jdk) { throw 'Preinstalled SDK and JDK 17 required; no installation attempted.' }
+          $apksigner = Join-Path $sdk 'build-tools/35.0.0/apksigner.bat'
+          $zipalign = Join-Path $sdk 'build-tools/35.0.0/zipalign.exe'
+          if (-not (Test-Path $apksigner) -or -not (Test-Path $zipalign)) {
+            throw 'Preinstalled Android Build Tools 35 are missing; no installation attempted.'
+          }
+          $apk = (Resolve-Path 'original-garden/garden-tally.apk').Path
+          if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:GARDEN_SHA256) {
+            throw 'Frozen APK mismatch.'
+          }
+          $env:JAVA_HOME = $jdk
+          $env:Path = "$(Join-Path $jdk 'bin');$env:Path"
+          $verification = & $apksigner verify --verbose $apk | Out-String
+          if ($LASTEXITCODE -ne 0 -or $verification -notmatch '(?m)^Verified using v2 scheme .*: true\s*$') {
+            throw 'Original owned APK v2 signature did not verify.'
+          }
+          & $zipalign -c -p 4 $apk
+          if ($LASTEXITCODE -ne 0) { throw 'Original owned APK alignment did not verify.' }
+          New-Item -ItemType Directory -Path proof -Force | Out-Null
+          'Original exact Garden APK: preinstalled Build Tools 35 apksigner v2 and zipalign -c -p 4 verified.' |
+            Set-Content -Encoding ascii proof/original-apk-verification.txt
+      - name: Actual checked guest ELF load and call, Release locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$BASE" HEAD
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          python -B fixtures/garden_native_probe/verify.py --artifact original-garden --proof proof --triple "$TRIPLE"
+      - name: Separate exact Garden Activity refusal and Settings positive control
+        if: ${{ !cancelled() && runner.os == 'Windows' && hashFiles('proof/native-measurement.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime
+          python -B - <<'PY'
+          import json, pathlib, runpy, subprocess
+          from hashlib import sha256
+          base = runpy.run_path("scripts/check-wave58-dex-diagnostic.py")
+          root = pathlib.Path.cwd()
+          apk = root / "original-garden/garden-tally.apk"
+          result = base["observe"](root, "wave58", apk)
+          result["runtime"] = "4411726bf7c7e4e2039bf1be18f253617878511f"
+          result["original_apk_unchanged"] = sha256(apk.read_bytes()).hexdigest() == base["PIN"]
+          pathlib.Path("proof/original-garden-activity.json").write_text(json.dumps(result, indent=2) + "\n")
+          assert result["passes"] and result["original_apk_unchanged"]
+          PY
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk original-settings/settings-summary.apk --out proof/settings-control.json
+      - name: Preserve receipts, not binaries, APKs, or keys
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave66-garden-native-${{ matrix.triple }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

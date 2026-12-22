@@ -39,6 +39,7 @@ pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 pub const GL_TEXTURE_MIN_LOD: u32 = 0x813A;
 pub const GL_TEXTURE_MAX_LOD: u32 = 0x813B;
+const DEFAULT_TEXTURE_LOD_BOUNDS: [f32; 2] = [-1000.0, 1000.0];
 pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 
@@ -573,6 +574,12 @@ pub enum GlesCommand {
     },
     PixelStoreUnpackAlignment(u32),
     UploadTextureRgba8 {
+        addr: u64,
+        width: u32,
+        height: u32,
+    },
+    ReplaceTextureBaseRgba8 {
+        texture: u32,
         addr: u64,
         width: u32,
         height: u32,
@@ -2072,6 +2079,7 @@ struct Texture {
     depth_data: Option<Vec<f32>>,
     mipmaps: Vec<(u32, u32, Vec<u8>)>,
     immutable_levels: u32,
+    lod_bounds: [f32; 2],
     params: TextureParams,
 }
 
@@ -4685,6 +4693,8 @@ impl GuestGlesContext {
         if let Some(angle) = self.angle.as_mut() {
             angle.tex_parameter_f_for_id(texture, pname, value)?;
         }
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.lod_bounds[usize::from(pname == GL_TEXTURE_MAX_LOD)] = value;
         Ok(())
     }
 
@@ -4775,6 +4785,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -4857,6 +4868,7 @@ impl GuestGlesContext {
                 depth_data: Some(vec![1.0f32; count]),
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -5224,6 +5236,8 @@ impl GuestGlesContext {
         if let Some(angle) = self.angle.as_mut() {
             angle.tex_parameter_fv_for_id(texture, pname, values)?;
         }
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.lod_bounds[usize::from(pname == GL_TEXTURE_MAX_LOD)] = values[0];
         Ok(())
     }
 
@@ -5274,6 +5288,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params: TextureParams::default(),
             },
         );
@@ -5844,6 +5859,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -6339,10 +6355,21 @@ impl GuestGlesContext {
                 depth_data,
                 mipmaps,
                 immutable_levels: levels,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
         Ok(id)
+    }
+
+    /// Retained `[min, max]` LOD state. The software sampler does not yet
+    /// use these parameters for mip selection.
+    pub fn texture_lod_bounds(&self, texture: u32) -> Result<[f32; 2], GlesError> {
+        Ok(self
+            .textures
+            .get(&texture)
+            .ok_or(GlesError::InvalidTexture(texture))?
+            .lod_bounds)
     }
 
     pub fn texture_immutable_levels(&self, texture: u32) -> Result<u32, GlesError> {
@@ -6464,10 +6491,67 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
         Ok(id)
+    }
+
+    /// Redefine level zero of an existing software color texture. Stage the full
+    /// client image before committing; all other levels and object state stay put.
+    fn replace_texture_base_rgba8(
+        &mut self,
+        mem: &GuestMemory,
+        texture: u32,
+        addr: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GlesError> {
+        if self.angle.is_some() {
+            return Err(GlesError::UnsupportedHost("software RGBA8 redefinition only"));
+        }
+        let tex = self.textures.get(&texture).ok_or(GlesError::InvalidTexture(texture))?;
+        if tex.depth_data.is_some() || tex.immutable_levels != 0 {
+            return Err(GlesError::InvalidAttribSpec("expected a mutable color texture"));
+        }
+        if addr == 0 || self.bound_pixel_unpack_buffer.is_some() {
+            return Err(GlesError::InvalidAttribSpec("RGBA8 redefinition requires client bytes"));
+        }
+        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+            return Err(GlesError::InvalidDimensions { width, height });
+        }
+        let old_dims = (tex.width, tex.height);
+        let row_bytes = (width as usize) * 4;
+        let align = self.unpack_alignment as usize;
+        let stride = row_bytes.div_ceil(align) * align;
+        let mut source = vec![0; stride * (height as usize - 1) + row_bytes];
+        mem.read(addr, &mut source)?;
+        let rgba8 = if stride == row_bytes {
+            source
+        } else {
+            let mut packed = Vec::with_capacity(row_bytes * height as usize);
+            for row in source.chunks(stride) {
+                packed.extend_from_slice(&row[..row_bytes]);
+            }
+            packed
+        };
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.width = width;
+        tex.height = height;
+        tex.rgba8 = rgba8;
+        if old_dims != (width, height) {
+            for fbo in self.framebuffers.values_mut() {
+                if fbo.color_attachment == Some(texture) {
+                    // Drop only implicit side buffers for the old shape.
+                    // Explicit texture/renderbuffer attachments keep their data and IDs.
+                    fbo.depth.clear();
+                    fbo.stencil.clear();
+                    fbo.depth_dims = (0, 0);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn tex_sub_image_2d_rgba8(
@@ -6602,6 +6686,41 @@ impl GuestGlesContext {
         }
         prog.uniforms_1f.insert(name.to_owned(), value);
         Ok(())
+    }
+
+    /// Resolve a scalar float location using the same linked software
+    /// metadata that produced it, not the bridge's earlier-name cache.
+    pub(crate) fn set_owned_scalar_uniform_1f(
+        &mut self,
+        program: u32,
+        location: i32,
+        value: f32,
+    ) -> Result<(), GlesError> {
+        if self.backend_kind() != RenderBackendKind::Software {
+            return Err(GlesError::InvalidUniform("requires modeled software uniforms"));
+        }
+        if self.bound_program != Some(program) {
+            return Err(GlesError::NoProgramBound);
+        }
+        let current = self.programs.get(&program).ok_or(GlesError::InvalidProgram(program))?;
+        if !current.linked {
+            return Err(GlesError::InvalidUniform("program is not linked"));
+        }
+        if location == -1 {
+            return Ok(());
+        }
+        let uniform = usize::try_from(location)
+            .ok()
+            .and_then(|index| current.active_uniforms.get(index))
+            .filter(|info| info.gl_type == 0x1406 && info.size == 1 && !info.name.ends_with("[0]"))
+            .ok_or(GlesError::InvalidUniform("expected a scalar GL_FLOAT location"))?;
+        let name = uniform.name.clone();
+        self.set_uniform_1f(&name, value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uniform_1f_bits_for_test(&self, program: u32, name: &str) -> Option<u32> {
+        self.programs.get(&program)?.uniforms_1f.get(name).map(|value| value.to_bits())
     }
 
     pub fn set_uniform_2f(&mut self, name: &str, value: [f32; 2]) -> Result<(), GlesError> {
@@ -7292,6 +7411,15 @@ impl GuestGlesContext {
             } => Ok(GlesCommandResult::Handle(
                 self.upload_texture_rgba8(mem, *addr, *width, *height)?,
             )),
+            GlesCommand::ReplaceTextureBaseRgba8 {
+                texture,
+                addr,
+                width,
+                height,
+            } => {
+                self.replace_texture_base_rgba8(mem, *texture, *addr, *width, *height)?;
+                Ok(GlesCommandResult::Unit)
+            }
             GlesCommand::UploadTextureRgb8 {
                 addr,
                 width,
@@ -13166,3 +13294,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_redefine/texture_test_view.rs"]
+mod texture_test_view;

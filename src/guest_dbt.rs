@@ -192,6 +192,18 @@ pub enum DbtOp {
         sub: bool,
         set_flags: bool,
     },
+    AddUxtwX {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        amount: u8,
+    },
+    AddSxtwX {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        amount: u8,
+    },
     LogicalReg {
         width: Width,
         rd: u8,
@@ -1130,6 +1142,20 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             amount,
             sub: word & (1 << 30) != 0,
             set_flags: word & (1 << 29) != 0,
+        });
+    }
+
+    // Non-flag-setting 64-bit ADD (extended register), UXTW (010) or SXTW (110).
+    // This form uses SP for register 31 at Rn/Rd, but WZR at Rm.
+    if word & 0xffe0_6000 == 0x8b20_4000 {
+        let amount = ((word >> 10) & 7) as u8;
+        if amount > 4 {
+            return Err(DecodeError::ReservedEncoding(word));
+        }
+        return Ok(if word & (1 << 15) != 0 {
+            DbtOp::AddSxtwX { rd, rn, rm, amount }
+        } else {
+            DbtOp::AddUxtwX { rd, rn, rm, amount }
         });
     }
 
@@ -2924,6 +2950,17 @@ pub fn step_dbt_with_vec(
                 if set_flags {
                     next.nzcv = flags;
                 }
+            }
+            DbtOp::AddUxtwX { rd, rn, rm, amount } | DbtOp::AddSxtwX { rd, rn, rm, amount } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let lhs = cpu.read(reg(rn, Sp)?, Width::X64);
+                let wm = cpu.read(reg(rm, Zr)?, Width::W32);
+                let extended = if matches!(op, DbtOp::AddSxtwX { .. }) {
+                    (wm as i32 as i64) as u64
+                } else {
+                    wm
+                };
+                next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(extended << amount));
             }
             DbtOp::LogicalReg {
                 width,
@@ -5527,6 +5564,28 @@ impl DbtEngine {
         return_sentinel: u64,
         budget: u64,
     ) -> Result<DbtStop, MachineError> {
+        self.run_trap_loop(cpu, mem, return_sentinel, budget, None)
+    }
+
+    pub(crate) fn run_with_traps_with_vec(
+        &mut self,
+        cpu: &mut CpuState,
+        mem: &mut GuestMemory,
+        return_sentinel: u64,
+        budget: u64,
+        vecs: &mut VecRegs,
+    ) -> Result<DbtStop, MachineError> {
+        self.run_trap_loop(cpu, mem, return_sentinel, budget, Some(vecs))
+    }
+
+    fn run_trap_loop(
+        &mut self,
+        cpu: &mut CpuState,
+        mem: &mut GuestMemory,
+        return_sentinel: u64,
+        budget: u64,
+        mut vecs: Option<&mut VecRegs>,
+    ) -> Result<DbtStop, MachineError> {
         if return_sentinel & 3 != 0 {
             return Err(MachineError::InvalidSentinel(return_sentinel));
         }
@@ -5552,9 +5611,12 @@ impl DbtEngine {
                     },
                 });
             }
-            if step_dbt_with_monitor(cpu, mem, return_sentinel, &mut monitor)?
-                == StepOutcome::Returned
-            {
+            let outcome = if let Some(vecs) = vecs.as_deref_mut() {
+                step_dbt_with_vec(cpu, mem, return_sentinel, &mut monitor, vecs)?
+            } else {
+                step_dbt_with_monitor(cpu, mem, return_sentinel, &mut monitor)?
+            };
+            if outcome == StepOutcome::Returned {
                 return Ok(DbtStop::Returned(DbtReport {
                     instructions: retired,
                     x0: cpu.read(x0, Width::X64),
@@ -9725,6 +9787,19 @@ mod win64 {
                         }
                         em.emit_store_reg_rax(rd, false);
                     }
+                    BlockOp::Op(
+                        op @ (DbtOp::AddUxtwX { rd, rn, rm, amount }
+                        | DbtOp::AddSxtwX { rd, rn, rm, amount }),
+                    ) => {
+                        em.emit_load_reg_rax(rn, true, true);
+                        em.emit_load_reg_rdx(rm, false, false); // EDX write zero-extends Wm.
+                        if matches!(op, DbtOp::AddSxtwX { .. }) {
+                            em.push(&[0x48, 0x63, 0xd2]); // movsxd rdx, edx
+                        }
+                        em.emit_shift_rdx(true, ShiftKind::Lsl, amount);
+                        em.push(&[0x48, 0x01, 0xd0]); // add rax, rdx; do not pack guest flags.
+                        em.emit_store_reg_rax(rd, true);
+                    }
                     BlockOp::Op(DbtOp::LogicalReg {
                         width,
                         rd,
@@ -10719,7 +10794,18 @@ mod win64 {
             budget: u64,
         ) -> Result<DbtStop, MachineError> {
             let mut vecs = VecRegs::default();
-            self.run_inner(cpu, mem, return_sentinel, budget, true, &mut vecs)
+            self.run_with_traps_with_vec(cpu, mem, return_sentinel, budget, &mut vecs)
+        }
+
+        pub(crate) fn run_with_traps_with_vec(
+            &mut self,
+            cpu: &mut CpuState,
+            mem: &mut GuestMemory,
+            return_sentinel: u64,
+            budget: u64,
+            vecs: &mut VecRegs,
+        ) -> Result<DbtStop, MachineError> {
+            self.run_inner(cpu, mem, return_sentinel, budget, true, vecs)
         }
 
         fn run_inner(

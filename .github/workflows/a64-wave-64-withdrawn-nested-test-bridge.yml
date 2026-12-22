@@ -1,0 +1,115 @@
+name: Real withdrawn Tk nested controlled guest test bridge
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-64
+
+permissions:
+  contents: read
+
+env:
+  BASE: eb95f5a34a79f26ebf286a8cae149f6bae881bfc
+
+jobs:
+  windows-authenticated-control-and-tk:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRIPLE: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Exact original signed Daymark resource-only fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: daymark
+      - name: Exact original signed Settings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: settings
+      - name: Unchanged product routes and locked Windows Release worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test -z "$(git diff --name-only "$BASE" HEAD -- runtime_frontend src/main.rs src/portable_input_worker.rs src/portable_dex_link.rs src/portable_nested_v1.rs)"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir proof
+          cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime 2>&1 | tee proof/worker-build.txt
+      - name: Golden decoder and actual withdrawn Tk callback-to-guest bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B tests/owned_nested_tk/probe.py --self-test 2>&1 | tee proof/python-codec.txt
+          python -B scripts/check-wave64-owned-tk-bridge.py --runtime . --apk daymark/daymark.apk --out proof
+      - name: Original signed Settings legacy Back, stale and cold
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        shell: bash
+        run: |
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk settings/settings-summary.apk --out proof/settings.json
+      - name: Full Windows Release library
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib 2>&1 | tee proof/full-release.txt
+      - name: Preserve sanitized receipts only
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave64-windows-withdrawn-tk-test-bridge
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-portable-codec-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TRIPLE: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Separate portable Rust/Python codec agreement and locked Release library
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir proof
+          python -B tests/owned_nested_tk/probe.py --self-test 2>&1 | tee proof/python-codec.txt
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib nested_v1_ 2>&1 | tee proof/rust-codec.txt
+          grep -F 'test result: ok. 2 passed; 0 failed' proof/rust-codec.txt
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib 2>&1 | tee proof/full-release.txt
+      - name: Preserve portable non-Tk evidence separately
+        if: ${{ always() && hashFiles('proof/python-codec.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave64-linux-independent-codec-and-release
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

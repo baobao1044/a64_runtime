@@ -4,7 +4,7 @@ use crate::{
     apk, apk_v2_digest,
     classpath::DexSet,
     manifest,
-    portable_dex_vm::{DispatchKind, MethodName, PortableProgram, PortableRun},
+    portable_dex_vm::{DispatchKind, MethodName, PortableError, PortableNestedInputSession, PortableProgram, PortableRun},
     verified_splits,
 };
 
@@ -129,12 +129,54 @@ pub fn render_manifest_text(
     })
 }
 
+/// Opt-in, in-memory-only host component for the same exact owned APK.
+/// The existing signature, byte pin, manifest and linked launcher checks
+/// remain in force. Callers cannot supply a separate guest program or table.
+pub struct VerifiedNestedActivity<'archive> {
+    archive: &'archive [u8],
+    prepared: VerifiedActivity<'archive>,
+}
+
+impl<'archive> VerifiedNestedActivity<'archive> {
+    pub fn prepare(owned_apk: &'archive [u8], expected_sha256: &[u8; 32]) -> Result<Self, String> {
+        let prepared = prepare_verified_activity(owned_apk, expected_sha256)?;
+        Ok(Self { archive: owned_apk, prepared })
+    }
+
+    /// Start an independent nested scene without activating a wire protocol.
+    pub fn start(&self, boot_fuel: u64) -> Result<PortableNestedInputSession<'_>, PortableError> {
+        self.prepared.program.start_verified_nested_input(
+            &self.prepared.class, self.prepared.resources, boot_fuel, self.archive,
+        )
+    }
+}
+
+/// Candidate direct Activity descriptors from the already verified and byte-pinned
+/// manifest. The VM still checks the linked class and Activity ancestry.
+pub(crate) struct VerifiedActivityDestinations {
+    descriptors: Vec<String>,
+}
+
+impl VerifiedActivityDestinations {
+    pub(crate) fn permits(&self, descriptor: &str) -> bool {
+        self.descriptors.iter().any(|candidate| candidate == descriptor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(descriptors: &[&str]) -> Self {
+        Self {
+            descriptors: descriptors.iter().map(|descriptor| (*descriptor).to_owned()).collect(),
+        }
+    }
+}
+
 pub(crate) struct VerifiedActivity<'a> {
     pub class: String,
     pub launcher_unit: u32,
     pub dex_units: usize,
     pub program: PortableProgram,
     pub resources: Option<&'a [u8]>,
+    pub(crate) destinations: VerifiedActivityDestinations,
 }
 
 /// Shared signed manifest/canonical DEX/table preparation for snapshot and
@@ -166,12 +208,17 @@ pub(crate) fn prepare_verified_activity<'a>(
         .ok_or("manifest launcher has no unique owned DEX definition")?;
     let resources = apk::read_optional_resource_table(archive)
         .map_err(|e| format!("portable text resources: {e:?}"))?;
+    // Extra destination metadata is fail-closed without changing legacy boot.
+    let destinations = VerifiedActivityDestinations {
+        descriptors: manifest::direct_activity_destinations(&xml).unwrap_or_default(),
+    };
     Ok(VerifiedActivity {
         class,
         launcher_unit,
         dex_units: members.len(),
         program,
         resources,
+        destinations,
     })
 }
 
@@ -269,6 +316,7 @@ pub fn evidence(run: &PortableRun) -> String {
             DispatchKind::Constructor => "constructor",
             DispatchKind::Virtual => "virtual",
             DispatchKind::Static => "static",
+            DispatchKind::PrivateDirect => "private-direct",
         };
         writeln!(
             &mut out,
@@ -291,6 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn same_signed_manifest_launch_runs_when_owned_dex_units_swap() {
         let a = run_owned_multidex_lifecycle(DEX_PRIMARY, 1024).unwrap();
         let b = run_owned_multidex_lifecycle(DEX_SECONDARY, 1024).unwrap();
@@ -320,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn multidef_and_integrity_errors_do_not_produce_a_lifecycle_result() {
         let bad = run_owned_multidex_lifecycle(DEX_DUPLICATE, 1024)
             .err()
@@ -343,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn typed_fields_keep_inherited_slots_and_two_live_objects_separate() {
         for n in [-5i32, 0, 7, i32::MAX, i32::MIN] {
             let result = run_owned(FIELD_ALPHA, Task::Fields, n, 1024).unwrap();
@@ -351,6 +402,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "built-in owned fixture byte pin requires Windows CNG")]
     fn real_signed_manifest_launcher_runs_and_report_reads_same_owned_receiver() {
         let result = run_owned_lifecycle(FIELD_ACTIVITY, 1024).unwrap();
         assert_eq!(result.value, 21);
@@ -364,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "built-in owned fixture byte pin requires Windows CNG")]
     fn lifecycle_launcher_is_validated_after_signature_and_caller_pin() {
         let unsigned = include_bytes!("../fixtures/portable_fields/portable-fields-activity.apk");
         let err = run_owned_lifecycle(unsigned, 1024).unwrap_err();
@@ -376,6 +429,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn independent_owned_packages_show_virtual_override_inheritance_and_integer_flow() {
         for (apk, x, want, declared, actual, receiver) in [
             (
@@ -412,6 +466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn unsupported_external_call_and_low_fuel_do_not_complete() {
         let bad = run_owned(ALPHA, Task::UnsupportedControl, -35, 1024).unwrap_err();
         assert!(
@@ -437,5 +492,17 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_signed_dex_launch_fails_closed_without_cng() {
+        let worker = run_owned(ALPHA, Task::Run, 5, 1024).unwrap_err();
+        assert!(
+            worker.starts_with("signature verification:") && worker.contains("UnsupportedPlatform"),
+            "{worker}"
+        );
+        let built_in = run_owned_lifecycle(FIELD_ACTIVITY, 1024).unwrap_err();
+        assert_eq!(built_in, "built-in lifecycle byte pin: UnsupportedHost");
     }
 }

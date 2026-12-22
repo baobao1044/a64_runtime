@@ -1,0 +1,46 @@
+name: Owned AArch64 glTexParameterf mixed ABI
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-29
+
+permissions:
+  contents: read
+
+jobs:
+  owned-tex-parameter-f:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            proof: windows-native
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            proof: linux-reference
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install pinned host Rust toolchain
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Execute owned mixed ABI and prior software proofs
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_egl_tex_parameter_f/probe.py --triple "$TRIPLE" --verify-commit --out mix-proof/observations.json
+      - name: Preserve sanitized state, lowering and CPU counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owned-tex-parameter-f-${{ matrix.proof }}
+          path: mix-proof/observations.json
+          retention-days: 30
+          if-no-files-found: error

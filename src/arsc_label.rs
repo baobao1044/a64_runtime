@@ -341,12 +341,12 @@ fn utf16_length(data: &[u8], pos: &mut usize) -> R<usize> {
 /// default config. Follows bounded `TYPE_REFERENCE` aliases up to `MAX_REF_DEPTH`.
 /// The returned contents are not an APK authentication or an app launch.
 pub fn resolve_string(table: &[u8], resource_id: u32) -> R<String> {
-    resolve_entry(table, resource_id, "string")
+    resolve_text_entry(table, resource_id, "string")
 }
 
 /// Resolve an exact layout resource ID to a validated `res/.../*.xml` path.
 pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
-    let s = resolve_entry(table, resource_id, "layout")?;
+    let s = resolve_text_entry(table, resource_id, "layout")?;
     if s.is_empty()
         || s.len() > 256
         || !s.starts_with("res/")
@@ -359,7 +359,28 @@ pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
     Ok(s)
 }
 
-fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<String> {
+enum ResolvedEntry {
+    Text(String),
+    DeclaredId,
+}
+
+fn resolve_text_entry(table: &[u8], resource_id: u32, kind: &str) -> R<String> {
+    match resolve_entry(table, resource_id, kind)? {
+        ResolvedEntry::Text(text) => Ok(text),
+        ResolvedEntry::DeclaredId => Err(Unsupported("resource value is not TYPE_STRING")),
+    }
+}
+
+/// Require an exact ordinary compiled id resource in the same default
+/// package/table format already used by the portable resource readers.
+pub(crate) fn require_declared_view_id(table: &[u8], resource_id: u32) -> R<()> {
+    match resolve_entry(table, resource_id, "id")? {
+        ResolvedEntry::DeclaredId => Ok(()),
+        ResolvedEntry::Text(_) => Err(Unsupported("resource value is not a declared view ID")),
+    }
+}
+
+fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<ResolvedEntry> {
     if table.len() > MAX_TABLE {
         return Err(Limit("table byte count"));
     }
@@ -433,10 +454,10 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Strin
                 return Err(NotFound);
             }
             if types.get(usize::from(type_id) - 1)? != expected_type {
-                return Err(Unsupported(if expected_type == "string" {
-                    "requested resource type is not string"
-                } else {
-                    "requested resource type is not layout"
+                return Err(Unsupported(match expected_type {
+                    "string" => "requested resource type is not string",
+                    "id" => "requested resource type is not id",
+                    _ => "requested resource type is not layout",
                 }));
             }
             let mut spec = None;
@@ -508,10 +529,12 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Strin
             keys.count,
             global.count,
             candidate,
+            expected_type == "id",
         )?
         .ok_or(NotFound)?
         {
-            EntryVal::Str(index) => return global.get(index),
+            EntryVal::Str(index) => return global.get(index).map(ResolvedEntry::Text),
+            EntryVal::DeclaredId => return Ok(ResolvedEntry::DeclaredId),
             EntryVal::Ref(target) => {
                 if visited.contains(&target) {
                     return Err(Format("cyclic resource reference"));
@@ -530,6 +553,7 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Strin
 enum EntryVal {
     Str(usize),
     Ref(u32),
+    DeclaredId,
 }
 
 /// Validate every offset and record in the accepted dense type. Holes use
@@ -541,6 +565,7 @@ fn entry_value(
     key_count: usize,
     global_count: usize,
     wanted: Option<usize>,
+    declared_ids: bool,
 ) -> R<Option<EntryVal>> {
     let b = ty.bytes;
     if ty.header < 24 {
@@ -579,9 +604,11 @@ fn entry_value(
         }
         let record = at(data, off, 16)?;
         let flags = u16_at(record, 2)?;
-        // FLAG_PUBLIC is metadata only. Complex, weak and compact entries
-        // all lie outside the exact full-entry path.
-        if flags & !0x0002 != 0 {
+        // AAPT2 marks a generated ID placeholder FLAG_WEAK. Accept it only
+        // for this dedicated 16-byte boolean-zero ID marker, never for
+        // string/layout values or a different record representation.
+        let allowed_flags = if declared_ids { 0x0002 | 0x0004 } else { 0x0002 };
+        if flags & !allowed_flags != 0 {
             return Err(Unsupported("complex, compact, or other entry flags"));
         }
         if u16_at(record, 0)? != 8 || word(record, 4)? >= key_count {
@@ -589,6 +616,17 @@ fn entry_value(
         }
         if u16_at(record, 8)? != 8 || record[10] != 0 {
             return Err(Format("resource value header"));
+        }
+        if declared_ids {
+            // AAPT2's ordinary empty <item type="id"/> marker.
+            if record[11] != 0x12 || u32_at(record, 12)? != 0 {
+                return Err(Unsupported("resource value is not a declared view ID"));
+            }
+            offsets.push(off);
+            if wanted == Some(i) {
+                selected = Some(EntryVal::DeclaredId);
+            }
+            continue;
         }
         match record[11] {
             3 => {

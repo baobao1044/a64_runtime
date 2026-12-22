@@ -1,0 +1,76 @@
+name: Owned ARM64 direct dup Bionic relocation
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-54
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 9f43feb994c67527c2cf25fbdc85be54a8db6956
+  EXPECT_DUP: present
+
+jobs:
+  owned-direct-dup:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - name: Pin the public baseline and official Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate fetch --deepen 4 --no-tags origin "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'candidate=%s\nbase=%s\nrunner=%s\nexpect=%s\n' "$GITHUB_SHA" "$BASELINE" "$RUNNER_OS" "$EXPECT_DUP"
+            rustc "+1.100.1-$TRIPLE" -Vv
+          } | tee proof/provenance.txt
+      - name: Real named dup relocation from one owned compiled ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_owned_dup/probe.py --baseline baseline \
+            --triple "$TRIPLE" --expect "$EXPECT_DUP" --out proof/owned-direct-dup.json | tee proof/owned-direct-dup.txt
+      - name: Full Release library regressions on the scoped candidate
+        if: ${{ env.EXPECT_DUP == 'present' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd candidate
+            cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib
+          ) 2>&1 | tee proof/release-controls.txt
+      - name: Preserve exact per-platform results
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave54-owned-direct-dup-${{ matrix.label }}
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30

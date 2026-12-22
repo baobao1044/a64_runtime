@@ -1,0 +1,83 @@
+name: Owned AArch64 sinf S0 argument and return
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-42
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 855f1635e6dfe4f0f1d2b6f3bde434d68b85e232
+
+jobs:
+  owned-elf:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 17
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - name: Pin compiler and verify exact public baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate fetch --deepen 2 --no-tags origin "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE" HEAD
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'candidate=%s\nbaseline=%s\nrunner=%s\n' "$GITHUB_SHA" "$BASELINE" "$RUNNER_OS"
+            rustc "+1.100.1-$TRIPLE" -Vv
+          } | tee proof/provenance.txt
+      - name: Run the same compiled AArch64 PLT caller before and after
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_libm_sinf/probe.py --baseline baseline \
+            --triple "$TRIPLE" --out proof/same-elf.json | tee proof/same-elf.txt
+          test -z "$(git -C baseline status --porcelain --untracked-files=no)"
+          test -z "$(git -C candidate status --porcelain --untracked-files=no)"
+      - name: Preserve existing owned GLES and legacy graphics regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_egl_tex_parameter_f/probe.py \
+            --triple "$TRIPLE" --out proof/existing-gles.json | tee proof/existing-gles.txt
+      - name: Check the full Release library
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate; cargo "+1.100.1-$TRIPLE" test --release --offline --locked --lib \
+            -- --test-threads=2 --color never) 2>&1 | tee proof/release.txt
+      - name: Preserve owned ABI proofs and test results
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave42-compare-owned-sinf-${{ matrix.label }}
+          path: |
+            proof/*.txt
+            proof/*.json
+          if-no-files-found: error
+          retention-days: 30

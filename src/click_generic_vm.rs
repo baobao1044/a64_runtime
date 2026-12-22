@@ -937,6 +937,45 @@ mod tests {
     }
 
     #[test]
+    fn owned_dex_and_jni_preserve_signed_int_bits_across_the_boundary() {
+        use crate::signed_click_arg_jni::call_owned_argument;
+
+        const CONSUMER: &[u8] = include_bytes!("../fixtures/signed_jni_plt/libconsumer.so");
+        const PROVIDER: &[u8] = include_bytes!("../fixtures/signed_click_arg_jni/libprovider.so");
+
+        let refs = find_click_arg_jni_references(ARG_JNI).unwrap();
+        let program = ClickArgJniProgram::verify(&refs).unwrap();
+        for (seed, actual_arg, label) in [
+            (0, 1, "8"),
+            (-9, -8, "-1"),
+            (i32::MAX - 1, i32::MAX, "-2147483642"),
+            (i32::MAX, i32::MIN, "-2147483641"),
+        ] {
+            let (mut state, _) = program.start(9).unwrap();
+            state.count = seed;
+            let (before, view) = (state, state.registered_view());
+            let invoke = |argument, fuel| {
+                assert_eq!(argument, actual_arg);
+                call_owned_argument(CONSUMER, PROVIDER, argument, fuel)
+            };
+            assert_eq!(
+                program.on_click(&mut state, view, 25, invoke),
+                Err(ClickJniError::Vm(ClickError::Budget {
+                    stage: Stage::OnClick,
+                    pc: 22
+                }))
+            );
+            assert_eq!(state, before);
+            assert_eq!(
+                program.on_click(&mut state, view, 26, invoke),
+                Ok((label.into(), 26))
+            );
+            assert_eq!(state.count, actual_arg);
+            assert_eq!(state.label(), label);
+        }
+    }
+
+    #[test]
     fn arg_jni_rejects_equal_literal_without_count_field_provenance() {
         let mut refs = find_click_arg_jni_references(ARG_JNI).unwrap();
         // Keep the real iget/add/iput but pass literal v0=1, which has the same

@@ -1,0 +1,184 @@
+name: Integrated Wave 32 Release and owned regressions
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-32
+
+permissions:
+  contents: read
+
+jobs:
+  paired-release-library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: wave32
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d0ff443aca5dd0dfb3db957442b21a4983b87ed4
+          path: wave31
+          persist-credentials: false
+      - name: Install pinned host toolchain
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Compare actual full Release test identities and counts
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B wave32/scripts/check-wave32-integration.py --candidate wave32 --baseline wave31 --triple "$TRIPLE" --out integrated-proof/library.json
+      - name: Preserve sanitized paired Release results
+        if: ${{ always() && hashFiles('integrated-proof/library.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave32-release-${{ matrix.label }}
+          path: integrated-proof/library.json
+          if-no-files-found: error
+          retention-days: 30
+
+  owned-tls-and-software-graphics:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Verify exact integrated source and install pinned host toolchain
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          python -B scripts/check-wave32-integration.py --candidate . --out integrated-proof/source.json
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Execute the existing owned pthread TLS proofs
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_pthread_tls/probe.py --triple "$TRIPLE" --out integrated-proof/pthread-tls.json
+      - name: Execute same-ELF texture, mixed ABI, ClearColor and pbuffer proofs
+        if: ${{ success() || (failure() && hashFiles('integrated-proof/source.json') != '') }}
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_egl_tex_redefine/probe.py --triple "$TRIPLE" --out integrated-proof/software-graphics.json
+      - name: Preserve sanitized owned-runtime observations
+        if: ${{ always() && hashFiles('integrated-proof/source.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave32-owned-tls-gles-${{ matrix.label }}
+          path: integrated-proof/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+  original-settings-frontend:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Verify exact integrated source
+        shell: pwsh
+        run: python -B scripts/check-wave32-integration.py --candidate . --out integrated-proof/source.json
+      - name: Retrieve the original signed Settings APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-settings
+      - name: Build exact Release runtime and check frontend transports
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test portable_input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B runtime_frontend/test_portable_input.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Drive original Settings, Back, stale widgets and cold reset
+        shell: pwsh
+        run: |
+          $runtime = (Resolve-Path target/release/a64_runtime.exe).Path
+          $apk = (Resolve-Path pinned-settings/settings-summary.apk).Path
+          $pin = '0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9'
+          $manifest = (Get-Content -LiteralPath pinned-settings/SHA256SUMS -Raw).Trim()
+          $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant()
+          if ((Get-Item -LiteralPath $apk).Length -ne 10359 -or $manifest -cne "$pin  settings-summary.apk" -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Original Settings artifact bytes do not match.'
+          }
+          python -B -m runtime_frontend.probe_settings_input --runtime $runtime --apk $apk --out integrated-proof/adapter.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B runtime_frontend/smoke_settings_input_widgets.py --apk $apk --out integrated-proof/withdrawn-tk.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -cne $exeHash -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Runtime or original APK bytes changed during frontend tests.'
+          }
+          $adapter = Get-Content -LiteralPath integrated-proof/adapter.json -Raw
+          $tk = Get-Content -LiteralPath integrated-proof/withdrawn-tk.json -Raw
+          Write-Output $adapter
+          Write-Output $tk
+          if (($adapter | ConvertFrom-Json).status -cne 'PASS' -or ($tk | ConvertFrom-Json).outcome -cne 'passed') {
+            throw 'Adapter or withdrawn Tk smoke did not complete.'
+          }
+          [ordered]@{
+            runtime_commit = $env:GITHUB_SHA
+            runtime_exe_sha256 = $exeHash
+            apk_sha256 = $pin
+            apk_bytes = 10359
+            apk_artifact = 17462832469
+            apk_artifact_run = 50858470631
+            adapter_verified = $true
+            withdrawn_tk_verified = $true
+            visible_gui_verified = $false
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath integrated-proof/settings-provenance.json -Encoding utf8
+      - name: Preserve sanitized frontend results
+        if: ${{ always() && hashFiles('integrated-proof/source.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave32-original-settings-frontend
+          path: integrated-proof/*.json
+          if-no-files-found: error
+          retention-days: 30

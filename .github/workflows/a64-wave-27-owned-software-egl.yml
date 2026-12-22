@@ -1,0 +1,47 @@
+name: Owned AArch64 software EGL pbuffer
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-27
+
+permissions:
+  contents: read
+
+jobs:
+  owned-egl-software:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            proof: windows-native
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            proof: linux-reference
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Install pinned host compiler
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Run the owned AArch64 software pixels and scoped legacy controls
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_egl_pbuffer/probe.py --triple "$TRIPLE" --verify-commit --out software-proof/observations.json
+      - name: Preserve sanitized pixels and backend counters
+        if: ${{ always() && hashFiles('software-proof/observations.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owned-egl-software-${{ matrix.proof }}
+          path: software-proof/observations.json
+          retention-days: 30
+          if-no-files-found: error

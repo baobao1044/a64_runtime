@@ -1,4 +1,6 @@
 """Launch with: py -3 runtime_frontend/window.py"""
+import argparse
+from pathlib import Path
 import queue
 import threading
 import tkinter as tk
@@ -9,8 +11,9 @@ from portable_input_panel import INPUT_APK, PortableInputPanel
 
 
 class Window(PortableInputPanel):
-    def __init__(self, root):
+    def __init__(self, root, settings_apk=None):
         self.root = root
+        self.settings_apk = Path(settings_apk).absolute() if settings_apk is not None else None
         root.title("A64 Runtime | Bảng điều khiển")
         root.geometry("780x580")
         root.minsize(620, 520)
@@ -29,6 +32,8 @@ class Window(PortableInputPanel):
             "Nhãn A": LABELS[0], "Nhãn B": LABELS[1],
             **{f"JNI · {p.stem}": p for p in DEMOS},
         }
+        if self.settings_apk is not None:
+            self.files["Settings / Summary"] = self.settings_apk
         self.choice = tk.StringVar(value="Nhãn A")
         self.path = tk.StringVar()
         self.heading = tk.StringVar()
@@ -93,7 +98,7 @@ class Window(PortableInputPanel):
     def select(self, path):
         if self.worker or self.input_ctrl is not None or self.closing:
             return
-        self.guest_button.grid_remove()
+        self.clear_input_widgets()
         self.result_label.grid()
         self.selected = path
         self.path.set(str(path))
@@ -104,14 +109,15 @@ class Window(PortableInputPanel):
                 if path in DEMOS else "Đọc nhãn chỉ phân tích tài nguyên; không cài hoặc chạy APK.")
         if path == INPUT_APK:
             hint = "Chọn Mở phiên để chạy APK mẫu đã ký. Khi nút xuất hiện, bấm trực tiếp lên chữ của ứng dụng."
+        if path == self.settings_apk:
+            hint = "Chọn Mở phiên để xác minh và chạy APK Settings / Summary đã cấu hình."
         self.state.set(hint)
         self.controls(False)
 
     def pick(self):
         name = filedialog.askopenfilename(parent=self.root, title="Chọn APK để kiểm tra", initialdir=ROOT / "fixtures", filetypes=[("Android package", "*.apk")])
         if name:
-            from pathlib import Path
-            p = Path(name)
+            p = Path(name).absolute()
             self.choice.set(next((k for k, v in self.files.items() if v == p), "Tệp đã chọn"))
             self.select(p)
 
@@ -184,6 +190,9 @@ class Window(PortableInputPanel):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--settings-apk", type=Path, help="Path to the original pinned Settings / Summary APK")
+    args = parser.parse_args()
     app = tk.Tk()
-    Window(app)
+    Window(app, settings_apk=args.settings_apk)
     app.mainloop()

@@ -68,3 +68,41 @@ Mở `py -3 -B runtime_frontend/window.py`, chọn **APK tương tác** rồi **
 Chỉ mẫu đã ký và có mã SHA-256 được ghim trong dự án mới được mở ở chế độ này. Chữ hiển thị được đọc từ các nút văn bản UTF-8 trong SVG do runtime trả về; Tk không mở trình duyệt hay thực thi mã SVG. Đây là giao diện Windows cho VM mô hình, không phải Android OS, không mở Roblox hoặc Chrome Android. Không gọi mạng.
 
 Kiểm parser, timeout và thu hồi tiến trình (không GUI): `py -3 -B runtime_frontend/test_portable_input.py -v`. Với binary đã đóng băng, `py -3 -B runtime_frontend/smoke_portable_input_widgets.py <sha256-release>` kiểm tương tác trên một cửa sổ Tk ẩn và đóng cả hai phiên thử, không chiếm chuột.
+
+## Settings / Summary trong cùng cửa sổ
+
+Dùng APK Settings / Summary gốc từ
+[artifact đã ghim](https://github.com/baobao1044/a64_runtime/actions/runs/50858470631/artifacts/17462832469)
+với bản runtime có lệnh nhập của Wave 16. Chỉ định tệp đã giải nén rõ ràng:
+
+    py -3 -B runtime_frontend/window.py --settings-apk C:\path\to\settings-summary.apk
+
+Chọn **Settings / Summary** rồi **Mở phiên**. Cửa sổ chỉ cho phép tệp Settings
+có đúng kích thước và SHA-256 gốc; worker vẫn tự xác minh chữ ký và byte pin.
+Trình chọn tệp tùy ý vẫn không mở thêm APK để thực thi. Nút **Increment** và
+**Show summary** theo đúng các hàng phản hồi hiện tại. **Back** chỉ xuất hiện
+khi worker đã chuyển sang màn hình đích có thể quay lại. Nút của khung cũ
+không gửi lệnh; khi từ chối lệnh, các hàng đã xác nhận vẫn được giữ nguyên.
+
+Wave 18 tách kiểm thử adapter không GUI, thử adapter với worker Windows và
+APK gốc, và thử callback Tk trong cửa sổ ẩn nếu Tk khả dụng. Cửa sổ ẩn không
+chứng minh hiển thị thực trên desktop. Không mở SVG trong trình duyệt,
+không ảnh chụp màn hình, không chạy trên thiết bị Android.
+
+## Daymark: standalone static nested preview
+
+The optional label-only Tk viewer accepts the exact
+[Wave 60 inert SVG](https://github.com/baobao1044/a64_runtime/actions/runs/51001080376/artifacts/17523225522)
+(`new/daymark-controlled-inert.svg` inside the download). From the repo root,
+using a Python installation that has Tk:
+
+```powershell
+py -3 -B -m runtime_frontend.nested_preview --daymark-svg "C:\path with spaces\daymark-controlled-inert.svg"
+```
+
+This explicit `static-v1` path reads that fixed byte pin, decodes a small
+whitelisted hierarchy, and creates Tk labels and frames. It does not open
+or execute SVG, start an input worker, or add a mode to the old interactive
+window. Early and Late are siblings in a horizontal group, not interactive
+buttons. This is a host preview of the controlled signed model, **not**
+Daymark boot, an Android layout compositor, or live guest input.

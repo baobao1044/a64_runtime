@@ -289,6 +289,11 @@ impl GuestMemory {
         Ok(first)
     }
 
+    /// Preflight an output span before an operation maps temporary guest memory.
+    pub(crate) fn ensure_writable(&self, addr: u64, len: usize) -> Result<(), MemError> {
+        self.check(addr, len, Access::Write).map(|_| ())
+    }
+
     fn copy_out(&self, addr: u64, out: &mut [u8], access: Access) -> Result<(), MemError> {
         let mut i = self.check(addr, out.len(), access)?;
         let mut cursor = addr;

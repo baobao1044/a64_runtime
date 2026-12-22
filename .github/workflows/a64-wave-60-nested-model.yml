@@ -1,0 +1,124 @@
+name: Signed nested View model and inert SVG
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-60
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PIN: a704dcbb8d060a23ff6eb26ff6f61ff74ada8c1ae22595a28ad252228f82f8fc
+  BYTES: '12317'
+
+jobs:
+  exact-original-windows:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 28
+    env:
+      TRIPLE: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f396fb8607ba4760e6268fd5e78de1ce71a606f6
+          fetch-depth: 2
+          path: old
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: daymark
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: settings
+      - name: Previous audited component refuses the exact same authenticated XML
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C old rev-parse HEAD)" = f396fb8607ba4760e6268fd5e78de1ce71a606f6
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          python -B old/fixtures/daymark/probe.py component --runtime old --apk daymark/daymark.apk \
+            --pin "$PIN" --size "$BYTES" --triple "$TRIPLE" --out proof/old/daymark.json
+      - name: Candidate real controlled attach and standalone inert SVG
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p proof/new
+          (cd candidate && cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime) 2>&1 | tee proof/new/build.txt
+          python -B candidate/scripts/check-wave60-daymark-nested.py --runtime candidate --apk daymark/daymark.apk \
+            --triple "$TRIPLE" --out proof/new
+      - name: Original signed Settings through the unchanged interactive protocol
+        if: ${{ always() && hashFiles('proof/new/build.txt') != '' }}
+        shell: bash
+        working-directory: candidate
+        run: |
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk ../settings/settings-summary.apk --out ../proof/new/settings.json
+      - name: Focused inert renderer test and full Windows Release library
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib static_nested_layout_preview_is_bounded_noninteractive_and_escaped) 2>&1 | tee proof/new/static-renderer-unit.txt
+          grep -F 'test result: ok. 1 passed; 0 failed' proof/new/static-renderer-unit.txt
+          (cd candidate && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib) 2>&1 | tee proof/new/full-release.txt
+      - name: Preserve bounded evidence, no worker binary or fresh APK
+        if: ${{ always() && hashFiles('proof/old/component-test.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave60-exact-daymark-windows-and-inert-svg
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-metadata-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TRIPLE: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: daymark
+      - name: Portable metadata/model and full locked Release library, no signed execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          python -B scripts/check-wave60-daymark-nested.py --runtime . --apk daymark/daymark.apk \
+            --triple "$TRIPLE" --out proof
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib 2>&1 | tee proof/full-release.txt
+      - name: Preserve Linux evidence separately
+        if: ${{ always() && hashFiles('proof/component.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave60-exact-daymark-linux-metadata-model
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

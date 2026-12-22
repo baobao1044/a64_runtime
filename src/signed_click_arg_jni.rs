@@ -108,24 +108,9 @@ impl<'a> SignedClickArgJni<'a> {
                         if observed.is_some() {
                             return Err("more than one native argument in click".into());
                         }
-                        let native_budget = nested
-                            .checked_sub(dex::CLICK_ARG_JNI_DEX_STEPS)
-                            .ok_or("nested DEX fuel exhausted")?;
-                        let run = function_import_exec::run_jni_argument_import(
-                            consumer,
-                            CONSUMER_BASE,
-                            provider,
-                            PROVIDER_BASE,
-                            argument,
-                            native_budget,
-                        )
-                        .map_err(|e| format!("guest JNI PLT argument: {e:?}"))?;
-                        let steps = run
-                            .guest_steps
-                            .checked_add(dex::CLICK_ARG_JNI_DEX_STEPS)
-                            .ok_or("native fuel overflow")?;
+                        let result = call_owned_argument(consumer, provider, argument, nested)?;
                         observed = Some(argument);
-                        Ok((run.value as i32, steps))
+                        Ok(result)
                     })
                     .map_err(|e| format!("click JNI argument: {e:?}"))?;
                 if observed.is_none() {
@@ -140,4 +125,32 @@ impl<'a> SignedClickArgJni<'a> {
         }
         Ok(outcome)
     }
+}
+
+// Shared by the signed launcher and the portable boundary regression. Package
+// admission remains in launch; this only executes the exact owned JNI profile.
+pub(crate) fn call_owned_argument(
+    consumer: &[u8],
+    provider: &[u8],
+    argument: i32,
+    nested: u64,
+) -> Result<(i32, u64), String> {
+    let native_budget = nested
+        .checked_sub(dex::CLICK_ARG_JNI_DEX_STEPS)
+        .ok_or("nested DEX fuel exhausted")?;
+    let run = function_import_exec::run_jni_argument_import(
+        consumer,
+        CONSUMER_BASE,
+        provider,
+        PROVIDER_BASE,
+        argument,
+        native_budget,
+    )
+    .map_err(|e| format!("guest JNI PLT argument: {e:?}"))?;
+    let steps = run
+        .guest_steps
+        .checked_add(dex::CLICK_ARG_JNI_DEX_STEPS)
+        .ok_or("native fuel overflow")?;
+    // JNI jint and the guest W0 return share the same 32 bits.
+    Ok((i32::from_ne_bytes(run.value.to_ne_bytes()), steps))
 }

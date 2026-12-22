@@ -187,6 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn signed_guest_lifecycle_and_button_frame_are_one_app() {
         let mut output = Vec::new();
         serve(
@@ -229,6 +230,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn no_arbitrary_host_widget_target_or_unexpected_sequence() {
         for packet in ["CLICK 1 pointer-id\n", "CLICK 2\n", "STATE +1\n"] {
             let mut out = Vec::new();
@@ -237,5 +239,14 @@ mod tests {
             assert_eq!(contents.lines().count(), 2);
             assert!(!contents.contains("UITRACE "));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_signed_binder_ui_stays_closed_without_cng() {
+        let mut out = Vec::new();
+        let err = serve(FIXTURE, &b"QUIT\n"[..], &mut out).unwrap_err();
+        assert!(err.starts_with("signature verification:") && err.contains("UnsupportedPlatform"), "{err}");
+        assert!(out.is_empty());
     }
 }

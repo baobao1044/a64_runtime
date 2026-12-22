@@ -1,0 +1,75 @@
+name: Owned same-ELF precise FP pipeline modes
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-73
+
+permissions:
+  contents: read
+
+env:
+  BASE: b3b5ccc9bae5687c8ff697095f83811ae1124c70
+
+jobs:
+  original-owned-elf:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE }}
+          path: baseline
+          persist-credentials: false
+      - name: Pin exact public runtime and official Release toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = "$BASE"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir proof
+          rustc "+1.100.1-$TRIPLE" -Vv | tee proof/host-toolchain.txt
+      - name: One pinned ARM64 math-to-pixel ELF before and after explicit composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B driver/fixtures/arm_fp_composition/probe.py --baseline baseline \
+            --triple "$TRIPLE" --out proof --compare-current | tee proof/run.txt
+          test -z "$(git -C baseline status --porcelain --untracked-files=no)"
+      - name: Existing software GLES FP and legacy pixel regression
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B driver/fixtures/arm_egl_clear_color/probe.py --triple "$TRIPLE" \
+            --out proof/existing-gles.json | tee proof/existing-gles.txt
+      - name: Locked full Release library
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd driver && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib) 2>&1 | tee proof/full-release.txt
+      - name: Preserve only the owned ABI and regression receipts
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave73-owned-fp-composition-${{ matrix.label }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

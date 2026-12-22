@@ -361,3 +361,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "../fixtures/arm_tls_contexts/owned_tls_contexts.rs"]
+mod owned_tls_contexts;

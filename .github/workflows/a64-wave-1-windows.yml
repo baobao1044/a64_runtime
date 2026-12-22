@@ -1,0 +1,34 @@
+name: Owned Windows Release gate
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-1
+
+permissions:
+  contents: read
+
+jobs:
+  owned-fixtures:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install and report the Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+      - name: Verify owned fixtures (Release)
+        run: cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test apk_exec_probe --test apk_label_resource --test guest_dbt --test signed_click_arg_jni --test portable_input
+      - name: Verify the owned inherited Application lifecycle fixture
+        run: cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test stage1b_dex_runtime application_lifecycle_precedes_activity_in_probe_cli -- --exact
+      - name: Verify static labels through the Release executable
+        run: |
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/check-runtime-targets.ps1

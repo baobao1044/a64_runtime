@@ -10,16 +10,16 @@ use crate::elf_dynlink::{self, DlTable, DynlinkError, LinkedImage};
 use crate::guest_arena::{ArenaError, GuestArena, MAX_ALLOC_BYTES};
 use crate::guest_c_abi::{self, GuestCAbiError, MAX_MEMCPY_BYTES};
 use crate::guest_cpu::{CpuState, PcError, Reg, Reg31Role, Width};
-use crate::guest_dbt::{DbtEngine, DbtStop};
+use crate::guest_dbt::{DbtEngine, DbtStop, VecRegs};
 use crate::guest_gles_bridge::{
     BlendFactor, BufferTarget, CullMode, DepthFunc, DrawMode, EGL_HEIGHT, EGL_WIDTH, EglCommand,
-    EglCommandResult, FramebufferAttachment, FramebufferTarget, GlesCap, GlesCommand,
+    EglCommandResult, FramebufferAttachment, FramebufferTarget, GL_INVALID_ENUM, GlesCap, GlesCommand,
     GlesCommandResult, GlesStringName, GuestGlesContext, IndexType, RenderbufferFormat, ShaderKind,
-    StencilFunc, StencilOp, TextureFilter, TextureParams, TextureWrap,
+    RenderBackendKind, StencilFunc, StencilOp, TextureFilter, TextureParams, TextureWrap,
 };
 use crate::guest_machine::MachineError;
 use crate::guest_mem::{GuestMemory, MemError, Perms};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -297,7 +297,7 @@ const MAX_MEMSET_BYTES: usize = 4096;
 const MAX_JSTRINGS: usize = 256;
 const MAX_MUTEXES: usize = 256;
 const MAX_CONDS: usize = 256;
-const MAX_TLS_KEYS: usize = 128;
+const MAX_TSD_KEYS: usize = 128;
 const MAX_REGISTER_NATIVES: usize = 64;
 const MAX_WRITE_BYTES: usize = 4096;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
@@ -326,6 +326,10 @@ const MAX_LOG_MSG_BYTES: usize = 1024;
 const MAX_ATEXIT_ENTRIES: usize = 64;
 const MAX_THREADS: usize = 8;
 const THREAD_STACK_BYTES: u64 = 4096;
+// Private guest VA, outside the guest mmap/brk windows. Only actual TLS
+// bytes are mapped, and completed children never recycle a numerical TP.
+const CHILD_TLS_BASE: u64 = MMAP_BASE + MMAP_SPAN;
+const CHILD_TLS_SPAN: u64 = 16 * 1024 * 1024;
 const MAX_QSORT_ITEMS: usize = 128;
 const MAX_QSORT_ELEM_BYTES: usize = 256;
 const MAX_RWLOCKS: usize = 256;
@@ -854,10 +858,12 @@ pub enum TrapId {
     Wcrtomb = 490,
     Wcsnrtombs = 491,
     Strftime = 492,
+    GlUniform1f = 493,
+    Dup = 494,
 }
 
 impl TrapId {
-    const ALL: [Self; 492] = [
+    const ALL: [Self; 494] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1350,6 +1356,8 @@ impl TrapId {
         Self::Wcrtomb,
         Self::Wcsnrtombs,
         Self::Strftime,
+        Self::GlUniform1f,
+        Self::Dup,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -1846,6 +1854,8 @@ impl TrapId {
             490 => Some(Self::Wcrtomb),
             491 => Some(Self::Wcsnrtombs),
             492 => Some(Self::Strftime),
+            493 => Some(Self::GlUniform1f),
+            494 => Some(Self::Dup),
             _ => None,
         }
     }
@@ -2055,6 +2065,12 @@ struct AtExitEntry {
     func_va: u64,
     arg: u64,
     dso_handle: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildTls {
+    tp: u64,
+    len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2324,13 +2340,29 @@ fn days_from_civil(year: i64, month0: i64, mday: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlesFloatAbi {
+    Legacy,
+    ClearColor,
+    ClearColorAndTexParameterF,
+}
+
 pub struct BionicJniBridge {
     arena: GuestArena,
     engine: DbtEngine,
+    gles_float_abi: GlesFloatAbi,
+    sinf_aapcs64: bool,
+    fmodf_aapcs64: bool,
+    uniform_1f_aapcs64: bool,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
     tp: Option<u64>,
+    tls_template: Option<elf_dynlink::LinkedTlsTemplate>,
+    child_tls_cursor: u64,
+    running_children: usize,
+    #[cfg(test)]
+    dbt_test_steps: (u64, u64, u64), // retired, native entries, interpreter
     jstrings: BTreeMap<u64, String>,
     next_jstring: u64,
     utf_pins: Vec<(u64, u64)>,
@@ -2349,8 +2381,9 @@ pub struct BionicJniBridge {
     threads: BTreeMap<u64, ThreadRecord>,
     next_thread_id: u64,
     thread_name: String,
-    tls_keys: BTreeMap<u32, u64>,
-    tls_values: BTreeMap<u32, u64>,
+    tsd_keys: BTreeSet<u32>,
+    // Values belong to the current logical guest pthread, not to ELF PT_TLS.
+    tsd_values: BTreeMap<u32, u64>,
     next_tls_key: u32,
     pid: u64,
     tid: u64,
@@ -2403,6 +2436,7 @@ pub struct BionicJniBridge {
     gl_next_id: u32,
     gl_buf_map: BTreeMap<u32, u32>,
     gl_tex_map: BTreeMap<u32, u32>,
+    gl_software_rgba8_base_textures: BTreeSet<u32>,
     gl_shader_src: BTreeMap<u32, (ShaderKind, Vec<u8>)>,
     gl_shader_map: BTreeMap<u32, u32>,
     gl_prog_attach: BTreeMap<u32, (Option<u32>, Option<u32>)>,
@@ -3306,6 +3340,7 @@ impl BionicJniBridge {
             ("sched_yield".to_owned(), TrapId::SchedYield.stub_addr()),
             ("open".to_owned(), TrapId::Open.stub_addr()),
             ("close".to_owned(), TrapId::Close.stub_addr()),
+            ("dup".to_owned(), TrapId::Dup.stub_addr()),
             ("read".to_owned(), TrapId::Read.stub_addr()),
             ("write".to_owned(), TrapId::Write.stub_addr()),
             ("lseek".to_owned(), TrapId::Lseek.stub_addr()),
@@ -4249,11 +4284,86 @@ impl BionicJniBridge {
         Self::from_linked(linked)
     }
 
+    /// Link owned DSOs with AAPCS64 S0..S3 arguments for `glClearColor` only.
+    ///
+    /// The caller explicitly selects this convention for the whole guest. All
+    /// other modeled trap signatures stay unchanged. `link` and `from_linked`
+    /// retain the legacy GPR bit convention and APK entry points do not opt in.
+    pub fn link_with_aapcs64_gl_clear_color(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColor;
+        Ok(bridge)
+    }
+
+    /// Link owned DSOs with AAPCS64 float arguments for `glClearColor` and
+    /// `glTexParameterf` only. The latter supports the existing modeled 2D
+    /// texture LOD pnames; the two integer arguments still come from W0/W1.
+    pub fn link_with_aapcs64_gl_clear_color_and_tex_parameter_f(
+        dsos: &[(&str, &[u8])],
+    ) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColorAndTexParameterF;
+        Ok(bridge)
+    }
+
+    /// Link an owned DSO with AAPCS64 S0 input and S0 result for `sinf` only.
+    ///
+    /// All other traps keep the legacy ABI. The default link path, other
+    /// opt-ins and APK entry points do not select this convention.
+    pub fn link_with_aapcs64_sinf(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.sinf_aapcs64 = true;
+        Ok(bridge)
+    }
+
+    /// Link owned DSOs with the ordinary AAPCS64 `fmodf` S0/S1 arguments
+    /// and S0 return, only for the already modeled `fmodf` import.
+    /// The default link path and the other exact ABI opt-ins stay unchanged.
+    pub fn link_with_aapcs64_fmodf(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.fmodf_aapcs64 = true;
+        Ok(bridge)
+    }
+
+    /// Link owned DSOs with the three existing exact AAPCS64 conventions
+    /// for `sinf`, `fmodf`, and `glClearColor` together.
+    ///
+    /// This does not change any other trap signatures or import visibility;
+    /// the default, individual opt-ins, and APK paths are unchanged.
+    pub fn link_with_aapcs64_sinf_fmodf_and_gl_clear_color(
+        dsos: &[(&str, &[u8])],
+    ) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.sinf_aapcs64 = true;
+        bridge.fmodf_aapcs64 = true;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColor;
+        Ok(bridge)
+    }
+
+    /// Link an owned DSO with the software glUniform1f PLT import only.
+    /// Uses signed W0 for the location and S0 for the float. This does not
+    /// expose the symbol to default link, runtime name lookup, or APK paths.
+    pub fn link_with_aapcs64_gl_uniform_1f(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut imports = Self::bionic_imports();
+        imports.insert("glUniform1f".into(), TrapId::GlUniform1f.stub_addr());
+        Self::from_linked_with_owned_uniform_1f(elf_dynlink::link_dsos(dsos, &imports)?, true)
+    }
+
     /// Construct a bridge from an already-linked `LinkedImage`.
-    pub fn from_linked(mut image: LinkedImage) -> Result<Self, BridgeError> {
+    pub fn from_linked(image: LinkedImage) -> Result<Self, BridgeError> {
+        Self::from_linked_with_owned_uniform_1f(image, false)
+    }
+
+    fn from_linked_with_owned_uniform_1f(
+        mut image: LinkedImage,
+        uniform_1f_aapcs64: bool,
+    ) -> Result<Self, BridgeError> {
         // 1. Map TRAP_PAGE (Perms::EXECUTE) with [BRK #trap_id; RET] stubs.
         let mut trap_code = vec![0u8; TRAP_PAGE_LEN];
         for id in TrapId::ALL {
+            if id == TrapId::GlUniform1f && !uniform_1f_aapcs64 {
+                continue;
+            }
             let off = id.slot_index() * 8;
             trap_code[off..off + 4].copy_from_slice(&encode_brk(id as u16).to_le_bytes());
             trap_code[off + 4..off + 8].copy_from_slice(&RET_X30.to_le_bytes());
@@ -4355,10 +4465,19 @@ impl BionicJniBridge {
         Ok(Self {
             arena,
             engine: DbtEngine::new(),
+            gles_float_abi: GlesFloatAbi::Legacy,
+            sinf_aapcs64: false,
+            fmodf_aapcs64: false,
+            uniform_1f_aapcs64,
             dsos: image.dsos,
             exports: image.exports,
             dl_table,
             tp: image.tp,
+            tls_template: image.tls_template,
+            child_tls_cursor: CHILD_TLS_BASE,
+            running_children: 0,
+            #[cfg(test)]
+            dbt_test_steps: (0, 0, 0),
             jstrings: BTreeMap::new(),
             next_jstring: JSTRING_HANDLE_BASE,
             utf_pins: Vec::new(),
@@ -4377,8 +4496,8 @@ impl BionicJniBridge {
             threads: BTreeMap::new(),
             next_thread_id: DEFAULT_TID + 1,
             thread_name: "main".to_owned(),
-            tls_keys: BTreeMap::new(),
-            tls_values: BTreeMap::new(),
+            tsd_keys: BTreeSet::new(),
+            tsd_values: BTreeMap::new(),
             next_tls_key: 1,
             pid: DEFAULT_PID,
             tid: DEFAULT_TID,
@@ -4463,6 +4582,7 @@ impl BionicJniBridge {
             gl_next_id: 1,
             gl_buf_map: BTreeMap::new(),
             gl_tex_map: BTreeMap::new(),
+            gl_software_rgba8_base_textures: BTreeSet::new(),
             gl_shader_src: BTreeMap::new(),
             gl_shader_map: BTreeMap::new(),
             gl_prog_attach: BTreeMap::new(),
@@ -4560,6 +4680,11 @@ impl BionicJniBridge {
     }
 
     pub fn set_pid_tid(&mut self, pid: u64, tid: u64) {
+        // This host helper resets the synthetic identity; it does not resume
+        // a previously retained pthread context.
+        if (self.pid, self.tid) != (pid, tid) {
+            self.tsd_values.clear();
+        }
         self.pid = pid;
         self.tid = tid;
     }
@@ -4941,6 +5066,53 @@ impl BionicJniBridge {
         Ok(())
     }
 
+    fn alloc_child_tls(&mut self) -> Result<Option<ChildTls>, MemError> {
+        let Some(template) = &self.tls_template else {
+            return Ok(None);
+        };
+        let tp = self.child_tls_cursor;
+        // This cursor is page aligned, including at inception. The linker
+        // already bounded and validated the ELF alignment.
+        debug_assert!(tp.is_multiple_of(template.alignment));
+        let offset = usize::try_from(template.tp_offset).map_err(|_| MemError::AddressOverflow)?;
+        let len = offset
+            .checked_add(template.mem_len)
+            .ok_or(MemError::AddressOverflow)?;
+        let init_addr = tp
+            .checked_add(template.tp_offset)
+            .ok_or(MemError::AddressOverflow)?;
+        let end = tp
+            .checked_add(u64::try_from(len).map_err(|_| MemError::AddressOverflow)?)
+            .ok_or(MemError::AddressOverflow)?;
+        let next = page_align_up(end)
+            .filter(|end| *end <= CHILD_TLS_BASE + CHILD_TLS_SPAN)
+            .ok_or(MemError::MemoryLimit)?;
+        let memory = self.arena.memory_mut();
+        memory.map(tp, len, Perms::READ_WRITE, &[])?;
+        // Fresh zero-filled TCB, padding and BSS; never copy the mutable
+        // image of the parent or a completed child.
+        if let Err(e) = memory.write(init_addr, template.bytes()) {
+            memory.unmap_exact(tp, len)?;
+            return Err(e);
+        }
+        self.child_tls_cursor = next;
+        Ok(Some(ChildTls { tp, len }))
+    }
+
+    fn free_child_resources(
+        &mut self,
+        stack_base: u64,
+        child_tls: Option<ChildTls>,
+    ) -> Result<(), BridgeError> {
+        let tls = child_tls
+            .map(|block| self.arena.memory_mut().unmap_exact(block.tp, block.len))
+            .unwrap_or(Ok(()));
+        let stack = self.arena_free(stack_base);
+        // Both cleanup paths were attempted before propagating either error.
+        tls?;
+        stack
+    }
+
     fn write_dlerror_slot(&mut self, msg: &str) -> Result<u64, BridgeError> {
         let mut buf = [0u8; DLERROR_BUF_LEN];
         let copy_len = msg.len().min(DLERROR_BUF_LEN - 1);
@@ -4997,14 +5169,32 @@ impl BionicJniBridge {
         let mut remaining = budget;
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
+        // One FP/SIMD bank per guest call, shared by its successive trap slices.
+        let mut vecs = (self.sinf_aapcs64
+            || self.fmodf_aapcs64
+            || self.uniform_1f_aapcs64
+            || self.gles_float_abi != GlesFloatAbi::Legacy)
+            .then(VecRegs::default);
 
         loop {
-            match self.engine.run_with_traps(
-                &mut cpu,
-                self.arena.memory_mut(),
-                RETURN_SENTINEL,
-                remaining,
-            )? {
+            let mem = self.arena.memory_mut();
+            let stop = if let Some(vecs) = vecs.as_mut() {
+                self.engine
+                    .run_with_traps_with_vec(&mut cpu, mem, RETURN_SENTINEL, remaining, vecs)?
+            } else {
+                self.engine
+                    .run_with_traps(&mut cpu, mem, RETURN_SENTINEL, remaining)?
+            };
+            #[cfg(test)]
+            {
+                let report = match &stop {
+                    DbtStop::Returned(report) | DbtStop::Trap { report, .. } => report,
+                };
+                self.dbt_test_steps.0 += report.instructions;
+                self.dbt_test_steps.1 += report.native_entries;
+                self.dbt_test_steps.2 += report.interpreter_steps;
+            }
+            match stop {
                 DbtStop::Returned(report) => {
                     total_instructions = total_instructions.saturating_add(report.instructions);
                     return Ok(BridgeOutcome {
@@ -5024,9 +5214,16 @@ impl BionicJniBridge {
                         return Err(BridgeError::UnexpectedTrap { pc, imm });
                     }
                     trap_calls = trap_calls.saturating_add(1);
+                    // Persistent storage is not permission for unrelated
+                    // modeled traps to switch from their legacy GPR ABI.
+                    let expose_fp = self.gles_float_abi != GlesFloatAbi::Legacy
+                        || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf)
+                        || (self.fmodf_aapcs64 && trap_id == TrapId::LibmFmodf)
+                        || (self.uniform_1f_aapcs64 && trap_id == TrapId::GlUniform1f);
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
+                        if expose_fp { vecs.as_mut() } else { None },
                         &mut remaining,
                         &mut total_instructions,
                         &mut trap_calls,
@@ -6819,6 +7016,7 @@ impl BionicJniBridge {
         &mut self,
         trap: TrapId,
         cpu: &mut CpuState,
+        vecs: Option<&mut VecRegs>,
         remaining: &mut u64,
         total_instructions: &mut u64,
         trap_calls: &mut u64,
@@ -7086,9 +7284,10 @@ impl BionicJniBridge {
                 if attr_ptr != 0 {
                     return Ok(u64::from(ENOTSUP as u32));
                 }
-                if self.active_thread_count() >= MAX_THREADS {
+                if self.running_children + self.active_thread_count() >= MAX_THREADS {
                     return Ok(u64::from(EAGAIN as u32));
                 }
+                self.arena.memory().ensure_writable(a0, 8)?;
                 let stack_base = self.arena_malloc(THREAD_STACK_BYTES)?;
                 if stack_base == 0 {
                     return Ok(u64::from(EAGAIN as u32));
@@ -7098,23 +7297,48 @@ impl BionicJniBridge {
                     let _ = self.arena_free(stack_base);
                     return Ok(u64::from(EAGAIN as u32));
                 };
+                let child_tls = match self.alloc_child_tls() {
+                    Ok(block) => block,
+                    Err(
+                        MemError::Overlap
+                        | MemError::RegionLimit
+                        | MemError::MemoryLimit
+                        | MemError::AllocationFailed,
+                    ) => {
+                        self.arena_free(stack_base)?;
+                        return Ok(u64::from(EAGAIN as u32));
+                    }
+                    Err(e) => {
+                        self.arena_free(stack_base)?;
+                        return Err(e.into());
+                    }
+                };
                 if let Err(e) = self.arena.memory_mut().write_u64(a0, tid) {
-                    let _ = self.arena_free(stack_base);
+                    self.free_child_resources(stack_base, child_tls)?;
                     return Err(e.into());
                 }
                 self.next_thread_id = next_tid;
-                let parent_tid = self.tid;
-                self.tid = tid;
+                let parent_tid = std::mem::replace(&mut self.tid, tid);
+                let parent_tp = std::mem::replace(&mut self.tp, child_tls.map(|block| block.tp));
+                let parent_tsd = std::mem::take(&mut self.tsd_values);
+                self.running_children += 1;
                 let res = self.call_with_sp(
                     start_va,
                     &[arg],
                     stack_base + THREAD_STACK_BYTES,
                     *remaining,
                 );
+                self.running_children -= 1;
                 self.tid = parent_tid;
-                let free_res = self.arena_free(stack_base);
+                self.tp = parent_tp;
+                self.tsd_values = parent_tsd;
+                // A child may delete a process-wide key while this parent is
+                // suspended. IDs are not reissued, so ignore all deleted slots.
+                self.tsd_values.retain(|key, _| self.tsd_keys.contains(key));
+                // The task is synchronous: lifetime ends now, not when the
+                // parent joins. Join retains only an opaque scalar result.
+                self.free_child_resources(stack_base, child_tls)?;
                 let outcome = res?;
-                free_res?;
                 *total_instructions = total_instructions.saturating_add(outcome.instructions);
                 *remaining = remaining.saturating_sub(outcome.instructions);
                 *trap_calls = trap_calls.saturating_add(outcome.trap_calls);
@@ -7521,8 +7745,8 @@ impl BionicJniBridge {
             }
             TrapId::PthreadKeyDelete => {
                 let key = a0 as u32;
-                if self.tls_keys.remove(&key).is_some() {
-                    self.tls_values.remove(&key);
+                if self.tsd_keys.remove(&key) {
+                    self.tsd_values.remove(&key);
                     Ok(0)
                 } else {
                     Ok(u64::from(EINVAL as u32))
@@ -8507,6 +8731,10 @@ impl BionicJniBridge {
                 let rc = self.sys_close(a0);
                 Ok(self.wrap_errno(rc))
             }
+            TrapId::Dup => {
+                let rc = self.sys_dup(a0);
+                Ok(self.wrap_errno(rc))
+            }
             TrapId::Read => {
                 let rc = self.sys_read(a0, a1, a2);
                 Ok(self.wrap_errno(rc))
@@ -8839,6 +9067,14 @@ impl BionicJniBridge {
             TrapId::LibmCoshf => Ok(u64::from(f32::from_bits(a0 as u32).cosh().to_bits())),
             TrapId::LibmExpf => Ok(u64::from(f32::from_bits(a0 as u32).exp().to_bits())),
             TrapId::LibmExp2f => Ok(u64::from(f32::from_bits(a0 as u32).exp2().to_bits())),
+            TrapId::LibmFmodf if self.fmodf_aapcs64 => {
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let result = f32::from_bits(regs.lo[0] as u32) % f32::from_bits(regs.lo[1] as u32);
+                regs.lo[0] = u64::from(result.to_bits());
+                regs.hi[0] = 0;
+                // Only S0 is the AAPCS64 result. The dispatcher still writes X0.
+                Ok(a0)
+            }
             TrapId::LibmFmodf => Ok(u64::from(
                 (f32::from_bits(a0 as u32) % f32::from_bits(a1 as u32)).to_bits(),
             )),
@@ -8863,6 +9099,15 @@ impl BionicJniBridge {
                 let y = f32::from_bits(a1 as u32);
                 let r = x - (x / y).round_ties_even() * y;
                 Ok(u64::from(r.to_bits()))
+            }
+            TrapId::LibmSinf if self.sinf_aapcs64 => {
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let result = f32::from_bits(regs.lo[0] as u32).sin();
+                regs.lo[0] = u64::from(result.to_bits());
+                regs.hi[0] = 0;
+                // The dispatcher returns an X0 value for legacy traps; leave
+                // X0 alone here and expose this FP result in guest S0 only.
+                Ok(a0)
             }
             TrapId::LibmSinf => Ok(u64::from(f32::from_bits(a0 as u32).sin().to_bits())),
             TrapId::LibmSinhf => Ok(u64::from(f32::from_bits(a0 as u32).sinh().to_bits())),
@@ -10481,12 +10726,17 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::GlClearColor => {
-                let _ = self.exec_gl(GlesCommand::ClearColor {
-                    r: f32::from_bits(a0 as u32),
-                    g: f32::from_bits(a1 as u32),
-                    b: f32::from_bits(a2 as u32),
-                    a: f32::from_bits(cpu.read(x(3), Width::X64) as u32),
-                });
+                let bits = match vecs {
+                    Some(vecs) => std::array::from_fn(|i| vecs.lo[i] as u32),
+                    None => [
+                        a0 as u32,
+                        a1 as u32,
+                        a2 as u32,
+                        cpu.read(x(3), Width::X64) as u32,
+                    ],
+                };
+                let [r, g, b, a] = bits.map(f32::from_bits);
+                let _ = self.exec_gl(GlesCommand::ClearColor { r, g, b, a });
                 Ok(0)
             }
             TrapId::GlClearDepthf => {
@@ -10718,6 +10968,7 @@ impl BionicJniBridge {
                 for i in 0..n {
                     let gid = self.arena.memory().read_u32(a1 + i * 4)?;
                     self.gl_tex_params.remove(&gid);
+                    self.gl_software_rgba8_base_textures.remove(&gid);
                     if let Some(real_t) = self.gl_tex_map.remove(&gid) {
                         let _ = self.exec_gl(GlesCommand::DeleteTexture(real_t));
                     }
@@ -11001,11 +11252,51 @@ impl BionicJniBridge {
                 let width = cpu.read(x(3), Width::X64) as u32;
                 let height = cpu.read(x(4), Width::X64) as u32;
                 let format = cpu.read(x(6), Width::X64) as u32;
+                let border = cpu.read(x(5), Width::X64) as u32;
+                let kind = cpu.read(x(7), Width::X64) as u32;
+                let target = a0 as u32;
+                let level = a1 as u32;
+                let internal = a2 as u32;
                 let addr = self
                     .arena
                     .memory()
                     .read_u64(cpu.read(sp(), Width::X64))
                     .unwrap_or(0);
+                let software = self
+                    .gles
+                    .as_ref()
+                    .is_none_or(|gl| gl.backend_kind() == RenderBackendKind::Software);
+                let level_zero_2d_bytes =
+                    target == 0x0DE1 && level == 0 && border == 0 && kind == 0x1401;
+                let rgba8 = format == 0x1908 && matches!(internal, 0x1908 | 0x8058);
+                if software
+                    && let Some(gid) = self.gl_active_tex
+                    && self.gl_software_rgba8_base_textures.contains(&gid)
+                    && let Some(&texture) = self.gl_tex_map.get(&gid)
+                {
+                    if target != 0x0DE1 || kind != 0x1401 {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                    if level != 0 || border != 0 {
+                        self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_VALUE;
+                        return Ok(0);
+                    }
+                    if rgba8 {
+                        let _ = self.exec_gl(GlesCommand::ReplaceTextureBaseRgba8 {
+                            texture,
+                            addr,
+                            width,
+                            height,
+                        });
+                        return Ok(0);
+                    }
+                    // Leave existing packed R/RG/RGB upload routes unchanged.
+                    if !matches!(format, 0x1903 | 0x8227 | 0x1907) {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                }
                 let cmd = match format {
                     0x1907 => GlesCommand::UploadTextureRgb8 {
                         addr,
@@ -11032,6 +11323,11 @@ impl BionicJniBridge {
                     && let Some(gid) = self.gl_active_tex
                 {
                     self.gl_tex_map.insert(gid, real_t);
+                    if software && rgba8 && level_zero_2d_bytes {
+                        self.gl_software_rgba8_base_textures.insert(gid);
+                    } else {
+                        self.gl_software_rgba8_base_textures.remove(&gid);
+                    }
                 }
                 Ok(0)
             }
@@ -11056,14 +11352,29 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::GlTexParameterf => {
+                let aapcs64 = self.gles_float_abi == GlesFloatAbi::ClearColorAndTexParameterF;
+                let bits = if aapcs64 {
+                    // This explicit path only models GL_TEXTURE_2D.
+                    if a0 as u32 != 0x0DE1 {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                    let vecs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                    vecs.lo[0] as u32
+                } else {
+                    a2 as u32
+                };
                 if let Some(gid) = self.gl_active_tex
                     && let Some(&real_t) = self.gl_tex_map.get(&gid)
                 {
                     let _ = self.exec_gl(GlesCommand::TexParameterF {
                         texture: real_t,
                         pname: a1 as u32,
-                        value: f32::from_bits(a2 as u32),
+                        value: f32::from_bits(bits),
                     });
+                } else if aapcs64 {
+                    // The narrow modeled path requires a live uploaded texture.
+                    self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_OPERATION;
                 }
                 Ok(0)
             }
@@ -11098,6 +11409,27 @@ impl BionicJniBridge {
                             params: snap,
                         });
                     }
+                }
+                Ok(0)
+            }
+            TrapId::GlUniform1f => {
+                if !self.uniform_1f_aapcs64 {
+                    return Err(BridgeError::InvalidArgument("glUniform1f opt-in required"));
+                }
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let value = f32::from_bits(regs.lo[0] as u32);
+                let location = a0 as i32;
+                let program = self
+                    .gl_active_prog
+                    .and_then(|guest| self.gl_prog_map.get(&guest).copied());
+                let applied = match (program, self.gles.as_mut()) {
+                    (Some(program), Some(gles)) => gles
+                        .set_owned_scalar_uniform_1f(program, location, value)
+                        .is_ok(),
+                    _ => false,
+                };
+                if !applied && self.gl_last_err == 0 {
+                    self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_OPERATION;
                 }
                 Ok(0)
             }
@@ -11912,7 +12244,11 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) || (a1 != 0 && !a1.is_multiple_of(4)) {
                     return Ok(u64::from(EINVAL as u32));
                 }
-                if self.tls_keys.len() >= MAX_TLS_KEYS {
+                if a1 != 0 {
+                    // This synchronous bridge does not run TSD destructors.
+                    return Ok(u64::from(ENOTSUP as u32));
+                }
+                if self.tsd_keys.len() >= MAX_TSD_KEYS {
                     return Ok(u64::from(EAGAIN as u32));
                 }
                 let key = self.next_tls_key;
@@ -11921,22 +12257,26 @@ impl BionicJniBridge {
                 };
                 self.arena.memory_mut().write_u32(a0, key)?;
                 self.next_tls_key = next;
-                self.tls_keys.insert(key, a1);
+                self.tsd_keys.insert(key);
                 Ok(0)
             }
             TrapId::PthreadGetSpecific => {
                 let key = a0 as u32;
-                if !self.tls_keys.contains_key(&key) {
+                if !self.tsd_keys.contains(&key) {
                     return Ok(0);
                 }
-                Ok(self.tls_values.get(&key).copied().unwrap_or(0))
+                Ok(self.tsd_values.get(&key).copied().unwrap_or(0))
             }
             TrapId::PthreadSetSpecific => {
                 let key = a0 as u32;
-                if !self.tls_keys.contains_key(&key) {
+                if !self.tsd_keys.contains(&key) {
                     return Ok(u64::from(EINVAL as u32));
                 }
-                self.tls_values.insert(key, a1);
+                if a1 == 0 {
+                    self.tsd_values.remove(&key);
+                } else {
+                    self.tsd_values.insert(key, a1);
+                }
                 Ok(0)
             }
             TrapId::DlOpen => {
@@ -12432,6 +12772,81 @@ mod tests {
         0x9400_0000 | ((delta as u32) & 0x03ff_ffff)
     }
 
+    #[test]
+    fn cooperative_child_tls_backend_and_cleanup() {
+        let (helper, app) = build_two_dso_bionic_jni_pair();
+        let mut bridge = BionicJniBridge::link(&[("libhelper.so", &helper), ("libapp.so", &app)])
+            .unwrap();
+        let imports = BionicJniBridge::bionic_imports();
+        let entry = bridge.lookup_symbol("helper_sum_and_tls").unwrap();
+        let pthread_out = 0x5002_0000;
+        bridge.memory_mut().map(pthread_out, 16, Perms::READ_WRITE, &[]).unwrap();
+        let parent_tp = bridge.thread_pointer().unwrap();
+        let parent_tid = bridge.tid();
+        bridge.memory_mut().write_u32(parent_tp + 32, 41).unwrap();
+        bridge.memory_mut().write_u32(parent_tp + 36, 102).unwrap();
+        let mapped = (bridge.memory().mapped_bytes(), bridge.memory().region_count());
+        let before = bridge.dbt_test_steps;
+        let created = bridge
+            .call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128)
+            .unwrap();
+        let after = bridge.dbt_test_steps;
+        let trace = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        assert_eq!((created.x0, created.instructions, created.trap_calls), (0, 7, 1));
+        assert_eq!(trace.0, 7); // pthread_create BRK plus the six real AArch64 child instructions.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(trace.1 >= 2 && trace.2 == 0, "{trace:?}");
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        assert_eq!((trace.1, trace.2), (0, 7));
+
+        // The child has already exited; no stack or TLS mapping is held for join.
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!(bridge.live_alloc_count(), 0);
+        let child_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(child_id, parent_tid);
+        assert_eq!(bridge.call(imports["pthread_join"], &[child_id, pthread_out + 8], 10).unwrap().x0, 0);
+        assert_eq!(bridge.memory().read_u64(pthread_out + 8), Ok(10));
+        assert_eq!(bridge.active_thread_count(), 0);
+        assert_eq!(bridge.call(entry, &[6, 0], 32).unwrap().x0, 41);
+        assert_eq!(bridge.memory().read_u32(parent_tp + 36), Ok(102));
+
+        // Budget cuts are ordinary errors: restore parent context and reclaim
+        // both resources even if the child did not finish.
+        let interrupted = bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 2);
+        assert!(matches!(interrupted, Err(BridgeError::Machine(MachineError::BudgetExhausted { .. }))));
+        let incomplete_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(incomplete_id, child_id);
+        assert_eq!(bridge.call(imports["pthread_join"], &[incomplete_id, 0], 10).unwrap().x0, ESRCH as u64);
+        assert_eq!((bridge.thread_pointer(), bridge.tid()), (Some(parent_tp), parent_tid));
+        assert_eq!(bridge.call(entry, &[6, 0], 32).unwrap().x0, 41);
+        assert_eq!(bridge.memory().read_u32(parent_tp + 36), Ok(102));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!((bridge.live_alloc_count(), bridge.active_thread_count()), (0, 0));
+
+        // A subsequent normal child still runs, can be joined, and cleans up.
+        assert_eq!(
+            bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128).unwrap().x0,
+            0
+        );
+        let next_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(next_id, incomplete_id);
+        assert_eq!(bridge.call(imports["pthread_join"], &[next_id, pthread_out + 8], 10).unwrap().x0, 0);
+        assert_eq!(bridge.memory().read_u64(pthread_out + 8), Ok(10));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+
+        bridge.child_tls_cursor = CHILD_TLS_BASE + CHILD_TLS_SPAN;
+        let no_capacity = bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128).unwrap();
+        assert_eq!(no_capacity.x0, EAGAIN as u64);
+        assert_eq!(bridge.memory().read_u64(pthread_out), Ok(next_id));
+        assert_eq!((bridge.thread_pointer(), bridge.tid()), (Some(parent_tp), parent_tid));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!((bridge.live_alloc_count(), bridge.active_thread_count()), (0, 0));
+        println!(
+            "\nTLS_WAVE22_BACKEND retired={} native_entries={} interpreter_steps={} child_initial=10 parent_after=41 budget_cleanup=true join_reclaimed=true exhaustion_eagain=true",
+            trace.0, trace.1, trace.2
+        );
+    }
+
     fn enc_adrp(pc_va: u64, target_va: u64, rd: u32) -> u32 {
         let pages = ((target_va as i64 & !0xfff) - (pc_va as i64 & !0xfff)) >> 12;
         let immlo = (pages as u32) & 3;
@@ -12810,3 +13225,47 @@ mod tests {
         assert_eq!(free_out.live_alloc_count, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_pbuffer/owned_pbuffer.rs"]
+mod owned_pbuffer;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_clear_color/owned_clear_color.rs"]
+mod owned_clear_color;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_parameter_f/owned_tex_parameter_f.rs"]
+mod owned_tex_parameter_f;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_redefine/owned_tex_redefine.rs"]
+mod owned_tex_redefine;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_libm_sinf/owned_sinf.rs"]
+mod owned_sinf;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_uniform_1f/owned_uniform_1f.rs"]
+mod owned_uniform_1f;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_tsd/owned_tsd.rs"]
+mod owned_tsd;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_once/owned_once.rs"]
+mod owned_once;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_tls_tsd/owned_combined.rs"]
+mod owned_combined;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_owned_vfs/owned_vfs.rs"]
+mod owned_vfs;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_owned_dup/owned_dup.rs"]
+mod owned_dup;

@@ -70,6 +70,7 @@ mod tests {
     const NO_PERMISSION: &[u8] = include_bytes!("../fixtures/http_guest_vk/http-no-permission.apk");
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn identical_signed_guest_reads_two_real_http_responses() {
         for marker in [42, 99] {
             let run = run_owned_http(GOOD, true, marker, 294).unwrap();
@@ -82,12 +83,17 @@ mod tests {
     }
 
     #[test]
-    fn fails_before_transport_without_manifest_and_explicit_grant() {
-        assert!(
-            run_owned_http(GOOD, false, 42, 294)
-                .unwrap_err()
-                .contains("explicit loopback")
+    fn missing_loopback_grant_is_rejected_before_package_admission() {
+        assert_eq!(
+            run_owned_http(GOOD, false, 42, 294).unwrap_err(),
+            "explicit loopback grant required"
         );
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
+    fn fails_before_transport_without_manifest_and_explicit_grant() {
+        // The missing-grant rejection is tested separately on every host.
         assert!(
             run_owned_http(NO_PERMISSION, true, 42, 294)
                 .unwrap_err()
@@ -103,5 +109,15 @@ mod tests {
     #[test]
     fn fails_unverifiable_apk_before_interpretation() {
         assert!(run_owned_http(&GOOD[..GOOD.len() - 1], true, 42, 294).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_http_is_refused_before_transport_without_cng() {
+        let err = run_owned_http(GOOD, true, 42, 294).unwrap_err();
+        assert!(
+            err.starts_with("part 0: APK v2 signature:") && err.ends_with("UnsupportedPlatform"),
+            "{err}"
+        );
     }
 }

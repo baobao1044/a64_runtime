@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' version '8.6.1' }
+android {
+    namespace 'example.settingssummary'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'example.settingssummary'
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName '1'
+    }
+}

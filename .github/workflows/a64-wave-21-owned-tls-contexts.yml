@@ -1,0 +1,47 @@
+name: Owned AArch64 PT_TLS context switches
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-21
+
+permissions:
+  contents: read
+
+jobs:
+  owned-context-switches:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            evidence: windows-native
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            evidence: linux-reference
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Install pinned host Rust toolchain
+        shell: bash
+        env:
+          RUST_TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$RUST_TRIPLE" --profile minimal
+      - name: Execute only the owned TLS fixtures and scoped legacy regressions
+        shell: bash
+        env:
+          RUST_TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_tls_contexts/probe.py --triple "$RUST_TRIPLE" --verify-checkout --out tls-proof/observations.json
+      - name: Preserve sanitized platform evidence
+        if: ${{ always() && hashFiles('tls-proof/observations.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owned-tls-contexts-${{ matrix.evidence }}
+          path: tls-proof/observations.json
+          retention-days: 30
+          if-no-files-found: error

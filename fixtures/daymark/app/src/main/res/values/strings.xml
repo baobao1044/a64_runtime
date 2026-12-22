@@ -1,0 +1,9 @@
+<resources>
+    <string name="title">Daymark</string>
+    <string name="unpicked">No time picked</string>
+    <string name="early">Early</string>
+    <string name="late">Late</string>
+    <string name="early_result">Early slot picked</string>
+    <string name="late_result">Late slot picked</string>
+    <string name="clear">Clear choice</string>
+</resources>

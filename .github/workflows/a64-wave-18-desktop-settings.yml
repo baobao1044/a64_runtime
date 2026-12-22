@@ -1,0 +1,115 @@
+name: Owned portable Settings desktop frontend
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-18
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  adapter-unit:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify adapter framing, routing, refusals and cleanup without GUI
+        shell: pwsh
+        run: python -B runtime_frontend/test_portable_input.py -v
+
+  pinned-worker-desktop-path:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: f5b48c5941ed784f7ba502e580c5e4ef41696bca
+          path: wave16
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wave18
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-apk
+      - name: Install and verify the pinned Windows Rust compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+      - name: Build exact Wave 16 and verify legacy signed private transport
+        working-directory: wave16
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f5b48c5941ed784f7ba502e580c5e4ef41696bca') { throw 'Unexpected runtime commit.' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime checkout is not clean.' }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test portable_input
+      - name: Verify original signed APK through the desktop adapter without Tk
+        working-directory: wave18
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ../frontend-proof -Force | Out-Null
+          $runtime = '../wave16/target/release/a64_runtime.exe'
+          $apk = '../pinned-apk/settings-summary.apk'
+          $pin = '0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9'
+          $manifest = (Get-Content -LiteralPath ../pinned-apk/SHA256SUMS -Raw).Trim()
+          if ((Get-Item -LiteralPath $apk).Length -ne 10359 -or $manifest -ne "$pin  settings-summary.apk") { throw 'Original artifact pin mismatch.' }
+          $exeHash = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash
+          python -B -m runtime_frontend.probe_settings_input --runtime $runtime --apk $apk --out ../frontend-proof/adapter.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -ne $exeHash) { throw 'Runtime changed during verification.' }
+          if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLower() -ne $pin) { throw 'Original APK changed.' }
+          [ordered]@{
+            runtime_commit = 'f5b48c5941ed784f7ba502e580c5e4ef41696bca'
+            runtime_exe_sha256 = $exeHash.ToLower()
+            apk_sha256 = $pin
+            apk_bytes = 10359
+            apk_artifact = 17462832469
+            apk_artifact_run = 50858470631
+            visible_windows_desktop_observed = $false
+          } | ConvertTo-Json | Set-Content -LiteralPath ../frontend-proof/provenance.json -Encoding utf8
+          Get-Content -LiteralPath ../frontend-proof/adapter.json -Raw
+      - name: Exercise actual withdrawn Tk callbacks when available
+        shell: pwsh
+        run: |
+          $source = (Resolve-Path wave16/target/release/a64_runtime.exe).Path
+          New-Item -ItemType Directory -Path wave18/target/release -Force | Out-Null
+          $copy = 'wave18/target/release/a64_runtime.exe'
+          Copy-Item -LiteralPath $source -Destination $copy
+          $runtimeHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+          if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $runtimeHash) { throw 'Desktop worker copy changed.' }
+          python -B wave18/runtime_frontend/smoke_settings_input_widgets.py --apk pinned-apk/settings-summary.apk --out frontend-proof/withdrawn-tk.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $runtimeHash) { throw 'Desktop worker changed.' }
+          $report = Get-Content -LiteralPath frontend-proof/withdrawn-tk.json -Raw
+          Write-Output $report
+          if (($report | ConvertFrom-Json).outcome -eq 'passed') {
+            python -B wave18/runtime_frontend/smoke_portable_input_widgets.py ($runtimeHash.ToLower())
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Preserve only sanitized frontend evidence
+        if: ${{ always() && hashFiles('frontend-proof/*.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: settings-summary-desktop-frontend
+          path: |
+            frontend-proof/adapter.json
+            frontend-proof/withdrawn-tk.json
+            frontend-proof/provenance.json
+          retention-days: 30
+          if-no-files-found: error
