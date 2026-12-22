@@ -1,0 +1,136 @@
+name: Exact public Wave68 consolidated proof
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-69
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUNTIME: 53591696a40c588cbf7dddcb3b4fafc377e5f5a1
+
+jobs:
+  exact-release-and-four-scopes:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Existing frozen D8 private-test control for the ordinary release refusal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51017148323'
+          artifact-ids: '17527534354'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/jlong
+      - name: Original Settings
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/settings
+      - name: Original Garden Tally
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/garden
+      - name: Original Pocket Rally
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50954473371'
+          artifact-ids: '17502978579'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/pocket
+      - name: Original Daymark
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/daymark
+      - name: Exact source and pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Unfiltered locked Release library
+        shell: bash
+        run: |
+          python -B driver/scripts/check-wave69-exact-runtime.py full --runtime runtime \
+            --inputs inputs --out proof --triple "$TRIPLE"
+      - name: Current owned ARM64 TLS/TSD, software pixels with FP, ADD and direct dup
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python -B driver/scripts/check-wave69-exact-runtime.py native --runtime runtime \
+            --inputs inputs --out proof --triple "$TRIPLE"
+      - name: Ordinary binary lacks test-only JNI-wide binding and refuses same D8 bytes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python -B driver/scripts/check-wave69-exact-runtime.py ordinary --runtime runtime \
+            --inputs inputs --out proof --triple "$TRIPLE"
+      - name: Actual Windows withdrawn Tk and current original signed APK stops
+        if: ${{ !cancelled() && runner.os == 'Windows' && hashFiles('runtime/target/release/a64_runtime.exe') != '' }}
+        shell: bash
+        run: |
+          python -B driver/scripts/check-wave69-exact-runtime.py windows_owned --runtime runtime \
+            --inputs inputs --out proof --triple "$TRIPLE"
+      - name: Preserve scope-separated receipts only, not APKs, binaries, or demo
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave69-exact-wave68-${{ matrix.label }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
