@@ -290,8 +290,9 @@ send(b'CLOSED\\n')
                     fingerprint.return_value.hexdigest.return_value = adapter.SETTINGS_PIN
                     Pipe.launch(apk, exe=Path(tmp) / "runtime.exe")
                 self.assertEqual(launch.call_args.args[0],
-                                 [str(Path(tmp) / "runtime.exe"), "apk-portable-input-verified",
-                                  str(apk), adapter.SETTINGS_PIN])
+                                 [str((Path(tmp) / "runtime.exe").resolve()),
+                                  "apk-portable-input-verified", str(apk.resolve()),
+                                  adapter.SETTINGS_PIN])
 
     def test_timeout_terminates_blocked_own_child(self):
         child = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(12)"],
