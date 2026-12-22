@@ -1,0 +1,91 @@
+name: Owned signed JNI integer-width qualification
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-20
+
+permissions:
+  contents: read
+
+jobs:
+  windows-release-signed-jni:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f5b48c5941ed784f7ba502e580c5e4ef41696bca
+          path: wave16
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: wave20
+          persist-credentials: false
+      - name: Verify and report the pinned Windows MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+      - name: Build unchanged Wave 16 and verify original signed JNI controls
+        working-directory: wave16
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f5b48c5941ed784f7ba502e580c5e4ef41696bca') { throw 'Unexpected runtime revision.' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Dirty runtime checkout.' }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test signed_click_arg_jni --test signed_jni_plt
+      - name: Exercise the original signed APK with two live callers and cold restart
+        working-directory: wave16
+        shell: pwsh
+        run: |
+          $pin = '318f5e14ea35953cf045f59ae73b65d2fbdab84e07b32d1da054cceff15f5f61'
+          $apk = 'fixtures/signed_click_arg_jni/click-arg-jni.apk'
+          $exe = 'target/release/a64_runtime.exe'
+          $baseline_apk = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          $baseline_exe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Item -LiteralPath $apk).Length -ne 12580 -or $baseline_apk -cne $pin) { throw 'APK pin mismatch.' }
+          $legacy = & "./$exe" apk-click-arg-jni-verified $apk
+          if ($LASTEXITCODE -ne 0 -or $legacy -notmatch 'labels=0,0,8,8,9 arguments=1,2') { throw 'Baseline CLI oracle failed.' }
+          Write-Output $legacy
+          # Overlay only the test harness. No runtime source or tracked Wave 16 file changes.
+          $newTest = 'tests/owned_signed_jni_width.rs'
+          if (Test-Path -LiteralPath $newTest) { throw 'Test target already exists.' }
+          Copy-Item -LiteralPath "../wave20/$newTest" -Destination $newTest
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Overlay modified tracked baseline files.' }
+          $out = New-Item -ItemType Directory -Path ../signed-jni-proof
+          $test = cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test owned_signed_jni_width -- --nocapture
+          $rc = $LASTEXITCODE
+          $test | ForEach-Object { Write-Output $_ }
+          if ($rc -ne 0) { exit $rc }
+          $lines = @($test | Where-Object { $_ -match '^JNI_WAVE20_EVIDENCE ' })
+          if ($lines.Count -ne 1) { throw 'Expected exactly one signed test report.' }
+          $measured = $lines[0].Substring('JNI_WAVE20_EVIDENCE '.Length) | ConvertFrom-Json
+          if ($measured.apk_sha256 -cne $pin -or -not $measured.host_thread_sessions_isolated -or $measured.guest_tls_tested) {
+            throw 'Unexpected test provenance.'
+          }
+          if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant() -cne $baseline_apk -or
+              (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $baseline_exe) {
+            throw 'APK or runtime changed during the test.'
+          }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked runtime files changed.' }
+          [ordered]@{
+            runtime_commit = 'f5b48c5941ed784f7ba502e580c5e4ef41696bca'
+            tested_workflow_commit = $env:GITHUB_SHA
+            runtime_exe_sha256 = $baseline_exe
+            platform = 'Windows x64 / MSVC Release'
+            admission = 'original signer-pinned owned APK, Windows CNG'
+            android_device_tested = $false
+            actual = $measured
+          } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out.FullName 'observations.json') -Encoding utf8
+      - name: Preserve sanitized real JNI proof
+        if: ${{ always() && hashFiles('signed-jni-proof/observations.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owned-signed-jni-width-windows
+          path: signed-jni-proof/observations.json
+          retention-days: 30
+          if-no-files-found: error
