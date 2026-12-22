@@ -858,10 +858,11 @@ pub enum TrapId {
     Wcrtomb = 490,
     Wcsnrtombs = 491,
     Strftime = 492,
+    GlUniform1f = 493,
 }
 
 impl TrapId {
-    const ALL: [Self; 492] = [
+    const ALL: [Self; 493] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1354,6 +1355,7 @@ impl TrapId {
         Self::Wcrtomb,
         Self::Wcsnrtombs,
         Self::Strftime,
+        Self::GlUniform1f,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -1850,6 +1852,7 @@ impl TrapId {
             490 => Some(Self::Wcrtomb),
             491 => Some(Self::Wcsnrtombs),
             492 => Some(Self::Strftime),
+            493 => Some(Self::GlUniform1f),
             _ => None,
         }
     }
@@ -2346,6 +2349,7 @@ pub struct BionicJniBridge {
     engine: DbtEngine,
     gles_float_abi: GlesFloatAbi,
     sinf_aapcs64: bool,
+    uniform_1f_aapcs64: bool,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
@@ -4306,11 +4310,30 @@ impl BionicJniBridge {
         Ok(bridge)
     }
 
+    /// Link an owned DSO with the software glUniform1f PLT import only.
+    /// Uses signed W0 for the location and S0 for the float. This does not
+    /// expose the symbol to default link, runtime name lookup, or APK paths.
+    pub fn link_with_aapcs64_gl_uniform_1f(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut imports = Self::bionic_imports();
+        imports.insert("glUniform1f".into(), TrapId::GlUniform1f.stub_addr());
+        Self::from_linked_with_owned_uniform_1f(elf_dynlink::link_dsos(dsos, &imports)?, true)
+    }
+
     /// Construct a bridge from an already-linked `LinkedImage`.
-    pub fn from_linked(mut image: LinkedImage) -> Result<Self, BridgeError> {
+    pub fn from_linked(image: LinkedImage) -> Result<Self, BridgeError> {
+        Self::from_linked_with_owned_uniform_1f(image, false)
+    }
+
+    fn from_linked_with_owned_uniform_1f(
+        mut image: LinkedImage,
+        uniform_1f_aapcs64: bool,
+    ) -> Result<Self, BridgeError> {
         // 1. Map TRAP_PAGE (Perms::EXECUTE) with [BRK #trap_id; RET] stubs.
         let mut trap_code = vec![0u8; TRAP_PAGE_LEN];
         for id in TrapId::ALL {
+            if id == TrapId::GlUniform1f && !uniform_1f_aapcs64 {
+                continue;
+            }
             let off = id.slot_index() * 8;
             trap_code[off..off + 4].copy_from_slice(&encode_brk(id as u16).to_le_bytes());
             trap_code[off + 4..off + 8].copy_from_slice(&RET_X30.to_le_bytes());
@@ -4414,6 +4437,7 @@ impl BionicJniBridge {
             engine: DbtEngine::new(),
             gles_float_abi: GlesFloatAbi::Legacy,
             sinf_aapcs64: false,
+            uniform_1f_aapcs64,
             dsos: image.dsos,
             exports: image.exports,
             dl_table,
@@ -5110,8 +5134,10 @@ impl BionicJniBridge {
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
         // One FP/SIMD bank per guest call, shared by its successive trap slices.
-        let mut vecs =
-            (self.sinf_aapcs64 || self.gles_float_abi != GlesFloatAbi::Legacy).then(VecRegs::default);
+        let mut vecs = (self.sinf_aapcs64
+            || self.uniform_1f_aapcs64
+            || self.gles_float_abi != GlesFloatAbi::Legacy)
+            .then(VecRegs::default);
 
         loop {
             let mem = self.arena.memory_mut();
@@ -5154,7 +5180,8 @@ impl BionicJniBridge {
                     // Persistent storage is not permission for unrelated
                     // modeled traps to switch from their legacy GPR ABI.
                     let expose_fp = self.gles_float_abi != GlesFloatAbi::Legacy
-                        || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf);
+                        || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf)
+                        || (self.uniform_1f_aapcs64 && trap_id == TrapId::GlUniform1f);
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
@@ -11330,6 +11357,27 @@ impl BionicJniBridge {
                 }
                 Ok(0)
             }
+            TrapId::GlUniform1f => {
+                if !self.uniform_1f_aapcs64 {
+                    return Err(BridgeError::InvalidArgument("glUniform1f opt-in required"));
+                }
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let value = f32::from_bits(regs.lo[0] as u32);
+                let location = a0 as i32;
+                let program = self
+                    .gl_active_prog
+                    .and_then(|guest| self.gl_prog_map.get(&guest).copied());
+                let applied = match (program, self.gles.as_mut()) {
+                    (Some(program), Some(gles)) => gles
+                        .set_owned_scalar_uniform_1f(program, location, value)
+                        .is_ok(),
+                    _ => false,
+                };
+                if !applied && self.gl_last_err == 0 {
+                    self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_OPERATION;
+                }
+                Ok(0)
+            }
             TrapId::GlUniform1i => {
                 let loc = a0 as i32;
                 let value = a1 as i32;
@@ -13134,3 +13182,7 @@ mod owned_tex_redefine;
 #[cfg(test)]
 #[path = "../fixtures/arm_libm_sinf/owned_sinf.rs"]
 mod owned_sinf;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_uniform_1f/owned_uniform_1f.rs"]
+mod owned_uniform_1f;

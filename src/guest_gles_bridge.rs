@@ -6688,6 +6688,41 @@ impl GuestGlesContext {
         Ok(())
     }
 
+    /// Resolve a scalar float location using the same linked software
+    /// metadata that produced it, not the bridge's earlier-name cache.
+    pub(crate) fn set_owned_scalar_uniform_1f(
+        &mut self,
+        program: u32,
+        location: i32,
+        value: f32,
+    ) -> Result<(), GlesError> {
+        if self.backend_kind() != RenderBackendKind::Software {
+            return Err(GlesError::InvalidUniform("requires modeled software uniforms"));
+        }
+        if self.bound_program != Some(program) {
+            return Err(GlesError::NoProgramBound);
+        }
+        let current = self.programs.get(&program).ok_or(GlesError::InvalidProgram(program))?;
+        if !current.linked {
+            return Err(GlesError::InvalidUniform("program is not linked"));
+        }
+        if location == -1 {
+            return Ok(());
+        }
+        let uniform = usize::try_from(location)
+            .ok()
+            .and_then(|index| current.active_uniforms.get(index))
+            .filter(|info| info.gl_type == 0x1406 && info.size == 1 && !info.name.ends_with("[0]"))
+            .ok_or(GlesError::InvalidUniform("expected a scalar GL_FLOAT location"))?;
+        let name = uniform.name.clone();
+        self.set_uniform_1f(&name, value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uniform_1f_bits_for_test(&self, program: u32, name: &str) -> Option<u32> {
+        self.programs.get(&program)?.uniforms_1f.get(name).map(|value| value.to_bits())
+    }
+
     pub fn set_uniform_2f(&mut self, name: &str, value: [f32; 2]) -> Result<(), GlesError> {
         validate_uniform_name(name)?;
         if value.iter().any(|c| !c.is_finite()) {
