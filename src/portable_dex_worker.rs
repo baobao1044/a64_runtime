@@ -129,12 +129,32 @@ pub fn render_manifest_text(
     })
 }
 
+/// Candidate direct Activity descriptors from the already verified and byte-pinned
+/// manifest. The VM still checks the linked class and Activity ancestry.
+pub(crate) struct VerifiedActivityDestinations {
+    descriptors: Vec<String>,
+}
+
+impl VerifiedActivityDestinations {
+    pub(crate) fn permits(&self, descriptor: &str) -> bool {
+        self.descriptors.iter().any(|candidate| candidate == descriptor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(descriptors: &[&str]) -> Self {
+        Self {
+            descriptors: descriptors.iter().map(|descriptor| (*descriptor).to_owned()).collect(),
+        }
+    }
+}
+
 pub(crate) struct VerifiedActivity<'a> {
     pub class: String,
     pub launcher_unit: u32,
     pub dex_units: usize,
     pub program: PortableProgram,
     pub resources: Option<&'a [u8]>,
+    pub(crate) destinations: VerifiedActivityDestinations,
 }
 
 /// Shared signed manifest/canonical DEX/table preparation for snapshot and
@@ -166,12 +186,17 @@ pub(crate) fn prepare_verified_activity<'a>(
         .ok_or("manifest launcher has no unique owned DEX definition")?;
     let resources = apk::read_optional_resource_table(archive)
         .map_err(|e| format!("portable text resources: {e:?}"))?;
+    // Extra destination metadata is fail-closed without changing legacy boot.
+    let destinations = VerifiedActivityDestinations {
+        descriptors: manifest::direct_activity_destinations(&xml).unwrap_or_default(),
+    };
     Ok(VerifiedActivity {
         class,
         launcher_unit,
         dex_units: members.len(),
         program,
         resources,
+        destinations,
     })
 }
 

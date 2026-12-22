@@ -12,12 +12,14 @@ const ANDROID_LABEL: u32 = 0x01010001;
 const ANDROID_NAME: u32 = 0x01010003;
 const ANDROID_EXPORTED: u32 = 0x01010010;
 const ANDROID_PROCESS: u32 = 0x01010011;
+const ANDROID_PERMISSION: u32 = 0x01010006;
 const MAX_INPUT: usize = 4 * 1024 * 1024;
 const MAX_STRINGS: usize = 65_536;
 const MAX_CHUNKS: usize = 65_536;
 const MAX_DEPTH: usize = 128;
 const MAX_ATTRS: usize = 1024;
 const MAX_SERVICES: usize = 64;
+const MAX_ACTIVITY_DESTINATIONS: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ManifestInfo {
@@ -210,6 +212,7 @@ struct NodeAttrs<'a> {
     exported: Option<bool>,
     process: Option<&'a str>,
     label_reference: Option<u32>,
+    navigation_restricted: bool,
 }
 #[derive(Debug)]
 enum Kind {
@@ -251,6 +254,8 @@ enum AttrMode {
     ApplicationLabel,
     PrivateServiceRoot,
     PrivateService,
+    NavigationRoot,
+    NavigationComponent,
 }
 
 fn attrs<'a>(
@@ -329,6 +334,34 @@ fn attrs<'a>(
         }
         if matches!(attr_id, ANDROID_NAME | 0x0101000e | ANDROID_EXPORTED) && guarded != attr_id {
             return bad("attribute identity disagrees with resource ID");
+        }
+        if mode == AttrMode::NavigationRoot && name == "package" && (uri.is_some() || attr_id != 0) {
+            return bad("navigation package identity must be unqualified");
+        }
+        if mode == AttrMode::NavigationComponent {
+            if name == "name" && (uri != Some(ANDROID) || attr_id != ANDROID_NAME) {
+                return bad("navigation name must match its android resource-map identity");
+            }
+            if matches!(name, "permission" | "process")
+                || matches!(attr_id, ANDROID_PERMISSION | ANDROID_PROCESS)
+            {
+                // This registry models neither inherited permissions nor
+                // cross-process Activities, even when an attribute is null.
+                a.navigation_restricted = true;
+            }
+            if name == "enabled" || attr_id == 0x0101000e {
+                if uri != Some(ANDROID) || name != "enabled" || attr_id != 0x0101000e
+                    || ty != 0x12
+                    || !matches!(data, 0 | 1 | u32::MAX)
+                {
+                    return bad("navigation enabled attribute is not an exact typed boolean");
+                }
+                if let Some(raw) = optional(sp, raw)?
+                    && raw != if data == 0 { "false" } else { "true" }
+                {
+                    return bad("navigation enabled raw and typed values disagree");
+                }
+            }
         }
         if mode == AttrMode::PrivateServiceRoot
             && name == "package"
@@ -527,6 +560,13 @@ pub fn inspect_activities(bytes: &[u8]) -> Result<Vec<ManifestActivity>, Manifes
     Ok(inspect_document(bytes, Inspect::Activities)?.activities)
 }
 
+/// Collect candidate DEX descriptors for direct, enabled, package-local
+/// Activities without permission or process overrides. This metadata is not
+/// authenticated here and is not proof of linked class ancestry or launchability.
+pub(crate) fn direct_activity_destinations(bytes: &[u8]) -> R<Vec<String>> {
+    Ok(inspect_document(bytes, Inspect::Navigation)?.destinations)
+}
+
 /// Read the optional literal `android:name` from the sole direct, unqualified
 /// `<application>` element in binary XML, resolving leading `.` relative to the
 /// manifest `package`. Does not validate DEX presence or launch the class.
@@ -543,6 +583,7 @@ enum Inspect {
     ApplicationName,
     PrivateServices,
     Activities,
+    Navigation,
 }
 
 struct Document {
@@ -553,10 +594,12 @@ struct Document {
     application_name: Option<String>,
     private_services: Vec<PrivateService>,
     activities: Vec<ManifestActivity>,
+    destinations: Vec<String>,
 }
 
 fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
-    let find_launcher = matches!(inspect, Inspect::Launcher | Inspect::Activities);
+    let navigation = inspect == Inspect::Navigation;
+    let find_launcher = matches!(inspect, Inspect::Launcher | Inspect::Activities | Inspect::Navigation);
     if bytes.len() > MAX_INPUT {
         return bad("manifest exceeds limit");
     }
@@ -583,6 +626,8 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
     let mut declared_activities = HashSet::new();
     let mut alias_targets = Vec::<String>::new();
     let mut activities = Vec::<ManifestActivity>::new();
+    let mut destinations = Vec::new();
+    let mut application_navigation_restricted = false;
     let mut count = 0;
     let mut tree = false;
     while cursor < whole.len() {
@@ -680,7 +725,19 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                             }
                         ]
                     );
-                let mode = if declaration {
+                let navigation_component = navigation
+                    && ((tag == Some("application") && direct_manifest_child)
+                        || (matches!(tag, Some("activity" | "activity-alias"))
+                            && matches!(
+                                stack.as_slice(),
+                                [Frame { kind: Kind::Manifest, .. },
+                                 Frame { kind: Kind::Application(_), .. }]
+                            )));
+                let mode = if navigation && stack.is_empty() {
+                    AttrMode::NavigationRoot
+                } else if navigation_component {
+                    AttrMode::NavigationComponent
+                } else if declaration {
                     AttrMode::Permission
                 } else if label_application {
                     AttrMode::ApplicationLabel
@@ -778,6 +835,9 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                                 .ok_or(ManifestError("unsupported application class name"))?;
                             application_name = Some(resolved);
                         }
+                        if navigation {
+                            application_navigation_restricted = a.navigation_restricted;
+                        }
                         Kind::Application(a.enabled.unwrap_or(true))
                     }
                     (Some(Kind::Application(enabled)), Some("activity-alias")) => {
@@ -795,6 +855,12 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                         let eff_enabled = *enabled && a.enabled.unwrap_or(true);
                         let exported = a.exported.unwrap_or(true);
                         alias_targets.push(target_class.clone());
+                        if navigation
+                            && (activity_names.len() >= MAX_ACTIVITY_DESTINATIONS
+                                || !activity_names.insert(alias_class.clone()))
+                        {
+                            return bad("duplicate or excessive navigation activity declarations");
+                        }
                         if inspect == Inspect::Activities {
                             if !activity_names.insert(alias_class.clone()) {
                                 return bad("duplicate activity declaration");
@@ -818,6 +884,20 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                         let eff_enabled = *enabled && a.enabled.unwrap_or(true);
                         let exported = a.exported.unwrap_or(true);
                         declared_activities.insert(class_name.clone());
+                        if navigation {
+                            if activity_names.len() >= MAX_ACTIVITY_DESTINATIONS
+                                || !activity_names.insert(class_name.clone())
+                            {
+                                return bad("duplicate or excessive navigation activity declarations");
+                            }
+                            if eff_enabled
+                                && !application_navigation_restricted
+                                && !a.navigation_restricted
+                                && class_name.strip_prefix(p).is_some_and(|suffix| suffix.starts_with('.'))
+                            {
+                                destinations.push(format!("L{};", class_name.replace('.', "/")));
+                            }
+                        }
                         if inspect == Inspect::Activities {
                             if !activity_names.insert(class_name.clone()) {
                                 return bad("duplicate activity declaration");
@@ -911,6 +991,7 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
         application_name,
         private_services,
         activities,
+        destinations,
     })
 }
 #[cfg(test)]
@@ -1064,6 +1145,97 @@ mod tests {
         let n = ch.len() as u32;
         swap_u32(ch, 4, n);
     }
+    #[test]
+    fn portable_forward_navigation_registry_only_lists_enabled_direct_local_activities() {
+        let (mut pool, mut chunks) = parts(launcher());
+        for value in [
+            "activity-alias", "targetActivity", ".Alias", ".MainActivity", ".Direct",
+            ".Disabled", ".Permission", ".Process", "com.example.launcher.External",
+            "com.example.other.External", "enabled", "permission", "process", ":isolated",
+            "example.DESTINATION_PERMISSION",
+        ] {
+            if !pool.iter().any(|old| old == value) {
+                pool.push(value.into());
+            }
+        }
+        let word = |x: &str| pool.iter().position(|v| v == x).unwrap() as u32;
+        let map = chunks.iter_mut().find(|v| read16(v, 0) == Ok(0x180)).unwrap();
+        let size = 8 + 4 * pool.len();
+        map.resize(size, 0);
+        swap_u32(map, 4, size as u32);
+        for (name, id) in [
+            ("name", ANDROID_NAME),
+            ("enabled", 0x0101000e),
+            ("permission", ANDROID_PERMISSION),
+            ("process", ANDROID_PROCESS),
+        ] {
+            swap_u32(map, 8 + 4 * word(name) as usize, id);
+        }
+        chunks[0] = utf16_pool(&pool);
+        let android = word(ANDROID);
+        let make_component = |tag: &str, name: &str, extra: Option<[u8; 20]>| {
+            let mut start = chunks[find(&pool, &chunks, 0x102, "action")][..36].to_vec();
+            start[28..36].fill(0);
+            swap_u32(&mut start, 20, word(tag));
+            push_attr(&mut start, &attr(android, word("name"), NO, 3, word(name)));
+            if let Some(extra) = extra {
+                push_attr(&mut start, &extra);
+            }
+            let mut end = chunks[find(&pool, &chunks, 0x103, "action")].clone();
+            swap_u32(&mut end, 20, word(tag));
+            [start, end]
+        };
+        let nested = [
+            make_component("activity", ".Direct", Some(attr(android, word("exported"), NO, 0x12, 0))),
+            make_component("activity", ".Disabled", Some(attr(android, word("enabled"), NO, 0x12, 0))),
+            make_component(
+                "activity", ".Permission",
+                Some(attr(android, word("permission"), NO, 3, word("example.DESTINATION_PERMISSION"))),
+            ),
+            make_component("activity", ".Process", Some(attr(android, word("process"), NO, 3, word(":isolated")))),
+            make_component("activity", "com.example.launcher.External", None),
+            make_component("activity", "com.example.other.External", None),
+            make_component(
+                "activity-alias", ".Alias",
+                Some(attr(android, word("targetActivity"), NO, 3, word(".MainActivity"))),
+            ),
+        ];
+        let duplicate = make_component("activity", ".Direct", None);
+        let index = find(&pool, &chunks, 0x103, "application");
+        chunks.splice(index..index, nested.into_iter().flatten());
+        let xml = doc(&chunks);
+        assert_eq!(
+            direct_activity_destinations(&xml).unwrap(),
+            ["Lcom/example/launch/MainActivity;", "Lcom/example/launch/Direct;"],
+        );
+        assert!(inspect_activities(&xml).unwrap().iter().any(
+            |entry| entry.class_name == "com.example.launch.Alias"
+        ));
+
+        let mut unmapped = chunks.clone();
+        let map = unmapped.iter_mut().find(|v| read16(v, 0) == Ok(0x180)).unwrap();
+        swap_u32(map, 8 + 4 * word("name") as usize, 0);
+        assert!(direct_activity_destinations(&doc(&unmapped)).is_err());
+        assert_eq!(inspect_manifest(&doc(&unmapped)), inspect_manifest(&xml));
+
+        let mut duplicate_doc = chunks.clone();
+        let index = find(&pool, &duplicate_doc, 0x103, "application");
+        duplicate_doc.splice(index..index, duplicate);
+        assert!(direct_activity_destinations(&doc(&duplicate_doc)).is_err());
+        assert_eq!(inspect_manifest(&doc(&duplicate_doc)), inspect_manifest(&xml));
+
+        let app = find(&pool, &chunks, 0x102, "application");
+        let mut app_disabled = chunks.clone();
+        push_attr(&mut app_disabled[app], &attr(android, word("enabled"), NO, 0x12, 0));
+        assert!(direct_activity_destinations(&doc(&app_disabled)).unwrap().is_empty());
+        push_attr(
+            &mut chunks[app],
+            &attr(android, word("permission"), NO, 3, word("example.DESTINATION_PERMISSION")),
+        );
+        assert!(direct_activity_destinations(&doc(&chunks)).unwrap().is_empty());
+        assert_eq!(inspect_manifest(&doc(&chunks)), inspect_manifest(&xml));
+    }
+
     fn with_private_service() -> (Vec<String>, Vec<Vec<u8>>, usize) {
         let (mut pool, mut chunks) = parts(launcher());
         let service = pool.len() as u32;

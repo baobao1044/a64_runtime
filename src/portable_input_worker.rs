@@ -130,6 +130,31 @@ impl Routes {
     }
 }
 
+fn routes_for_scene(
+    session: &PortableInputSession<'_>,
+    issuer: &mut TokenIssuer,
+) -> Result<Routes, String> {
+    if let Some(rows) = session.rows() {
+        let header = issuer.next()?;
+        let mut actions = Vec::new();
+        for row in rows {
+            match (row.button, row.handle) {
+                (true, Some(view)) if !actions.iter().any(|(other, _)| *other == view) => {
+                    actions.push((view, issuer.next()?));
+                }
+                (_, None) => (),
+                _ => return Err("portable input invalid or duplicate layout action".into()),
+            }
+        }
+        Ok(Routes::Layout { header, actions })
+    } else {
+        let view = session
+            .handle()
+            .ok_or("portable input boot has no attached click view")?;
+        Ok(Routes::Single(view, issuer.next()?))
+    }
+}
+
 fn frame(
     output: &mut impl Write,
     kind: &str,
@@ -177,28 +202,15 @@ pub fn serve<R: BufRead, W: Write>(
     let prepared = prepare_verified_activity(archive, expected_sha256)?;
     let mut session = prepared
         .program
-        .start_input_activity(&prepared.class, prepared.resources, boot_fuel)
+        .start_verified_input_activity(
+            &prepared.class,
+            prepared.resources,
+            boot_fuel,
+            &prepared.destinations,
+        )
         .map_err(|e| format!("portable input boot: {e:?}"))?;
     let mut issuer = TokenIssuer::new()?;
-    let mut routes = if let Some(rows) = session.rows() {
-        let header = issuer.next()?;
-        let mut actions = Vec::new();
-        for row in rows {
-            match (row.button, row.handle) {
-                (true, Some(view)) if !actions.iter().any(|(other, _)| *other == view) => {
-                    actions.push((view, issuer.next()?));
-                }
-                (_, None) => (),
-                _ => return Err("portable input invalid or duplicate layout action".into()),
-            }
-        }
-        Routes::Layout { header, actions }
-    } else {
-        let view = session
-            .handle()
-            .ok_or("portable input boot has no attached click view")?;
-        Routes::Single(view, issuer.next()?)
-    };
+    let mut routes = routes_for_scene(&session, &mut issuer)?;
     frame(
         &mut output,
         "boot",
@@ -242,9 +254,14 @@ pub fn serve<R: BufRead, W: Write>(
                     write_line(&mut output, "REJECT handle")?;
                     continue;
                 };
+                let previous_scene = session.scene_epoch();
                 match session.click(view, fuel) {
                     Ok(run) => {
-                        if let Routes::Single(view, token) = &mut routes {
+                        // Refresh only after the VM commits a scene transition. A
+                        // failed publication ends the worker without routing stale actions.
+                        if session.scene_epoch() != previous_scene {
+                            routes = routes_for_scene(&session, &mut issuer)?;
+                        } else if let Routes::Single(view, token) = &mut routes {
                             let now = session
                                 .handle()
                                 .ok_or("portable input callback lost its attached view")?;
@@ -308,6 +325,40 @@ mod tests {
             )),
         );
         assert_eq!(session.rows().unwrap()[1].text, "2");
+    }
+
+    #[test]
+    #[ignore = "requires the original pinned owned APK downloaded by the Windows workflow"]
+    fn portable_forward_navigation_pinned_target_fuel_rolls_back() {
+        const HEX: &str = "0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9";
+        const TARGET: &str = "Lexample/settingssummary/SummaryActivity;";
+        let pin = std::array::from_fn(|i| u8::from_str_radix(&HEX[2 * i..2 * i + 2], 16).unwrap());
+        let path = std::env::var_os("A64_WAVE15_PINNED_APK").expect("original pinned APK path");
+        let bytes = std::fs::read(path).expect("read original pinned APK");
+        assert_eq!(bytes.len(), 10359);
+        let prepared = prepare_verified_activity(&bytes, &pin).unwrap();
+        assert!(prepared.destinations.permits(TARGET));
+        let mut session = prepared.program.start_verified_input_activity(
+            &prepared.class, prepared.resources, 1024, &prepared.destinations,
+        ).unwrap();
+        let rows = session.rows().unwrap();
+        assert_eq!(rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Settings", "0", "Increment", "Show summary"]);
+        let increment = rows[2].handle.unwrap();
+        let summary = rows[3].handle.unwrap();
+        session.click(increment, 256).unwrap();
+        session.click(increment, 256).unwrap();
+        let before = session.frame().to_owned();
+        let epoch = session.scene_epoch();
+        assert!(matches!(session.click(summary, 20),
+            Err(PortableError::Fuel { method, .. }) if method.class == TARGET));
+        assert_eq!(session.scene_epoch(), epoch);
+        assert_eq!(session.frame(), before);
+        assert_eq!(session.rows().unwrap()[3].handle, Some(summary));
+        let out = session.click(summary, 256).unwrap();
+        assert_eq!(out.text, "Summary: 2");
+        assert!(out.trace.iter().any(|call| call.caller.class == TARGET && call.selected.method == "getIntent"));
+        assert!(session.rows().unwrap().iter().all(|row| row.handle.is_none()));
     }
 
     #[test]

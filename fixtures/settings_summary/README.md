@@ -195,3 +195,23 @@ fuel-failure rollback, Show summary rejection without a transition,
 and stale-action rejection after a new cold launch at 0. The preserved SVG
 is the real first host frame with private action attributes removed.
 Inherited Activity navigation, Back, and Android composition are not added.
+
+## Wave 15: bounded in-package forward transition
+
+The Windows Release comparison preserves the Wave 14 behavior on the
+original signed Wave 3 APK, then exercises the Wave 15 forward path. The
+worker derives permitted destinations only from its authenticated binary
+manifest: enabled, direct, package-local Activity declarations without
+unmodeled process or permission overrides. Alias names do not qualify.
+A target must also resolve to a concrete owned Activity in the linked VM.
+
+From the current retained callback, an explicit Intent can stage one
+destination. The source scene remains live until the real target constructor
+and onCreate complete within remaining guest fuel and an initialized,
+attached TextView can be rendered. The target reads its bound Intent;
+the host does not synthesize Summary text. Failure leaves the original
+scene and actions intact. Commit revokes the old actions and presents the
+read-only new frame. The comparison checks Summary: 2 after two increments
+and Summary: 0 on a fresh independent process. It archives only sanitized
+host SVGs. This slice does not implement Back, Android composition,
+external/implicit delivery, or an Activity stack.

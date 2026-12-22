@@ -23,6 +23,8 @@ const VIEW: &str = "Landroid/view/View;";
 const TEXT_VIEW: &str = "Landroid/widget/TextView;";
 const BUTTON: &str = "Landroid/widget/Button;";
 const CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
+use crate::portable_dex_worker::VerifiedActivityDestinations;
+
 const INPUT_FRAME_TITLE: &str = "Portable Activity";
 static NEXT_INPUT_SESSION: AtomicU64 = AtomicU64::new(1);
 const CHAR_SEQUENCE: &str = "Ljava/lang/CharSequence;";
@@ -807,8 +809,29 @@ impl PortableProgram {
         resource_table: Option<&'a [u8]>,
         fuel: u64,
     ) -> Result<PortableInputSession<'a>> {
+        self.start_input_activity_inner(class, resource_table, fuel, None)
+    }
+
+    pub(crate) fn start_verified_input_activity<'a>(
+        &'a self,
+        class: &str,
+        resource_table: Option<&'a [u8]>,
+        fuel: u64,
+        destinations: &'a VerifiedActivityDestinations,
+    ) -> Result<PortableInputSession<'a>> {
+        self.start_input_activity_inner(class, resource_table, fuel, Some(destinations))
+    }
+
+    fn start_input_activity_inner<'a>(
+        &'a self,
+        class: &str,
+        resource_table: Option<&'a [u8]>,
+        fuel: u64,
+        destinations: Option<&'a VerifiedActivityDestinations>,
+    ) -> Result<PortableInputSession<'a>> {
         let entry = self.identify_activity(class)?;
         let mut run = Execution::new(fuel, &self.static_initializers);
+        run.verified_destinations = destinations;
         run.text = Some(TextScene::new(resource_table, true));
         let activity = self.cold_activity(entry, None, &mut run)?.reference()?;
         let session = NEXT_INPUT_SESSION
@@ -826,7 +849,7 @@ impl PortableProgram {
         let start_trace = std::mem::take(&mut run.trace);
         Ok(PortableInputSession {
             program: self, run, activity, frame, start_steps, start_trace,
-            handle, layout, session,
+            handle, layout, session, epoch: 1,
         })
     }
 
@@ -1186,6 +1209,12 @@ impl GuestStringBuilder {
 }
 
 #[derive(Clone)]
+struct ForwardRequest {
+    component: u16,
+    intent: GuestIntent,
+}
+
+#[derive(Clone)]
 struct Execution<'a> {
     limit: u64,
     left: u64,
@@ -1199,6 +1228,8 @@ struct Execution<'a> {
     click_activity: Option<usize>,
     activity_super_created: bool,
     text: Option<TextScene<'a>>,
+    verified_destinations: Option<&'a VerifiedActivityDestinations>,
+    pending_forward: Option<ForwardRequest>,
     trace: Vec<DispatchTrace>,
 }
 impl Execution<'_> {
@@ -1217,6 +1248,8 @@ impl Execution<'_> {
             click_activity: None,
             activity_super_created: false,
             text: None,
+            verified_destinations: None,
+            pending_forward: None,
             trace: Vec::new(),
         }
     }
@@ -1379,17 +1412,21 @@ pub struct PortableInputSession<'a> {
     handle: Option<PortableViewHandle>,
     layout: Option<AttachedInputLayout>,
     session: u64,
+    epoch: u64,
     frame: String,
     start_steps: u64,
     start_trace: Vec<DispatchTrace>,
 }
 
-impl PortableInputSession<'_> {
+impl<'a> PortableInputSession<'a> {
     pub fn handle(&self) -> Option<PortableViewHandle> {
         self.handle
     }
     pub(crate) fn rows(&self) -> Option<&[PortableInputRow]> {
         self.layout.as_ref().map(|layout| layout.rows.as_slice())
+    }
+    pub(crate) fn scene_epoch(&self) -> u64 {
+        self.epoch
     }
     pub fn frame(&self) -> &str {
         &self.frame
@@ -1440,6 +1477,9 @@ impl PortableInputSession<'_> {
             1,
         )?;
         candidate.click_activity = None;
+        if let Some(request) = candidate.pending_forward.take() {
+            return self.commit_forward(candidate, request);
+        }
         let (layout, text) = if let Some(previous) = &self.layout {
             let updated = self.program.input_layout(&candidate, self.activity, self.session)?
                 .ok_or(Input(PortableInputError::InvalidHandle))?;
@@ -1467,6 +1507,50 @@ impl PortableInputSession<'_> {
         Ok(PortableTextRun { text, steps, trace })
     }
 
+    fn commit_forward(
+        &mut self, source: Execution<'a>, request: ForwardRequest,
+    ) -> Result<PortableTextRun> {
+        let current = self.run.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        let after = source.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        if !current.same_structure(after) {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let epoch = self.epoch.checked_add(1).ok_or(Input(PortableInputError::SessionLimit))?;
+        let target = self.program.identify_activity(self.program.ty(request.component))?;
+        // Only the typed launch snapshot crosses scopes. Destination cannot
+        // stage another transition, share a view handle, or mutate source state.
+        let mut destination = Execution::new(source.left, &self.program.static_initializers);
+        destination.text = Some(TextScene::new(after.resources, false));
+        let launch = destination.new_intent()?;
+        let Value::Intent(launch_id) = launch else { unreachable!() };
+        destination.intents[launch_id] = request.intent;
+        let activity = self.program.cold_activity(target, Some(launch), &mut destination)?.reference()?;
+        let scene = destination.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        let root = scene.attached.ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
+        let root_view = scene.views.get(root).filter(|view| {
+            view.context == Some(activity) && view.parent.is_none() && view.layout.is_none()
+                && view.listener.is_none() && self.program.ty(view.type_id) == TEXT_VIEW
+        }).ok_or(Input(PortableInputError::FrameRejected))?;
+        let text = root_view.text.as_ref().ok_or(PortableError::Text(PortableTextError::MissingText))?.clone();
+        crate::text_frame::render_layout_frame(INPUT_FRAME_TITLE, &[crate::text_frame::LayoutRow {
+            text: &text, button: false, token: None,
+        }]).map_err(|_| Input(PortableInputError::FrameRejected))?;
+        let steps = source.limit - destination.left;
+        let mut trace = source.trace;
+        trace.append(&mut destination.trace);
+        self.run = destination;
+        self.activity = activity;
+        self.handle = None;
+        self.epoch = epoch;
+        self.layout = Some(AttachedInputLayout {
+            root,
+            rows: vec![PortableInputRow { text: text.clone(), button: false, handle: None }],
+            bindings: Vec::new(),
+        });
+        self.frame = text.clone();
+        Ok(PortableTextRun { text, steps, trace })
+    }
+
     /// Revoke the session handle and discard modeled objects. The last frame
     /// remains only as a previously committed immutable snapshot.
     pub fn close(&mut self) {
@@ -1477,6 +1561,8 @@ impl PortableInputSession<'_> {
         self.run.builders.clear();
         self.run.strings.clear();
         self.run.text = None;
+        self.run.verified_destinations = None;
+        self.run.pending_forward = None;
     }
 }
 
@@ -2591,13 +2677,32 @@ impl PortableProgram {
             return self.execute(selected, args, run, depth + 1);
         }
 
-        // A concrete linked class is not an authenticated manifest destination.
-        // The DEX-only program has neither that authority nor a retained Activity
-        // transition. Do not dispatch a successful SDK call or mutate state here.
         let component = run.intents[intent].component
             .ok_or(Runtime("inherited startActivity requires an explicit Activity component"))?;
         self.concrete_activity_component(component)?;
-        Err(Runtime("inherited startActivity requires an authenticated manifest destination and retained Activity transition"))
+        let destinations = run.verified_destinations.ok_or(Runtime(
+            "inherited startActivity requires an authenticated manifest destination and retained Activity transition",
+        ))?;
+        if run.lifecycle.is_some() || run.click_activity != Some(receiver.reference()?)
+            || !run.text.as_ref().is_some_and(|scene| scene.allow_input)
+        {
+            return Err(Runtime("inherited startActivity requires the active retained click Activity"));
+        }
+        if component == class || !destinations.permits(self.ty(component)) {
+            return Err(Runtime("inherited startActivity destination is not a permitted forward Activity"));
+        }
+        if run.pending_forward.is_some() {
+            return Err(Runtime("only one forward Activity request per event is supported"));
+        }
+        self.identify_activity(self.ty(component))?;
+        run.pending_forward = Some(ForwardRequest { component, intent: run.intents[intent].clone() });
+        let mut selected = self.name(id);
+        selected.class = ACTIVITY.to_owned();
+        run.trace.push(DispatchTrace {
+            caller: self.name(site.method), pc: site.pc, kind: DispatchKind::Virtual,
+            declared: self.name(id), selected, receiver: Some(self.ty(class).into()),
+        });
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4077,6 +4182,150 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-resource-b-v2.apk");
     const WRONG_RESOURCE: &[u8] =
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
+
+    const FORWARD_TARGET: &str = "Lcom/example/portablebutton/ForwardSummary;";
+
+    fn portable_forward_navigation_program(attach_target: bool, double_start: bool) -> PortableProgram {
+        let source = portable_linear_scene_program(true, false);
+        let mut unit = source.unit;
+        let ty = |name| unit.types.iter().position(|t| t == name).unwrap() as u16;
+        let text = ty(TEXT_VIEW);
+        let activity = ty(ACTIVITY);
+        let method = |owner, name| unit.methods.iter().position(|r| r.owner == owner && r.name == name).unwrap() as u16;
+        let text_ctor = method(text, "<init>");
+        let text_set = method(text, "setText");
+        let activity_ctor = method(activity, "<init>");
+        let activity_create = method(activity, "onCreate");
+        let target = unit.types.len() as u16;
+        let intent = target + 1;
+        let integer = intent + 1;
+        unit.types.extend([FORWARD_TARGET.into(), INTENT.into(), dex::PORTABLE_INTEGER.into()]);
+        let intent_ctor = unit.methods.len() as u16;
+        let put = intent_ctor + 1;
+        let start = put + 1;
+        let ctor = start + 1;
+        let on_create = ctor + 1;
+        let get_intent = on_create + 1;
+        let get_extra = get_intent + 1;
+        let to_string = get_extra + 1;
+        let attach = to_string + 1;
+        for (owner, name, params, kind, returns) in [
+            (intent, "<init>", 2, PortableParamKind::ContextClass, PortableReturn::Void),
+            (intent, "putExtra", 2, PortableParamKind::StringInt, PortableReturn::Intent),
+            (activity, "startActivity", 1, PortableParamKind::Intent, PortableReturn::Void),
+            (target, "<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+            (target, "onCreate", 1, PortableParamKind::Bundle, PortableReturn::Void),
+            (activity, "getIntent", 0, PortableParamKind::Ints, PortableReturn::Intent),
+            (intent, "getIntExtra", 2, PortableParamKind::StringInt, PortableReturn::Int),
+            (integer, "toString", 1, PortableParamKind::Ints, PortableReturn::String),
+            (activity, "setContentView", 1, PortableParamKind::View, PortableReturn::Void),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params, param_kind: kind, returns,
+                bundle_param: kind == PortableParamKind::Bundle,
+            });
+        }
+        let key = unit.strings.len() as u16;
+        unit.strings.push("count".into());
+        let callback = patch(&mut unit, 6);
+        callback.outgoing = 3;
+        let end = callback.body.code.len() - 1;
+        let mut calls = vec![
+            0x0022, intent, 0x011c, target, 0x3070, intent_ctor, 0x0130,
+            0x011a, key, 0x2212, 0x306e, put, 0x0210,
+            0x206e, start, 0x0003,
+            0x0213, 9, 0x306e, put, 0x0210, // later source write must not change staged copy
+        ];
+        if double_start {
+            calls.extend([0x206e, start, 0x0003]);
+        }
+        callback.body.code.splice(end..end, calls);
+
+        let mut summary = vec![
+            0x206f, activity_create, 0x0054,
+            0x0022, text, 0x2070, text_ctor, 0x0040,
+            0x106e, get_intent, 4, 0x010c,
+            0x021a, key, 0xf312, 0x306e, get_extra, 0x0321, 0x010a,
+            0x1071, to_string, 1, 0x010c,
+            0x206e, text_set, 0x0010,
+        ];
+        if attach_target {
+            summary.extend([0x206e, attach, 0x0004]);
+        }
+        summary.push(0x000e);
+        unit.classes.push(dex::PortableClass {
+            type_id: target, super_type: activity, interface: None, flags: PUBLIC,
+            fields: Vec::new(),
+            members: vec![
+                dex::PortableMethod {
+                    id: ctor, flags: 0x10001, kind: PortableMethodKind::Constructor, outgoing: 1,
+                    body: dex::LifecycleMethod { registers: 1, incoming: 1, code: vec![0x1070, activity_ctor, 0, 0x000e] },
+                },
+                dex::PortableMethod {
+                    id: on_create, flags: PUBLIC, kind: PortableMethodKind::Virtual, outgoing: 3,
+                    body: dex::LifecycleMethod { registers: 6, incoming: 2, code: summary },
+                },
+            ],
+        });
+        PortableProgram::from_unit(unit).unwrap()
+    }
+
+    #[test]
+    fn portable_forward_navigation_commits_only_actual_bound_destination_and_revokes_source() {
+        let vm = portable_forward_navigation_program(true, false);
+        let registry = VerifiedActivityDestinations::for_test(&[FORWARD_TARGET]);
+        let mut session = vm.start_verified_input_activity(TAP_SCREEN, None, 128, &registry).unwrap();
+        let view = session.rows().unwrap()[1].handle.unwrap();
+        let other = session.rows().unwrap()[2].handle.unwrap();
+        let out = session.click(view, 128).unwrap();
+        assert_eq!(out.text, "2");
+        assert_eq!(session.scene_epoch(), 2);
+        assert_eq!(session.rows().unwrap().len(), 1);
+        assert_eq!(session.rows().unwrap()[0].text, "2");
+        assert_eq!(session.rows().unwrap()[0].handle, None);
+        assert!(session.handle().is_none());
+        assert_eq!(session.run.objects.len(), 1);
+        assert_eq!(session.run.intents.len(), 1);
+        assert!(out.trace.iter().any(|edge| edge.caller.class == FORWARD_TARGET && edge.selected.method == "getIntent"));
+        for handle in [view, other] {
+            assert!(matches!(session.click(handle, 128), Err(Input(PortableInputError::InvalidHandle))));
+        }
+
+        let mut retry = vm.start_verified_input_activity(TAP_SCREEN, None, 128, &registry).unwrap();
+        let original = retry.frame().to_owned();
+        let handle = retry.rows().unwrap()[1].handle.unwrap();
+        assert!(matches!(retry.click(handle, out.steps - 1), Err(PortableError::Fuel { .. })));
+        assert_eq!(retry.scene_epoch(), 1);
+        assert_eq!(retry.frame(), original);
+        assert_eq!(retry.rows().unwrap()[1].handle, Some(handle));
+        assert_eq!(retry.click(handle, out.steps).unwrap().text, "2");
+    }
+
+    #[test]
+    fn portable_forward_navigation_untrusted_unlisted_second_or_invalid_launch_leaves_source() {
+        let vm = portable_forward_navigation_program(true, false);
+        let unnamed = VerifiedActivityDestinations::for_test(&[]);
+        let approved = VerifiedActivityDestinations::for_test(&[FORWARD_TARGET]);
+        let mut public = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let mut unlisted = vm.start_verified_input_activity(TAP_SCREEN, None, 128, &unnamed).unwrap();
+        let missing_attach = portable_forward_navigation_program(false, false);
+        let mut invalid = missing_attach.start_verified_input_activity(TAP_SCREEN, None, 128, &approved).unwrap();
+        let double_start = portable_forward_navigation_program(true, true);
+        let mut duplicate = double_start.start_verified_input_activity(TAP_SCREEN, None, 128, &approved).unwrap();
+        for session in [&mut public, &mut unlisted, &mut invalid, &mut duplicate] {
+            let old = session.frame().to_owned();
+            let view = session.rows().unwrap()[1].handle.unwrap();
+            let other = session.rows().unwrap()[2].handle.unwrap();
+            for _ in 0..2 {
+                assert!(session.click(view, 128).is_err());
+                assert_eq!(session.scene_epoch(), 1);
+                assert_eq!(session.frame(), old);
+                assert_eq!(session.rows().unwrap()[1].handle, Some(view));
+                assert_eq!(session.rows().unwrap()[2].handle, Some(other));
+                assert!(session.run.intents.is_empty());
+            }
+        }
+    }
 
     fn portable_linear_scene_program(vertical: bool, oversized_second: bool) -> PortableProgram {
         let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
