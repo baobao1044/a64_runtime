@@ -6161,6 +6161,91 @@ mod tests {
         println!("WAVE63_PRIVATE_ONLY: no worker route, SVG actions, original Daymark Activity, or Tk");
     }
 
+    #[cfg(windows)]
+    mod wave64_test_pipe {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/owned_nested_tk/private_pipe.rs"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the exact original signed Daymark resource data and a configured withdrawn Tk test child"]
+    fn original_signed_nested_guest_through_actual_withdrawn_tk_test_pipe() {
+        use crate::portable_nested_v1::{NestedHostError, NestedHostV1, decode_frame_v1};
+        use std::path::{Path, PathBuf};
+
+        let env = |name: &str| std::env::var_os(format!("A64_WAVE64_{name}")).unwrap();
+        let bytes = std::fs::read(env("APK")).unwrap();
+        const PIN: &str = "a704dcbb8d060a23ff6eb26ff6f61ff74ada8c1ae22595a28ad252228f82f8fc";
+        let expected: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&PIN[2*i..2*i+2], 16).unwrap());
+        assert_eq!(bytes.len(), 12317);
+        crate::verified_splits::inspect_verified_set(&[&bytes]).unwrap();
+        assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), expected);
+        let id = |name: &str| {
+            u32::from_str_radix(&env(name).into_string().unwrap(), 16).unwrap()
+        };
+        let buttons = [id("ID_EARLY_SLOT"), id("ID_LATE_SLOT"), id("ID_CLEAR_CHOICE")];
+        let results = [id("STRING_EARLY_RESULT"), id("STRING_LATE_RESULT"), id("STRING_UNPICKED")];
+        let unit = controlled_nested_listener_unit(id("LAYOUT_DAYMARK"), id("ID_STATUS"), buttons, results);
+        let program = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let table = crate::apk::read_resource_table(&bytes).unwrap();
+        let vm = program.start_verified_nested_input(TAP_SCREEN, Some(table), 256, &bytes).unwrap();
+        let mut host = NestedHostV1::new(vm).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/owned_nested_tk/probe.py");
+        let report = PathBuf::from(env("TK_REPORT"));
+        assert!(!report.exists());
+        let child = wave64_test_pipe::Probe::spawn(Path::new(&env("PYTHON")), &script, &report).unwrap();
+        let decode = |h: &NestedHostV1<'_>| decode_frame_v1(h.frame_bytes().unwrap()).unwrap();
+        let first = decode(&host);
+        let first_early = first.click_packet(1, 128).unwrap();
+        child.frame(host.frame_bytes().unwrap()).unwrap();
+
+        for (step, (slot, expected_caption)) in [
+            (1, "Early slot picked"),
+            (1, "Early slot picked"), // child deliberately resends its retired real packet
+            (2, "Early slot picked"), // real Late button, fuel exhausted at its return
+            (2, "Late slot picked"),
+            (4, "No time picked"),
+            (1, "Early slot picked"),
+        ].into_iter().enumerate() {
+            let active = decode(&host);
+            let before = host.frame_bytes().unwrap().to_vec();
+            let packet = child.click().expect("expected one private action from the Tk test child");
+            let needed = if step == 1 {
+                first_early
+            } else {
+                active.click_packet(slot, if step == 2 { 8 } else { 128 }).unwrap()
+            };
+            assert!(packet == needed, "Tk child did not send the current expected leaf action");
+            let next = host.click_packet(&packet);
+            match step {
+                1 => {
+                    assert!(matches!(next, Err(NestedHostError::ForeignOrStale)));
+                    assert!(host.frame_bytes() == Some(before.as_slice()));
+                    child.refuse(b'S').unwrap();
+                }
+                2 => {
+                    assert!(matches!(next, Err(NestedHostError::Vm(PortableError::Fuel { pc: 17, .. }))));
+                    assert!(host.frame_bytes() == Some(before.as_slice()));
+                    child.refuse(b'F').unwrap();
+                }
+                _ => {
+                    let committed = next.unwrap();
+                    assert!(committed.trace.iter().any(|t| t.caller.method == "onClick" && t.selected.method == "setText"));
+                    assert_eq!(decode(&host).generation, active.generation + 1);
+                    child.frame(host.frame_bytes().unwrap()).unwrap();
+                }
+            }
+            assert_eq!(decode(&host).leaves[3].caption, expected_caption);
+        }
+        child.finish().expect("Tk test child must return EOF and exit successfully");
+        assert!(report.is_file());
+        host.close();
+        assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), expected);
+        println!("WAVE64_REAL_TK: four genuine controlled guest commits and two precise server refusals");
+        println!("WAVE64_TX: Rust rejected retired generation and late fuel after staged writes; old publication survived");
+        println!("WAVE64_TEST_ONLY: one withdrawn Tk child killed/reaped on failure; no worker route or original Activity");
+    }
+
     const CAPTURED_LISTENER: &str = "Lcom/example/portablebutton/TapScreen$Counter;";
 
     fn portable_owned_object_int_callback() -> (PortableDexUnit, [u16; 2]) {
