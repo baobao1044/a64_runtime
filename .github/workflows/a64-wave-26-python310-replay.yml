@@ -1,0 +1,64 @@
+name: Exact Windows demo ZIP on Python 3.10
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-26
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  python310-windows-x64-replay:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: wave26
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f2d132d315034b1065d145135126adac650500cf
+          path: wave23-source-only
+          persist-credentials: false
+      - name: Install only the official Windows x64 CPython 3.10 binary for compatibility testing
+        id: python310
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10.11'
+          architecture: x64
+          check-latest: false
+      - name: Re-download the original raw Wave 24 demo ZIP without rebuilding
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          github-token: ${{ github.token }}
+          run-id: '50943390691'
+          artifact-ids: '17497849385'
+          path: 'exact Wave 24 ZIP'
+          skip-decompress: true
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Re-download the original separate AGP APK without modifying it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          github-token: ${{ github.token }}
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          path: 'exact original APK'
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify exact files and replay the CLI and actual hidden Tk callbacks on Python 3.10.11
+        shell: pwsh
+        env:
+          TEST_PYTHON: ${{ steps.python310.outputs.python-path }}
+        run: |
+          $python = (Resolve-Path -LiteralPath $env:TEST_PYTHON).Path
+          & $python -VV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -B -m unittest discover -s wave26/packaging/windows_demo -p test_pack_demo.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -B wave26/packaging/windows_demo/verify_demo.py --wave24-python310 --source wave23-source-only --download-dir "exact Wave 24 ZIP" --sha256 'e92e54cdccae6e64a82aca9a2df5f5a13ca029270c159946e4f6936e7d731741' --apk "exact original APK/settings-summary.apk"

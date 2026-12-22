@@ -10,6 +10,13 @@ import tempfile
 
 import pack_demo as pack
 
+REPLAY_PACKAGER = "38c8b6ea3f738361b75504a7de44eefc272a3443"
+REPLAY_RUN = 50943390691
+REPLAY_ARTIFACT = 17497849385
+REPLAY_SHA = "e92e54cdccae6e64a82aca9a2df5f5a13ca029270c159946e4f6936e7d731741"
+REPLAY_BYTES = 1248442
+FLOOR = (3, 10, 11)
+
 EXPECTED_CHECKS = [
     "settings_0", "settings_1", "settings_2", "summary_2", "back_settings_2",
     "stale_callback_rejected_locally", "settings_3", "summary_3", "cold_settings_0",
@@ -32,15 +39,23 @@ def verify_extracted(root, files):
 def verify(args):
     pack.require(platform.system() == "Windows" and platform.machine().upper() in ("AMD64", "X86_64"),
                  "verification requires a Windows x64 host")
+    replay = args.wave24_python310
+    if replay:
+        pack.require(sys.version_info[:3] == FLOOR and args.sha256 == REPLAY_SHA,
+                     "compatibility replay requires exact CPython 3.10.11 and verified Wave 24 ZIP SHA")
     source = args.source.resolve(strict=True)
     pack.source_check(source)
     received = list(args.download_dir.resolve(strict=True).iterdir())
     pack.require(len(received) == 1 and received[0].name in (pack.ZIPNAME, pack.ZIPNAME + ".zip"),
                  "download must contain only the exact CI ZIP")
+    if replay:
+        pack.require(received[0].stat().st_size == REPLAY_BYTES, "original Wave 24 ZIP byte count changed")
     files, manifest = pack.read_archive(received[0], args.sha256)
     pack.check_zip_against_source(files, source)
-    pack.require(manifest["packager_commit"] == os.environ["GITHUB_SHA"], "package from a different CI commit")
-    pack.require(manifest["ci_run"] == f"https://github.com/{pack.REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+    artifact_commit = REPLAY_PACKAGER if replay else os.environ["GITHUB_SHA"]
+    artifact_run = REPLAY_RUN if replay else int(os.environ["GITHUB_RUN_ID"])
+    pack.require(manifest["packager_commit"] == artifact_commit, "package from a different CI commit")
+    pack.require(manifest["ci_run"] == f"https://github.com/{pack.REPO}/actions/runs/{artifact_run}",
                  "package from a different CI run")
     pack.require(manifest["rust"]["host"] == pack.WTRIPLE and manifest["rust"]["release"] == pack.RUST,
                  "incorrect Rust provenance")
@@ -76,16 +91,33 @@ def verify(args):
         startup = pack.command([str(exe)], cwd=other, timeout=20).strip()
         pack.require(startup == "AArch64 countdown: interpreter=0; native Win64=0; budget 12 exact.",
                      "unexpected no-argument executable startup")
-        launcher = shutil.which("py")
+        # The replay must use the official setup action's exact interpreter,
+        # not whatever a preinstalled py -3 launcher selects.
+        launcher = None if replay else shutil.which("py")
         py = [launcher, "-3", "-B"] if launcher else [sys.executable, "-B"]
         environment = json.loads(pack.command(py + ["-c", (
             "import json, platform, struct, sys, tkinter as tk; "
-            "print(json.dumps({'python': platform.python_version(), 'bits':struct.calcsize('P')*8,"
-            "'tk':tk.TkVersion,'tcl_patchlevel':tk.Tcl().eval('info patchlevel'),"
-            "'version':list(sys.version_info[:2])}))"
+            "root = tk.Tk(); root.withdraw(); root.update_idletasks(); "
+            "data = {'python':platform.python_version(), 'bits':struct.calcsize('P')*8,"
+            "'tk_patchlevel':root.tk.call('package','provide','Tk'),"
+            "'tcl_patchlevel':root.tk.call('info','patchlevel'),"
+            "'probe_visible':bool(root.winfo_viewable()),'version':list(sys.version_info[:3])}; "
+            "root.destroy(); print(json.dumps(data))"
         )], cwd=other, timeout=20))
-        pack.require(environment["bits"] == 64 and environment["version"] >= [3, 10],
+        pack.require(environment["bits"] == 64 and environment["version"][:2] >= [3, 10]
+                     and environment["probe_visible"] is False,
                      "documented Python/Tk requirement was not met")
+        if replay:
+            pack.require(environment["version"] == list(FLOOR), "wrong Python actually ran the CLI and Tk probes")
+            pack.require(any(name.lower() == "vcruntime140.dll" for name in scan),
+                         "expected published executable CRT import")
+        crt = {
+            "vcruntime140_direct_import": any(name.lower() == "vcruntime140.dll" for name in scan),
+            "vcruntime140_present_in_runner_system32":
+                (Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/VCRUNTIME140.dll").is_file(),
+            "dll_redistributed": False,
+            "host_without_crt_tested": False,
+        }
         help_text = pack.command(py + [str(extracted / "runtime_frontend/window.py"), "--help"], cwd=other, timeout=20)
         pack.require("--settings-apk" in help_text, "documented GUI launch command did not import")
         adapter_out = tmp / "adapter.json"
@@ -114,6 +146,9 @@ def verify(args):
         evidence = {
             "source_commit": pack.SOURCE,
             "packager_commit": manifest["packager_commit"],
+            "verification_commit": os.environ["GITHUB_SHA"],
+            "zip_artifact_run": artifact_run,
+            "zip_artifact_id": REPLAY_ARTIFACT if replay else None,
             "zip_sha256": args.sha256,
             "zip_bytes": received[0].stat().st_size,
             "member_checksums_passed": len(files),
@@ -121,7 +156,9 @@ def verify(args):
             "windows_import_libraries": scan,
             "rust": manifest["rust"],
             "actual_python_tk": environment,
-            "launcher": "py -3" if launcher else "installed python",
+            "launcher": "explicit CPython 3.10.11 x64" if replay else ("py -3" if launcher else "installed python"),
+            "minimum_compatibility_replay": replay,
+            "windows_crt": crt,
             "exact_download_reverified": True,
             "extracted_paths_with_spaces": True,
             "exe_and_tk_launched_from_unrelated_cwd": True,
@@ -138,7 +175,10 @@ def verify(args):
             f.write("## Verified exact Windows x64 demo ZIP\n\n")
             f.write(f"- {pack.ZIPNAME} SHA-256: {args.sha256}\n")
             f.write(f"- Source: {pack.SOURCE}, {len(files)} checksum-verified ZIP members.\n")
-            f.write(f"- Python {environment['python']} x64, Tcl {environment['tcl_patchlevel']}, Tk {environment['tk']}.\n")
+            f.write(f"- Python {environment['python']} x64, Tcl {environment['tcl_patchlevel']}, Tk {environment['tk_patchlevel']}.\n")
+            if replay:
+                f.write("- Exact Wave 24 package, not rebuilt. Earlier verification used Python 3.15.3 x64.\n")
+                f.write("- CPython 3.10 is end-of-life; this is a compatibility replay, not an installation recommendation.\n")
             f.write("- CLI and actual withdrawn Tk exercised from another directory, with spaces in extracted paths.\n")
             f.write("- Settings 0 → 1 → 2 → Summary: 2 → Back to 2 → 3 → Summary: 3 → cold 0.\n")
             f.write("- Original APK required separately; no visible desktop or Android device was tested.\n")
@@ -150,6 +190,8 @@ def main():
     p.add_argument("--download-dir", type=Path, required=True)
     p.add_argument("--sha256", required=True)
     p.add_argument("--apk", type=Path, required=True)
+    p.add_argument("--wave24-python310", action="store_true",
+                   help="replay only the exact published Wave 24 ZIP with CPython 3.10.11")
     verify(p.parse_args())
 
 
