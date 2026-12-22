@@ -1,0 +1,108 @@
+name: Independent owned Pocket Rally APK baseline
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-31
+
+permissions:
+  contents: read
+
+jobs:
+  pin-ordinary-apk:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    outputs:
+      apk_sha256: ${{ steps.pin.outputs.apk_sha256 }}
+      apk_bytes: ${{ steps.pin.outputs.apk_bytes }}
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build ordinary AGP debug APK, verify, and pin the exact bytes
+        id: pin
+        shell: pwsh
+        run: ./fixtures/scorekeeper_sdk/build-owned-apk.ps1 -OutputDirectory owned-apk
+      - name: Freeze the signed owned fixture separately before any runtime attempt
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pocket-rally-signed-owned-apk
+          path: |
+            owned-apk/pocket-rally.apk
+            owned-apk/SHA256SUMS
+            owned-apk/signing-verification.txt
+            owned-apk/sdk-badging.txt
+            owned-apk/build-provenance.json
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-baseline:
+    needs: pin-ordinary-apk
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: wave31
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a65156532986057f5adc497abe1f94c0592cdbc3
+          path: wave30
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.pin-ordinary-apk.outputs.artifact_id }}
+          path: pinned-pocket-rally
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Build unchanged Wave 30 Windows x64 Release runtime
+        shell: pwsh
+        working-directory: wave30
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+      - name: Observe the signed Pocket Rally baseline, not a device or GUI
+        shell: pwsh
+        env:
+          APK_PIN: ${{ needs.pin-ordinary-apk.outputs.apk_sha256 }}
+          APK_BYTES: ${{ needs.pin-ordinary-apk.outputs.apk_bytes }}
+        run: |
+          python -B wave31/fixtures/scorekeeper_sdk/probe-owned-apk.py --runtime wave30 --fixture pinned-pocket-rally --expected-sha256 "$env:APK_PIN" --expected-bytes "$env:APK_BYTES" --out qualification-proof/pocket-rally.json
+      - name: Retrieve the exact original Settings regression control
+        if: ${{ always() && hashFiles('qualification-proof/pocket-rally.json') != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-settings
+      - name: Verify Settings on the same unchanged signed runtime worker
+        if: ${{ always() && hashFiles('pinned-settings/settings-summary.apk') != '' }}
+        shell: pwsh
+        working-directory: wave30
+        run: |
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe --apk ../pinned-settings/settings-summary.apk --out ../qualification-proof/settings-control.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content -LiteralPath ../qualification-proof/settings-control.json
+      - name: Preserve the sanitized observed stop or behavior and positive control
+        if: ${{ always() && hashFiles('qualification-proof/pocket-rally.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pocket-rally-wave30-qualification
+          path: qualification-proof/*.json
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,6 @@
+<resources>
+    <string name="title">Pocket Rally</string>
+    <string name="score">Score: %1$d</string>
+    <string name="pair">Pair (+2)</string>
+    <string name="bonus">Bonus (+5)</string>
+</resources>
