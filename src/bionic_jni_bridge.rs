@@ -297,7 +297,7 @@ const MAX_MEMSET_BYTES: usize = 4096;
 const MAX_JSTRINGS: usize = 256;
 const MAX_MUTEXES: usize = 256;
 const MAX_CONDS: usize = 256;
-const MAX_TLS_KEYS: usize = 128;
+const MAX_TSD_KEYS: usize = 128;
 const MAX_REGISTER_NATIVES: usize = 64;
 const MAX_WRITE_BYTES: usize = 4096;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
@@ -2377,8 +2377,9 @@ pub struct BionicJniBridge {
     threads: BTreeMap<u64, ThreadRecord>,
     next_thread_id: u64,
     thread_name: String,
-    tls_keys: BTreeMap<u32, u64>,
-    tls_values: BTreeMap<u32, u64>,
+    tsd_keys: BTreeSet<u32>,
+    // Values belong to the current logical guest pthread, not to ELF PT_TLS.
+    tsd_values: BTreeMap<u32, u64>,
     next_tls_key: u32,
     pid: u64,
     tid: u64,
@@ -4465,8 +4466,8 @@ impl BionicJniBridge {
             threads: BTreeMap::new(),
             next_thread_id: DEFAULT_TID + 1,
             thread_name: "main".to_owned(),
-            tls_keys: BTreeMap::new(),
-            tls_values: BTreeMap::new(),
+            tsd_keys: BTreeSet::new(),
+            tsd_values: BTreeMap::new(),
             next_tls_key: 1,
             pid: DEFAULT_PID,
             tid: DEFAULT_TID,
@@ -4649,6 +4650,11 @@ impl BionicJniBridge {
     }
 
     pub fn set_pid_tid(&mut self, pid: u64, tid: u64) {
+        // This host helper resets the synthetic identity; it does not resume
+        // a previously retained pthread context.
+        if (self.pid, self.tid) != (pid, tid) {
+            self.tsd_values.clear();
+        }
         self.pid = pid;
         self.tid = tid;
     }
@@ -7282,6 +7288,7 @@ impl BionicJniBridge {
                 self.next_thread_id = next_tid;
                 let parent_tid = std::mem::replace(&mut self.tid, tid);
                 let parent_tp = std::mem::replace(&mut self.tp, child_tls.map(|block| block.tp));
+                let parent_tsd = std::mem::take(&mut self.tsd_values);
                 self.running_children += 1;
                 let res = self.call_with_sp(
                     start_va,
@@ -7292,6 +7299,10 @@ impl BionicJniBridge {
                 self.running_children -= 1;
                 self.tid = parent_tid;
                 self.tp = parent_tp;
+                self.tsd_values = parent_tsd;
+                // A child may delete a process-wide key while this parent is
+                // suspended. IDs are not reissued, so ignore all deleted slots.
+                self.tsd_values.retain(|key, _| self.tsd_keys.contains(key));
                 // The task is synchronous: lifetime ends now, not when the
                 // parent joins. Join retains only an opaque scalar result.
                 self.free_child_resources(stack_base, child_tls)?;
@@ -7702,8 +7713,8 @@ impl BionicJniBridge {
             }
             TrapId::PthreadKeyDelete => {
                 let key = a0 as u32;
-                if self.tls_keys.remove(&key).is_some() {
-                    self.tls_values.remove(&key);
+                if self.tsd_keys.remove(&key) {
+                    self.tsd_values.remove(&key);
                     Ok(0)
                 } else {
                     Ok(u64::from(EINVAL as u32))
@@ -12189,7 +12200,11 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) || (a1 != 0 && !a1.is_multiple_of(4)) {
                     return Ok(u64::from(EINVAL as u32));
                 }
-                if self.tls_keys.len() >= MAX_TLS_KEYS {
+                if a1 != 0 {
+                    // This synchronous bridge does not run TSD destructors.
+                    return Ok(u64::from(ENOTSUP as u32));
+                }
+                if self.tsd_keys.len() >= MAX_TSD_KEYS {
                     return Ok(u64::from(EAGAIN as u32));
                 }
                 let key = self.next_tls_key;
@@ -12198,22 +12213,26 @@ impl BionicJniBridge {
                 };
                 self.arena.memory_mut().write_u32(a0, key)?;
                 self.next_tls_key = next;
-                self.tls_keys.insert(key, a1);
+                self.tsd_keys.insert(key);
                 Ok(0)
             }
             TrapId::PthreadGetSpecific => {
                 let key = a0 as u32;
-                if !self.tls_keys.contains_key(&key) {
+                if !self.tsd_keys.contains(&key) {
                     return Ok(0);
                 }
-                Ok(self.tls_values.get(&key).copied().unwrap_or(0))
+                Ok(self.tsd_values.get(&key).copied().unwrap_or(0))
             }
             TrapId::PthreadSetSpecific => {
                 let key = a0 as u32;
-                if !self.tls_keys.contains_key(&key) {
+                if !self.tsd_keys.contains(&key) {
                     return Ok(u64::from(EINVAL as u32));
                 }
-                self.tls_values.insert(key, a1);
+                if a1 == 0 {
+                    self.tsd_values.remove(&key);
+                } else {
+                    self.tsd_values.insert(key, a1);
+                }
                 Ok(0)
             }
             TrapId::DlOpen => {
@@ -13186,3 +13205,7 @@ mod owned_sinf;
 #[cfg(test)]
 #[path = "../fixtures/arm_egl_uniform_1f/owned_uniform_1f.rs"]
 mod owned_uniform_1f;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_tsd/owned_tsd.rs"]
+mod owned_tsd;
