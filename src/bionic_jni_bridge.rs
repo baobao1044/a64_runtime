@@ -12983,3 +12983,7 @@ mod tests {
         assert_eq!(free_out.live_alloc_count, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_pbuffer/owned_pbuffer.rs"]
+mod owned_pbuffer;
