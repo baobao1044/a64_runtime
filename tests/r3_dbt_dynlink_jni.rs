@@ -824,3 +824,211 @@ fn bionic_direct_stub_call_and_tail_call_return_cleanly() {
     assert_eq!(bridge.live_alloc_count(), 0);
     assert_eq!(bridge.live_alloc_bytes(), 0);
 }
+
+#[test]
+fn cooperative_guest_pthreads_get_fresh_elf_tls_and_preserve_parent() {
+    // build_two_dsos() supplies an ELF PT_TLS whose first u32 is 10 and
+    // whose next u32 is .tbss (zero), at TP+32 by the fixture's alignment.
+    // This invokes real guest ARM64 threads through the existing bounded,
+    // synchronous pthread bridge, not host threads or pthread-key TSD.
+    const TLS_OFFSET: u64 = 32;
+    const DATA: u64 = 0x5000_0000;
+    const CODE: u64 = 0x5001_0000;
+    const PARENT_MARKER: u64 = 0x0000_00a1_0000_0011;
+    const FIRST_MARKER: u64 = 0x0000_00b2_0000_0022;
+    const SECOND_MARKER: u64 = 0x0000_00c3_0000_0033;
+    const OUTER_MARKER: u64 = 0x0000_00d4_0000_0044;
+    const INNER_MARKER: u64 = 0x0000_00e5_0000_0055;
+    let (helper, app) = build_two_dsos();
+    let mut bridge = BionicJniBridge::link(&[("libhelper.so", &helper), ("libapp.so", &app)])
+        .expect("owned ELF with PT_TLS template");
+    let imports = BionicJniBridge::bionic_imports();
+    let parent_tid = bridge.tid();
+    let parent_tp = bridge.thread_pointer().expect("parent PT_TLS installed");
+    let accounting = (
+        bridge.live_alloc_count(),
+        bridge.live_alloc_bytes(),
+        bridge.active_thread_count(),
+    );
+    bridge.memory_mut().map(DATA, 4096, Perms::READ_WRITE, &[]).unwrap();
+
+    // Input record [pthread_self address, packed .tdata/.tbss marker].
+    // Output record [observed TP, original TLS, post-write TLS, guest TID].
+    // AAPCS64 stack frame preserves the input pointer and LR over BLR.
+    let load = |rt: u32, rn: u32, bytes: u32| 0xf940_0000 | ((bytes / 8) << 10) | (rn << 5) | rt;
+    let store = |rt: u32, rn: u32, bytes: u32| 0xf900_0000 | ((bytes / 8) << 10) | (rn << 5) | rt;
+    let words = [
+        0xd53b_d048, // MRS X8, TPIDR_EL0
+        store(8, 0, 16),
+        enc_addsub_imm(true, false, false, 8, 8, TLS_OFFSET as u32),
+        load(9, 8, 0),
+        store(9, 0, 24),
+        load(9, 0, 8),
+        store(9, 8, 0),
+        load(10, 8, 0),
+        store(10, 0, 32),
+        enc_stp_ldp(true, 3, false, -2, 30, 31, 0),
+        load(16, 0, 0),
+        0xd63f_0200, // BLR X16 -> guest pthread_self trap
+        enc_addsub_imm(true, false, false, 9, 0, 0),
+        enc_stp_ldp(true, 1, true, 2, 30, 31, 8),
+        store(9, 8, 40),
+        load(0, 8, 8), // return the packed two-word marker
+        RET,
+        0xd53b_d040, // parent read-only helper: MRS X0, TPIDR_EL0
+        RET,
+        // Nested entry: mutate outer TLS, then call real pthread_create from
+        // guest code and verify the suspended outer CPU's TLS on return.
+        0xd53b_d048, // MRS X8, TPIDR_EL0
+        store(8, 0, 32),
+        enc_addsub_imm(true, false, false, 8, 8, TLS_OFFSET as u32),
+        load(9, 8, 0),
+        store(9, 0, 48),
+        load(9, 0, 64),
+        store(9, 8, 0),
+        enc_stp_ldp(true, 3, false, -2, 30, 31, 0),
+        load(16, 0, 0), // pthread_create pointer
+        load(2, 0, 16), // inner entry
+        load(3, 0, 24), // inner argument
+        enc_addsub_imm(true, false, false, 0, 0, 8), // inner TID slot
+        enc_movz(true, 1, 0, 0), // default attributes
+        0xd63f_0200, // BLR X16
+        enc_stp_ldp(true, 1, true, 2, 30, 31, 8),
+        store(0, 8, 80), // pthread_create status
+        0xd53b_d049, // MRS X9, TPIDR_EL0
+        store(9, 8, 40),
+        enc_addsub_imm(true, false, false, 9, 9, TLS_OFFSET as u32),
+        load(10, 9, 0),
+        store(10, 8, 56),
+        load(0, 8, 64),
+        RET,
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    bridge.memory_mut().map(CODE, bytes.len(), Perms::READ_EXECUTE, &bytes).unwrap();
+    let parent_readback = CODE + 17 * 4;
+    let nested_entry = CODE + 19 * 4;
+    let memory_accounting = (bridge.memory().mapped_bytes(), bridge.memory().region_count());
+    let args = [DATA, DATA + 0x40, DATA + 0x80];
+    for (&arg, marker) in args.iter().zip([PARENT_MARKER, FIRST_MARKER, SECOND_MARKER]) {
+        bridge.memory_mut().write_u64(arg, imports["pthread_self"]).unwrap();
+        bridge.memory_mut().write_u64(arg + 8, marker).unwrap();
+    }
+
+    let parent = bridge.call(CODE, &[args[0]], 128).unwrap();
+    assert_eq!(parent.x0, PARENT_MARKER);
+    assert!(parent.instructions > 0);
+    assert_eq!(parent.trap_calls, 1);
+    assert_eq!(bridge.memory().read_u64(args[0] + 16).unwrap(), parent_tp);
+    assert_eq!(bridge.memory().read_u64(args[0] + 24).unwrap(), 10);
+    assert_eq!(bridge.memory().read_u64(args[0] + 40).unwrap(), parent_tid);
+
+    let mut tids = Vec::new();
+    let mut child_tps = Vec::new();
+    let mut child_values = Vec::new();
+    let mut sibling_instructions = Vec::new();
+    for (slot, marker) in [FIRST_MARKER, SECOND_MARKER].into_iter().enumerate() {
+        let arg = args[slot + 1];
+        let tid_cell = DATA + 0xc0 + slot as u64 * 8;
+        let result_cell = DATA + 0xe0 + slot as u64 * 8;
+        let create = bridge.call(imports["pthread_create"], &[tid_cell, 0, CODE, arg], 128).unwrap();
+        assert_eq!(create.x0, 0);
+        assert!(create.instructions > 0);
+        sibling_instructions.push(create.instructions);
+        assert_eq!(create.trap_calls, 2); // create itself and the child's pthread_self
+        let tid = bridge.memory().read_u64(tid_cell).unwrap();
+        assert_ne!(tid, parent_tid);
+        assert!(!tids.contains(&tid));
+        tids.push(tid);
+        assert_eq!(bridge.memory().read_u64(arg + 40).unwrap(), tid);
+        let child_tp = bridge.memory().read_u64(arg + 16).unwrap();
+        assert_ne!(child_tp, 0);
+        assert_ne!(child_tp, parent_tp);
+        assert!(!child_tps.contains(&child_tp));
+        child_tps.push(child_tp);
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), memory_accounting);
+        assert_eq!(bridge.memory().read_u64(arg + 24).unwrap(), 10);
+        assert_eq!(bridge.memory().read_u64(arg + 32).unwrap(), marker);
+        assert_eq!(bridge.tid(), parent_tid);
+        assert_eq!(bridge.call(parent_readback, &[], 16).unwrap().x0, parent_tp);
+        assert_eq!(bridge.memory().read_u64(parent_tp + TLS_OFFSET).unwrap(), PARENT_MARKER);
+        assert_eq!(bridge.call(imports["pthread_join"], &[tid, result_cell], 64).unwrap().x0, 0);
+        let observed = bridge.memory().read_u64(result_cell).unwrap();
+        assert_eq!(observed, marker);
+        child_values.push([observed as u32, (observed >> 32) as u32]);
+        assert_eq!(
+            (bridge.live_alloc_count(), bridge.live_alloc_bytes(), bridge.active_thread_count()),
+            accounting,
+        );
+    }
+
+    let outer_tid_cell = DATA + 0x100;
+    let outer = DATA + 0x140;
+    let inner = DATA + 0x200;
+    for (address, value) in [
+        (outer, imports["pthread_create"]),
+        (outer + 16, CODE),
+        (outer + 24, inner),
+        (outer + 64, OUTER_MARKER),
+        (inner, imports["pthread_self"]),
+        (inner + 8, INNER_MARKER),
+    ] {
+        bridge.memory_mut().write_u64(address, value).unwrap();
+    }
+    let nested = bridge.call(imports["pthread_create"], &[outer_tid_cell, 0, nested_entry, outer], 256).unwrap();
+    assert_eq!(nested.x0, 0);
+    assert!(nested.instructions > 0);
+    assert_eq!(nested.trap_calls, 3);
+    assert_eq!(bridge.memory().read_u64(outer + 80).unwrap(), 0);
+    let outer_tp = bridge.memory().read_u64(outer + 32).unwrap();
+    let inner_tp = bridge.memory().read_u64(inner + 16).unwrap();
+    assert_eq!(bridge.memory().read_u64(outer + 40).unwrap(), outer_tp);
+    assert_eq!(bridge.memory().read_u64(outer + 48).unwrap(), 10);
+    assert_eq!(bridge.memory().read_u64(outer + 56).unwrap(), OUTER_MARKER);
+    assert_eq!(bridge.memory().read_u64(inner + 24).unwrap(), 10);
+    assert_eq!(bridge.memory().read_u64(inner + 32).unwrap(), INNER_MARKER);
+    for tp in [outer_tp, inner_tp] {
+        assert_ne!(tp, 0);
+        assert_ne!(tp, parent_tp);
+        assert!(!child_tps.contains(&tp));
+        child_tps.push(tp);
+    }
+    assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), memory_accounting);
+    let outer_tid = bridge.memory().read_u64(outer_tid_cell).unwrap();
+    let inner_tid = bridge.memory().read_u64(outer + 8).unwrap();
+    assert_eq!(bridge.memory().read_u64(inner + 40).unwrap(), inner_tid);
+    let mut nested_values = Vec::new();
+    for (tid, marker) in [(inner_tid, INNER_MARKER), (outer_tid, OUTER_MARKER)] {
+        assert_ne!(tid, parent_tid);
+        assert!(!tids.contains(&tid));
+        tids.push(tid);
+        let result_cell = DATA + 0x108;
+        assert_eq!(bridge.call(imports["pthread_join"], &[tid, result_cell], 64).unwrap().x0, 0);
+        let observed = bridge.memory().read_u64(result_cell).unwrap();
+        assert_eq!(observed, marker);
+        nested_values.push([observed as u32, (observed >> 32) as u32]);
+    }
+    assert_eq!(bridge.tid(), parent_tid);
+    assert_eq!(bridge.call(parent_readback, &[], 16).unwrap().x0, parent_tp);
+    assert_eq!(bridge.memory().read_u64(parent_tp + TLS_OFFSET).unwrap(), PARENT_MARKER);
+    assert_eq!(
+        (bridge.live_alloc_count(), bridge.live_alloc_bytes(), bridge.active_thread_count()),
+        accounting,
+    );
+    let parent_data = bridge.memory().read_u64(parent_tp + TLS_OFFSET).unwrap();
+    println!(
+        concat!(
+            "\nTLS_WAVE22_GUEST {{\"parent\":[{},{}],\"siblings\":{:?},",
+            "\"nested_inner_outer\":{:?},\"distinct_child_tps\":{},",
+            "\"sibling_instructions\":{:?},\"nested_instructions\":{},",
+            "\"mapped_bytes_restored\":true,\"parent_tids_restored\":true}}"
+        ),
+        parent_data as u32,
+        (parent_data >> 32) as u32,
+        child_values,
+        nested_values,
+        child_tps.len(),
+        sibling_instructions,
+        nested.instructions,
+    );
+
+}

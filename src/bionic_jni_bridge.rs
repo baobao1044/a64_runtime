@@ -326,6 +326,10 @@ const MAX_LOG_MSG_BYTES: usize = 1024;
 const MAX_ATEXIT_ENTRIES: usize = 64;
 const MAX_THREADS: usize = 8;
 const THREAD_STACK_BYTES: u64 = 4096;
+// Private guest VA, outside the guest mmap/brk windows. Only actual TLS
+// bytes are mapped, and completed children never recycle a numerical TP.
+const CHILD_TLS_BASE: u64 = MMAP_BASE + MMAP_SPAN;
+const CHILD_TLS_SPAN: u64 = 16 * 1024 * 1024;
 const MAX_QSORT_ITEMS: usize = 128;
 const MAX_QSORT_ELEM_BYTES: usize = 256;
 const MAX_RWLOCKS: usize = 256;
@@ -2058,6 +2062,12 @@ struct AtExitEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildTls {
+    tp: u64,
+    len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThreadRecord {
     detached: bool,
     joined: bool,
@@ -2331,6 +2341,11 @@ pub struct BionicJniBridge {
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
     tp: Option<u64>,
+    tls_template: Option<elf_dynlink::LinkedTlsTemplate>,
+    child_tls_cursor: u64,
+    running_children: usize,
+    #[cfg(test)]
+    dbt_test_steps: (u64, u64, u64), // retired, native entries, interpreter
     jstrings: BTreeMap<u64, String>,
     next_jstring: u64,
     utf_pins: Vec<(u64, u64)>,
@@ -4359,6 +4374,11 @@ impl BionicJniBridge {
             exports: image.exports,
             dl_table,
             tp: image.tp,
+            tls_template: image.tls_template,
+            child_tls_cursor: CHILD_TLS_BASE,
+            running_children: 0,
+            #[cfg(test)]
+            dbt_test_steps: (0, 0, 0),
             jstrings: BTreeMap::new(),
             next_jstring: JSTRING_HANDLE_BASE,
             utf_pins: Vec::new(),
@@ -4941,6 +4961,53 @@ impl BionicJniBridge {
         Ok(())
     }
 
+    fn alloc_child_tls(&mut self) -> Result<Option<ChildTls>, MemError> {
+        let Some(template) = &self.tls_template else {
+            return Ok(None);
+        };
+        let tp = self.child_tls_cursor;
+        // This cursor is page aligned, including at inception. The linker
+        // already bounded and validated the ELF alignment.
+        debug_assert!(tp.is_multiple_of(template.alignment));
+        let offset = usize::try_from(template.tp_offset).map_err(|_| MemError::AddressOverflow)?;
+        let len = offset
+            .checked_add(template.mem_len)
+            .ok_or(MemError::AddressOverflow)?;
+        let init_addr = tp
+            .checked_add(template.tp_offset)
+            .ok_or(MemError::AddressOverflow)?;
+        let end = tp
+            .checked_add(u64::try_from(len).map_err(|_| MemError::AddressOverflow)?)
+            .ok_or(MemError::AddressOverflow)?;
+        let next = page_align_up(end)
+            .filter(|end| *end <= CHILD_TLS_BASE + CHILD_TLS_SPAN)
+            .ok_or(MemError::MemoryLimit)?;
+        let memory = self.arena.memory_mut();
+        memory.map(tp, len, Perms::READ_WRITE, &[])?;
+        // Fresh zero-filled TCB, padding and BSS; never copy the mutable
+        // image of the parent or a completed child.
+        if let Err(e) = memory.write(init_addr, template.bytes()) {
+            memory.unmap_exact(tp, len)?;
+            return Err(e);
+        }
+        self.child_tls_cursor = next;
+        Ok(Some(ChildTls { tp, len }))
+    }
+
+    fn free_child_resources(
+        &mut self,
+        stack_base: u64,
+        child_tls: Option<ChildTls>,
+    ) -> Result<(), BridgeError> {
+        let tls = child_tls
+            .map(|block| self.arena.memory_mut().unmap_exact(block.tp, block.len))
+            .unwrap_or(Ok(()));
+        let stack = self.arena_free(stack_base);
+        // Both cleanup paths were attempted before propagating either error.
+        tls?;
+        stack
+    }
+
     fn write_dlerror_slot(&mut self, msg: &str) -> Result<u64, BridgeError> {
         let mut buf = [0u8; DLERROR_BUF_LEN];
         let copy_len = msg.len().min(DLERROR_BUF_LEN - 1);
@@ -4999,12 +5066,22 @@ impl BionicJniBridge {
         let mut trap_calls = 0u64;
 
         loop {
-            match self.engine.run_with_traps(
+            let stop = self.engine.run_with_traps(
                 &mut cpu,
                 self.arena.memory_mut(),
                 RETURN_SENTINEL,
                 remaining,
-            )? {
+            )?;
+            #[cfg(test)]
+            {
+                let report = match &stop {
+                    DbtStop::Returned(report) | DbtStop::Trap { report, .. } => report,
+                };
+                self.dbt_test_steps.0 += report.instructions;
+                self.dbt_test_steps.1 += report.native_entries;
+                self.dbt_test_steps.2 += report.interpreter_steps;
+            }
+            match stop {
                 DbtStop::Returned(report) => {
                     total_instructions = total_instructions.saturating_add(report.instructions);
                     return Ok(BridgeOutcome {
@@ -7086,9 +7163,10 @@ impl BionicJniBridge {
                 if attr_ptr != 0 {
                     return Ok(u64::from(ENOTSUP as u32));
                 }
-                if self.active_thread_count() >= MAX_THREADS {
+                if self.running_children + self.active_thread_count() >= MAX_THREADS {
                     return Ok(u64::from(EAGAIN as u32));
                 }
+                self.arena.memory().ensure_writable(a0, 8)?;
                 let stack_base = self.arena_malloc(THREAD_STACK_BYTES)?;
                 if stack_base == 0 {
                     return Ok(u64::from(EAGAIN as u32));
@@ -7098,23 +7176,43 @@ impl BionicJniBridge {
                     let _ = self.arena_free(stack_base);
                     return Ok(u64::from(EAGAIN as u32));
                 };
+                let child_tls = match self.alloc_child_tls() {
+                    Ok(block) => block,
+                    Err(
+                        MemError::Overlap
+                        | MemError::RegionLimit
+                        | MemError::MemoryLimit
+                        | MemError::AllocationFailed,
+                    ) => {
+                        self.arena_free(stack_base)?;
+                        return Ok(u64::from(EAGAIN as u32));
+                    }
+                    Err(e) => {
+                        self.arena_free(stack_base)?;
+                        return Err(e.into());
+                    }
+                };
                 if let Err(e) = self.arena.memory_mut().write_u64(a0, tid) {
-                    let _ = self.arena_free(stack_base);
+                    self.free_child_resources(stack_base, child_tls)?;
                     return Err(e.into());
                 }
                 self.next_thread_id = next_tid;
-                let parent_tid = self.tid;
-                self.tid = tid;
+                let parent_tid = std::mem::replace(&mut self.tid, tid);
+                let parent_tp = std::mem::replace(&mut self.tp, child_tls.map(|block| block.tp));
+                self.running_children += 1;
                 let res = self.call_with_sp(
                     start_va,
                     &[arg],
                     stack_base + THREAD_STACK_BYTES,
                     *remaining,
                 );
+                self.running_children -= 1;
                 self.tid = parent_tid;
-                let free_res = self.arena_free(stack_base);
+                self.tp = parent_tp;
+                // The task is synchronous: lifetime ends now, not when the
+                // parent joins. Join retains only an opaque scalar result.
+                self.free_child_resources(stack_base, child_tls)?;
                 let outcome = res?;
-                free_res?;
                 *total_instructions = total_instructions.saturating_add(outcome.instructions);
                 *remaining = remaining.saturating_sub(outcome.instructions);
                 *trap_calls = trap_calls.saturating_add(outcome.trap_calls);
@@ -12430,6 +12528,81 @@ mod tests {
     fn enc_bl(from_off: usize, to_off: usize) -> u32 {
         let delta = (to_off as isize - from_off as isize) >> 2;
         0x9400_0000 | ((delta as u32) & 0x03ff_ffff)
+    }
+
+    #[test]
+    fn cooperative_child_tls_backend_and_cleanup() {
+        let (helper, app) = build_two_dso_bionic_jni_pair();
+        let mut bridge = BionicJniBridge::link(&[("libhelper.so", &helper), ("libapp.so", &app)])
+            .unwrap();
+        let imports = BionicJniBridge::bionic_imports();
+        let entry = bridge.lookup_symbol("helper_sum_and_tls").unwrap();
+        let pthread_out = 0x5002_0000;
+        bridge.memory_mut().map(pthread_out, 16, Perms::READ_WRITE, &[]).unwrap();
+        let parent_tp = bridge.thread_pointer().unwrap();
+        let parent_tid = bridge.tid();
+        bridge.memory_mut().write_u32(parent_tp + 32, 41).unwrap();
+        bridge.memory_mut().write_u32(parent_tp + 36, 102).unwrap();
+        let mapped = (bridge.memory().mapped_bytes(), bridge.memory().region_count());
+        let before = bridge.dbt_test_steps;
+        let created = bridge
+            .call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128)
+            .unwrap();
+        let after = bridge.dbt_test_steps;
+        let trace = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        assert_eq!((created.x0, created.instructions, created.trap_calls), (0, 7, 1));
+        assert_eq!(trace.0, 7); // pthread_create BRK plus the six real AArch64 child instructions.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(trace.1 >= 2 && trace.2 == 0, "{trace:?}");
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        assert_eq!((trace.1, trace.2), (0, 7));
+
+        // The child has already exited; no stack or TLS mapping is held for join.
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!(bridge.live_alloc_count(), 0);
+        let child_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(child_id, parent_tid);
+        assert_eq!(bridge.call(imports["pthread_join"], &[child_id, pthread_out + 8], 10).unwrap().x0, 0);
+        assert_eq!(bridge.memory().read_u64(pthread_out + 8), Ok(10));
+        assert_eq!(bridge.active_thread_count(), 0);
+        assert_eq!(bridge.call(entry, &[6, 0], 32).unwrap().x0, 41);
+        assert_eq!(bridge.memory().read_u32(parent_tp + 36), Ok(102));
+
+        // Budget cuts are ordinary errors: restore parent context and reclaim
+        // both resources even if the child did not finish.
+        let interrupted = bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 2);
+        assert!(matches!(interrupted, Err(BridgeError::Machine(MachineError::BudgetExhausted { .. }))));
+        let incomplete_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(incomplete_id, child_id);
+        assert_eq!(bridge.call(imports["pthread_join"], &[incomplete_id, 0], 10).unwrap().x0, ESRCH as u64);
+        assert_eq!((bridge.thread_pointer(), bridge.tid()), (Some(parent_tp), parent_tid));
+        assert_eq!(bridge.call(entry, &[6, 0], 32).unwrap().x0, 41);
+        assert_eq!(bridge.memory().read_u32(parent_tp + 36), Ok(102));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!((bridge.live_alloc_count(), bridge.active_thread_count()), (0, 0));
+
+        // A subsequent normal child still runs, can be joined, and cleans up.
+        assert_eq!(
+            bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128).unwrap().x0,
+            0
+        );
+        let next_id = bridge.memory().read_u64(pthread_out).unwrap();
+        assert_ne!(next_id, incomplete_id);
+        assert_eq!(bridge.call(imports["pthread_join"], &[next_id, pthread_out + 8], 10).unwrap().x0, 0);
+        assert_eq!(bridge.memory().read_u64(pthread_out + 8), Ok(10));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+
+        bridge.child_tls_cursor = CHILD_TLS_BASE + CHILD_TLS_SPAN;
+        let no_capacity = bridge.call(imports["pthread_create"], &[pthread_out, 0, entry, 6], 128).unwrap();
+        assert_eq!(no_capacity.x0, EAGAIN as u64);
+        assert_eq!(bridge.memory().read_u64(pthread_out), Ok(next_id));
+        assert_eq!((bridge.thread_pointer(), bridge.tid()), (Some(parent_tp), parent_tid));
+        assert_eq!((bridge.memory().mapped_bytes(), bridge.memory().region_count()), mapped);
+        assert_eq!((bridge.live_alloc_count(), bridge.active_thread_count()), (0, 0));
+        println!(
+            "\nTLS_WAVE22_BACKEND retired={} native_entries={} interpreter_steps={} child_initial=10 parent_after=41 budget_cleanup=true join_reclaimed=true exhaustion_eagain=true",
+            trace.0, trace.1, trace.2
+        );
     }
 
     fn enc_adrp(pc_va: u64, target_va: u64, rd: u32) -> u32 {
