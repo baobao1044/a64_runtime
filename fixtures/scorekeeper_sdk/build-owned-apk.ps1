@@ -47,8 +47,6 @@ Invoke-Tool 'python' @('-B', (Join-Path $PSScriptRoot 'probe-owned-apk.py'), '--
 $debugApks = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app/build/outputs/apk/debug') -File -Filter '*.apk')
 if ($debugApks.Count -ne 1) { throw 'Expected exactly one ordinary AGP debug APK.' }
 $original = $debugApks[0].FullName
-$zipCheck = Join-Path (Split-Path -Parent $PSScriptRoot) 'settings_summary/verify-comparator-zip.py'
-Invoke-Tool 'python' @('-B', $zipCheck, $original)
 Invoke-Tool $zipalign @('-c', '4', $original)
 $verification = Invoke-Tool $apksigner @('verify', '--verbose', '--print-certs', $original) | Out-String
 if ($verification -notmatch '(?m)^Verified using v2 scheme .*: true\s*$') { throw 'APK Signature Scheme v2 did not verify.' }
@@ -73,6 +71,14 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), "$sha  pocket-rally.apk" + [char]10, $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'signing-verification.txt'), $verification, $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'sdk-badging.txt'), $badging, $utf8)
+$profilePath = Join-Path $out 'zip-profile.json'
+Invoke-Tool 'python' @('-B', (Join-Path $PSScriptRoot 'probe-owned-apk.py'),
+    '--archive-profile', $apk, '--out', $profilePath)
+$profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+$eligible = $profile.status -in @('canonical', 'official-local-alignment-only')
+if ($profile.apk_sha256 -cne $sha -or $profile.apk_bytes -ne $size) {
+    throw 'ZIP profile does not describe the independently pinned artifact.'
+}
 $proof = [ordered]@{
     project = 'org.a64runtime.scoreboard'
     source_commit = (& git rev-parse HEAD).Trim()
@@ -86,7 +92,10 @@ $proof = [ordered]@{
     licenses_accepted_by_workflow = $false
     signing = 'AGP debug, isolated runner-local Android user home'
     apk_signing_v2_verified = $true
-    zip_and_crc_verified = $true
+    central_zip_extra_fields_verified = $profile.central_directory_extra_fields_verified
+    zip_crc_verified = $profile.archive_crc_verified
+    fixture_zip_profile = $profile.status
+    eligible_for_unchanged_runtime_baseline = $eligible
     zip_alignment_verified = $true
     apk_sha256 = $sha
     apk_bytes = $size
@@ -96,4 +105,5 @@ Write-Output "POCKET_RALLY_APK_SHA256=$sha POCKET_RALLY_APK_BYTES=$size"
 if ($env:GITHUB_OUTPUT) {
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "apk_sha256=$sha"
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "apk_bytes=$size"
+    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "eligible=$($eligible.ToString().ToLowerInvariant())"
 }

@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import runpy
+import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -65,7 +69,9 @@ def sha(path: Path) -> str:
 
 def audit_source() -> str:
     candidate = git(ROOT, "rev-parse", "HEAD")
-    require(git(ROOT, "rev-parse", "HEAD^") == WAVE30, "Wave 31 is not based directly on exact Wave 30")
+    scope = git(ROOT, "rev-list", "--first-parent", f"{WAVE30}..{candidate}").splitlines()
+    require(0 < len(scope) <= 2 and git(ROOT, "rev-parse", f"{scope[-1]}^") == WAVE30,
+            "Wave 31 is not the bounded tests-only branch based on exact Wave 30")
     require(set(git(ROOT, "diff", "--name-only", WAVE30, candidate).splitlines()) == EXPECTED_DIFF,
             "unexpected change outside the independent source and proof harness")
     require(not git(ROOT, "status", "--porcelain", "--untracked-files=no"), "tracked checkout is dirty")
@@ -74,6 +80,78 @@ def audit_source() -> str:
     for relative, digest in SOURCE.items():
         require(sha(HERE / relative) == digest, f"independently authored source changed: {relative}")
     return candidate
+
+
+
+def archive_profile(apk: Path) -> dict:
+    """Distinguish canonical extra fields from standard AGP local alignment.
+
+    This profiles only our official build artifact, after independent signature
+    and zipalign checks. It does not change what the runtime will admit.
+    """
+    report = {"status": "rejected", "phase": "size", "local_alignment_conventions": [],
+              "central_directory_extra_fields_verified": False, "archive_crc_verified": False}
+    try:
+        size = apk.stat().st_size
+        require(0 < size <= LIMIT, "owned APK exceeds the portable fixture size profile")
+        raw = apk.read_bytes()
+        report.update(apk_sha256=hashlib.sha256(raw).hexdigest(), apk_bytes=size)
+        report["phase"] = "central-directory-read"
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            entries = z.infolist()
+            names = [entry.filename for entry in entries]
+            require(len(names) == len(set(names)) and {
+                "AndroidManifest.xml", "classes.dex", "resources.arsc",
+            }.issubset(names), "unexpected owned ZIP manifest/DEX/resource inventory")
+            require(sum(entry.file_size for entry in entries) <= 8 * 1024 * 1024,
+                    "owned fixture exceeds normal expansion limit")
+            strict = runpy.run_path(str(HERE.parent / "settings_summary/verify-comparator-zip.py"))[
+                "require_extra_tlvs"
+            ]
+            report["phase"] = "central-directory-extra"
+            for e in entries:
+                strict(e.extra, f"{e.filename} central directory")
+            report["central_directory_extra_fields_verified"] = True
+
+            report["phase"] = "local-extra"
+            for e in entries:
+                start = e.header_offset
+                require(raw[start:start + 4] == b"PK\x03\x04", f"{e.filename}: missing local ZIP header")
+                name_len, extra_len = struct.unpack_from("<HH", raw, start + 26)
+                extra_start = start + 30 + name_len
+                extra = raw[extra_start:extra_start + extra_len]
+                require(len(extra) == extra_len, f"{e.filename}: truncated local extra area")
+                try:
+                    strict(extra, f"{e.filename} local header")
+                except ValueError:
+                    # AOSP zipflinger uses a zero-filled local padding buffer
+                    # for aligned, stored payloads. Only the exact 4-byte
+                    # alignment on this owned Android resource table is profiled;
+                    # no central-directory or other malformed fields are accepted.
+                    method = struct.unpack_from("<H", raw, start + 8)[0]
+                    local_name = raw[start + 30:extra_start]
+                    allowed = (
+                        e.filename == "resources.arsc" and local_name == b"resources.arsc"
+                        and method == e.compress_type == zipfile.ZIP_STORED
+                        and extra_len == (-extra_start) % 4 and 1 <= extra_len <= 3
+                        and extra == bytes(extra_len)
+                    )
+                    if not allowed:
+                        raise
+                    report["local_alignment_conventions"].append({
+                        "entry": e.filename, "location": "local-file-header",
+                        "zero_padding_bytes": extra_len, "data_alignment": 4,
+                        "strict_zip_tlv_only_would_reject": True,
+                    })
+            report["phase"] = "standard-reader-crc"
+            require(z.testzip() is None, "standard ZIP reader reported a CRC mismatch")
+            report["archive_crc_verified"] = True
+            report["status"] = ("official-local-alignment-only" if report["local_alignment_conventions"]
+                                else "canonical")
+            report["phase"] = "complete"
+    except (ValueError, OSError, zipfile.BadZipFile, struct.error) as e:
+        report["diagnostic"] = str(e)
+    return report
 
 
 def sanitize(stderr, roots) -> str:
@@ -195,6 +273,7 @@ def probe(runtime: Path, apk: Path, digest: str, report: dict) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-only", action="store_true")
+    p.add_argument("--archive-profile", type=Path)
     p.add_argument("--runtime", type=Path)
     p.add_argument("--fixture", type=Path)
     p.add_argument("--expected-sha256")
@@ -205,6 +284,14 @@ def main() -> int:
     source_commit = audit_source()
     print(f"Independent Pocket Rally sources match pins at {source_commit}.")
     if a.source_only:
+        return 0
+    if a.archive_profile is not None:
+        require(a.out is not None, "archive profiling requires a new --out")
+        profile = archive_profile(a.archive_profile)
+        with a.out.open("x", encoding="utf-8") as f:
+            json.dump(profile, f, indent=2)
+            f.write("\n")
+        print(json.dumps(profile, ensure_ascii=True))
         return 0
     require(os.name == "nt", "signed runtime baseline requires the hosted Windows x64 worker")
     require(all((a.runtime, a.fixture, a.expected_sha256, a.expected_bytes, a.out)),
@@ -220,6 +307,12 @@ def main() -> int:
             "downloaded manifest differs from the build pin")
     require(sha(apk) == digest, "download has different bytes than the separately pinned APK")
     provenance = json.loads((fixture / "build-provenance.json").read_text(encoding="utf-8"))
+    archive = json.loads((fixture / "zip-profile.json").read_text(encoding="utf-8"))
+    require(archive["apk_sha256"] == digest and archive["apk_bytes"] == a.expected_bytes
+            and archive["central_directory_extra_fields_verified"] is True
+            and archive["archive_crc_verified"] is True
+            and archive["status"] in {"canonical", "official-local-alignment-only"},
+            "strict central/CRC or exact local alignment profiling did not permit this fixture baseline")
     require(provenance["project"] == APP and provenance["source_commit"] == source_commit
             and provenance["apk_sha256"] == digest and provenance["apk_bytes"] == a.expected_bytes
             and provenance["apk_signing_v2_verified"] is True,
@@ -231,6 +324,7 @@ def main() -> int:
     report = {
         "fixture": APP, "fixture_source_commit": source_commit, "apk_sha256": digest,
         "apk_bytes": a.expected_bytes, "official_apksigner_v2_verified_at_build": True,
+        "fixture_zip_profile": archive,
         "runtime_commit": WAVE30, "runtime_exe_sha256": sha(exe),
         "command": ["a64_runtime.exe", "apk-portable-input-verified", APK_NAME, digest, str(FUEL)],
         "headless_windows_worker": True, "android_device_run": False, "visible_window": False,

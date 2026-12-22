@@ -14,7 +14,12 @@ ordinary AGP 8.6.1, and [checksum-pinned Gradle 8.7][gradle]. It permits only
 pre-existing SDK license configuration and disables SDK downloads. AGP's
 isolated runner-local debug signer is test-only. The workflow checks ZIP/CRC,
 alignment and APK Signature Scheme v2, then uploads the signed byte-identical
-APK and its provenance before attempting execution. The signer and Gradle
+APK and its provenance before attempting execution. The fixture-only report
+checks every central extra field and archive CRC; it distinguishes canonical
+local extras from a short, zero-filled local alignment pad on the stored
+Android resource table ([AOSP zipflinger][zipflinger]). Other failures stop
+the comparison before the runtime is invoked. This does not change the
+independent runtime admission checks. The signer and Gradle
 caches are not artifacts. A new build may generate a different signature;
 replay the exact APK artifact and pin from the original run rather than
 treating a rebuild as the same input.
@@ -30,3 +35,5 @@ session handles. This is a headless desktop worker baseline, not visual
 comparison, native Android execution, or evidence from an Android device.
 
 [gradle]: https://gradle.org/release-checksums/
+
+[zipflinger]: https://android.googlesource.com/platform/tools/base/+/refs/heads/mirror-goog-studio-main/zipflinger/src/com/android/zipflinger/LocalFileHeader.java
