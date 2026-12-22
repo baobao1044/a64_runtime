@@ -123,6 +123,7 @@ mod tests {
         assert_eq!(line(&mut &b"QUIT\r\n"[..]).unwrap(), "QUIT");
     }
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn stops_after_32_calls_and_never_publishes_result_on_error() {
         let mut run = String::new();
         for i in 1..=33 {
@@ -136,5 +137,14 @@ mod tests {
         let out = std::str::from_utf8(&out).unwrap();
         assert_eq!(out.lines().filter(|s| s.starts_with("RESULT ")).count(), 32);
         assert!(!out.contains("RESULT 33 "));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_signed_service_stays_closed_without_cng() {
+        let mut out = Vec::new();
+        let err = serve(FIXTURE, &b"QUIT\n"[..], &mut out).unwrap_err();
+        assert!(err.starts_with("signature verification:") && err.contains("UnsupportedPlatform"), "{err}");
+        assert!(out.is_empty());
     }
 }

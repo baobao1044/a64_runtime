@@ -279,6 +279,7 @@ mod tests {
     const UNSIGNED: &[u8] = include_bytes!("../fixtures/binder_activity/binder-activity.apk");
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn genuine_callback_writes_field_and_lifecycle_connections_stay_scoped() {
         let mut out = Vec::new();
         let script=b"STATE 1\nROUND 2 92\nSTATE 3\nDISCONNECT\nSTATE 4\nROUND 5 95\nRECONNECT\nSTATE 6\nQUIT\n";
@@ -291,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn guest_finally_and_callback_catch_never_publish_a_partial_field() {
         let mut out = Vec::new();
         serve(SIGNED, &b"FAULT 1\nSTATE 2\nQUIT\n"[..], &mut out).unwrap();
@@ -303,10 +305,17 @@ mod tests {
     }
 
     #[test]
-    fn unverified_apk_and_invalid_sequence_fail_without_guest_result() {
+    fn unsigned_archive_is_rejected_without_guest_output() {
         let mut out = Vec::new();
         assert!(serve(UNSIGNED, &b"QUIT\n"[..], &mut out).is_err());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
+    fn unverified_apk_and_invalid_sequence_fail_without_guest_result() {
+        // The unsigned case is covered independently above on every host;
+        // sequence handling here requires successful signed guest startup.
         let mut out = Vec::new();
         let err = serve(SIGNED, &b"ROUND 2 92\nQUIT\n"[..], &mut out).unwrap_err();
         assert_eq!(err, "out-of-order sequence");

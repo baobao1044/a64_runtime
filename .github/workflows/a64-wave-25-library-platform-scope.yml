@@ -1,0 +1,53 @@
+name: Owned Release library platform scope
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-25
+
+permissions:
+  contents: read
+
+jobs:
+  compare-release-library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: wave25
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f2d132d315034b1065d145135126adac650500cf
+          path: wave23
+          persist-credentials: false
+      - name: Install the pinned host Rust compiler
+        shell: bash
+        env:
+          RUST_TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$RUST_TRIPLE" --profile minimal
+      - name: Compare and audit both full Release suites by individual test name
+        shell: bash
+        env:
+          RUST_TRIPLE: ${{ matrix.triple }}
+        run: python -B wave25/scripts/check-wave25-library.py --baseline wave23 --candidate wave25 --triple "$RUST_TRIPLE" --out wave25-proof/report.json
+      - name: Preserve sanitized comparison
+        if: ${{ always() && hashFiles('wave25-proof/report.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave25-release-library-${{ matrix.label }}
+          path: wave25-proof/report.json
+          retention-days: 30
+          if-no-files-found: error

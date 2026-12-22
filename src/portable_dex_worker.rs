@@ -316,6 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn same_signed_manifest_launch_runs_when_owned_dex_units_swap() {
         let a = run_owned_multidex_lifecycle(DEX_PRIMARY, 1024).unwrap();
         let b = run_owned_multidex_lifecycle(DEX_SECONDARY, 1024).unwrap();
@@ -345,6 +346,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn multidef_and_integrity_errors_do_not_produce_a_lifecycle_result() {
         let bad = run_owned_multidex_lifecycle(DEX_DUPLICATE, 1024)
             .err()
@@ -368,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn typed_fields_keep_inherited_slots_and_two_live_objects_separate() {
         for n in [-5i32, 0, 7, i32::MAX, i32::MIN] {
             let result = run_owned(FIELD_ALPHA, Task::Fields, n, 1024).unwrap();
@@ -376,6 +379,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "built-in owned fixture byte pin requires Windows CNG")]
     fn real_signed_manifest_launcher_runs_and_report_reads_same_owned_receiver() {
         let result = run_owned_lifecycle(FIELD_ACTIVITY, 1024).unwrap();
         assert_eq!(result.value, 21);
@@ -389,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "built-in owned fixture byte pin requires Windows CNG")]
     fn lifecycle_launcher_is_validated_after_signature_and_caller_pin() {
         let unsigned = include_bytes!("../fixtures/portable_fields/portable-fields-activity.apk");
         let err = run_owned_lifecycle(unsigned, 1024).unwrap_err();
@@ -401,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn independent_owned_packages_show_virtual_override_inheritance_and_integer_flow() {
         for (apk, x, want, declared, actual, receiver) in [
             (
@@ -437,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "signed owned APK admission requires Windows CNG")]
     fn unsupported_external_call_and_low_fuel_do_not_complete() {
         let bad = run_owned(ALPHA, Task::UnsupportedControl, -35, 1024).unwrap_err();
         assert!(
@@ -462,5 +469,17 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owned_signed_dex_launch_fails_closed_without_cng() {
+        let worker = run_owned(ALPHA, Task::Run, 5, 1024).unwrap_err();
+        assert!(
+            worker.starts_with("signature verification:") && worker.contains("UnsupportedPlatform"),
+            "{worker}"
+        );
+        let built_in = run_owned_lifecycle(FIELD_ACTIVITY, 1024).unwrap_err();
+        assert_eq!(built_in, "built-in lifecycle byte pin: UnsupportedHost");
     }
 }
