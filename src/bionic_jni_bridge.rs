@@ -2345,6 +2345,7 @@ pub struct BionicJniBridge {
     arena: GuestArena,
     engine: DbtEngine,
     gles_float_abi: GlesFloatAbi,
+    sinf_aapcs64: bool,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
@@ -4295,6 +4296,16 @@ impl BionicJniBridge {
         Ok(bridge)
     }
 
+    /// Link an owned DSO with AAPCS64 S0 input and S0 result for `sinf` only.
+    ///
+    /// All other traps keep the legacy ABI. The default link path, other
+    /// opt-ins and APK entry points do not select this convention.
+    pub fn link_with_aapcs64_sinf(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.sinf_aapcs64 = true;
+        Ok(bridge)
+    }
+
     /// Construct a bridge from an already-linked `LinkedImage`.
     pub fn from_linked(mut image: LinkedImage) -> Result<Self, BridgeError> {
         // 1. Map TRAP_PAGE (Perms::EXECUTE) with [BRK #trap_id; RET] stubs.
@@ -4402,6 +4413,7 @@ impl BionicJniBridge {
             arena,
             engine: DbtEngine::new(),
             gles_float_abi: GlesFloatAbi::Legacy,
+            sinf_aapcs64: false,
             dsos: image.dsos,
             exports: image.exports,
             dl_table,
@@ -5098,7 +5110,8 @@ impl BionicJniBridge {
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
         // One FP/SIMD bank per guest call, shared by its successive trap slices.
-        let mut vecs = (self.gles_float_abi != GlesFloatAbi::Legacy).then(VecRegs::default);
+        let mut vecs =
+            (self.sinf_aapcs64 || self.gles_float_abi != GlesFloatAbi::Legacy).then(VecRegs::default);
 
         loop {
             let mem = self.arena.memory_mut();
@@ -5141,7 +5154,7 @@ impl BionicJniBridge {
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
-                        vecs.as_ref(),
+                        vecs.as_mut(),
                         &mut remaining,
                         &mut total_instructions,
                         &mut trap_calls,
@@ -6934,7 +6947,7 @@ impl BionicJniBridge {
         &mut self,
         trap: TrapId,
         cpu: &mut CpuState,
-        vecs: Option<&VecRegs>,
+        vecs: Option<&mut VecRegs>,
         remaining: &mut u64,
         total_instructions: &mut u64,
         trap_calls: &mut u64,
@@ -9000,6 +9013,15 @@ impl BionicJniBridge {
                 let y = f32::from_bits(a1 as u32);
                 let r = x - (x / y).round_ties_even() * y;
                 Ok(u64::from(r.to_bits()))
+            }
+            TrapId::LibmSinf if self.sinf_aapcs64 => {
+                let regs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                let result = f32::from_bits(regs.lo[0] as u32).sin();
+                regs.lo[0] = u64::from(result.to_bits());
+                regs.hi[0] = 0;
+                // The dispatcher returns an X0 value for legacy traps; leave
+                // X0 alone here and expose this FP result in guest S0 only.
+                Ok(a0)
             }
             TrapId::LibmSinf => Ok(u64::from(f32::from_bits(a0 as u32).sin().to_bits())),
             TrapId::LibmSinhf => Ok(u64::from(f32::from_bits(a0 as u32).sinh().to_bits())),
@@ -13104,3 +13126,7 @@ mod owned_tex_parameter_f;
 #[cfg(test)]
 #[path = "../fixtures/arm_egl_tex_redefine/owned_tex_redefine.rs"]
 mod owned_tex_redefine;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_libm_sinf/owned_sinf.rs"]
+mod owned_sinf;
