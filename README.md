@@ -1,5 +1,7 @@
 # `a64_runtime`
 
+**[Current verified checkpoint](docs/VERIFIED-CHECKPOINT.md)**: exact public Wave 54 source and evidence, plus the separate older Wave 37 Windows Settings demo. The status sections below describe earlier work.
+
 Clean-room Rust (`edition = "2024"`, **0 external crates**) runtime experiment for loading, verifying, dynamically translating (AArch64 -> x86-64), and running standalone Android APKs directly on Windows x86-64 — **without** bundling an Android OS image or Google Mobile Services (GMS).
 
 > **Honest Status (Wave 17 verified baseline):** **805 / 805** release tests passing (`rustc 1.100.0`, 0 warnings, 0 clippy lints, 0 external dependencies).
