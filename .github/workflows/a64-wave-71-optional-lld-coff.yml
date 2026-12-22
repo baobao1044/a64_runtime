@@ -1,0 +1,115 @@
+name: Exact Wave68 optional LLVM COFF reproducibility gate
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-71
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUNTIME: 53591696a40c588cbf7dddcb3b4fafc377e5f5a1
+
+jobs:
+  two-clean-checkouts-one-windows-host:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: checkout LLVM alpha
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: separate deeper directory/lld build inputs/checkout LLVM beta
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          architecture: x64
+          python-version: '3.15.3'
+      - name: Original owned signed Settings; read in place, not bundled
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-settings
+      - name: Prior ordinary MSVC behavioral and metadata receipts only
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51022221141'
+          artifact-ids: '17532415481'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: reference-msvc
+      - name: Pinned bundled lld-link preflight, exact optional locked Release builds, and signed smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $original = (Get-Location).Path
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Preinstalled VS discovery is absent.' }
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'No preinstalled x64 Visual Studio build tools were found.' }
+          $shell = Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1'
+          if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) { throw 'Visual Studio developer shell is absent.' }
+          & $shell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Set-Location -LiteralPath $original
+          if ($env:VSCMD_ARG_TGT_ARCH -notin @('x64','amd64') -or $env:VSCMD_ARG_HOST_ARCH -notin @('x64','amd64')) {
+            throw 'Unexpected selected Visual Studio architecture.'
+          }
+          $toolBin = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64'
+          $expectedLink = Join-Path $toolBin 'link.exe'
+          $expectedCl = Join-Path $toolBin 'cl.exe'
+          if (-not (Test-Path -LiteralPath $expectedLink -PathType Leaf) -or
+              -not (Test-Path -LiteralPath $expectedCl -PathType Leaf)) {
+            throw 'The selected installed VS toolset has no native x64 link.exe/cl.exe.'
+          }
+          # Keep the selected official tools ahead of any unrelated PATH alias
+          # for this one CI process and both pairs of builds, not globally.
+          $env:Path = "$toolBin;$env:Path"
+          $link = (Get-Command link.exe -CommandType Application | Select-Object -First 1).Source
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          if ((Get-Item -LiteralPath $link).FullName -ne (Get-Item -LiteralPath $expectedLink).FullName -or
+              (Get-Item -LiteralPath $cl).FullName -ne (Get-Item -LiteralPath $expectedCl).FullName) {
+            throw 'The PATH-selected tools are not the chosen installed x64 MSVC toolset.'
+          }
+          New-Item -ItemType Directory -Path proof -Force | Out-Null
+          [ordered]@{
+            host = 'x64'
+            target = 'x64'
+            window = 'windows-2025-vs2026'
+            image_version = $env:ImageVersion
+            vc_tools_version = $env:VCToolsVersion
+            windows_sdk_version = $env:WindowsSDKVersion
+            link_file_version = (Get-Item -LiteralPath $link).VersionInfo.FileVersion
+            cl_file_version = (Get-Item -LiteralPath $cl).VersionInfo.FileVersion
+            link_sha256 = (Get-FileHash -LiteralPath $link -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath proof/msvc.json -Encoding utf8
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B driver/scripts/check-wave71-lld-repro.py measure --a 'checkout LLVM alpha' `
+            --b 'separate deeper directory/lld build inputs/checkout LLVM beta' `
+            --apk original-settings/settings-summary.apk --out proof --msvc proof/msvc.json --reference reference-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve receipts only, not executables, APKs, PDBs or a demo archive
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave71-optional-lld-coff-reproducibility
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
