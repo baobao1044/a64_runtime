@@ -13221,3 +13221,7 @@ mod owned_combined;
 #[cfg(test)]
 #[path = "../fixtures/arm_owned_vfs/owned_vfs.rs"]
 mod owned_vfs;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_owned_dup/owned_dup.rs"]
+mod owned_dup;
