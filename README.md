@@ -2,6 +2,8 @@
 
 Clean-room Rust (`edition = "2024"`, **0 external crates**) runtime experiment for loading, verifying, dynamically translating (AArch64 -> x86-64), and running standalone Android APKs directly on Windows x86-64 — **without** bundling an Android OS image or Google Mobile Services (GMS).
 
+**Current owned-fixture evidence and Windows demo:** [Verified runtime checkpoint](docs/VERIFIED-CHECKPOINT.md). The Wave 17 status and tables below are historical.
+
 > **Honest Status (Wave 17 verified baseline):** **805 / 805** release tests passing (`rustc 1.100.0`, 0 warnings, 0 clippy lints, 0 external dependencies).
 > Neither official unmodified **Chrome Android** nor official **Roblox** runs end-to-end yet. Third-party test APKs are strictly sandboxed inside `a64_runtime`'s VM/DBT/in-memory VFS and are **never** executed natively on Windows.
 >
