@@ -1,0 +1,192 @@
+name: Owned Wave 23 integrated candidate
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-23
+
+permissions:
+  contents: read
+
+jobs:
+  windows-release-lib:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Audit exact integration parents and scoped paths
+        shell: pwsh
+        run: python -B scripts/verify-wave23-candidate.py --out reports/windows-lib/source.json
+      - name: Run the complete Windows MSVC Release library suite
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $trace = cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release -j 2 --lib -- --test-threads=2
+          $rc = $LASTEXITCODE
+          $trace | ForEach-Object { Write-Output $_ }
+          $summary = @($trace | Where-Object { $_ -match '^test result:' })
+          if ($summary.Count -ne 1) { throw 'Missing full library suite report.' }
+          $metrics = [regex]::Match($summary[0], '^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;')
+          if (-not $metrics.Success) { throw 'Unexpected library suite report.' }
+          $passed, $failed, $ignored = [int]$metrics.Groups[1].Value, [int]$metrics.Groups[2].Value, [int]$metrics.Groups[3].Value
+          $ignoredTests = @($trace | Where-Object { $_ -match '^test \S+ \.\.\. ignored' })
+          [ordered]@{
+            platform = 'Windows x64 / MSVC Release'; commit = $env:GITHUB_SHA
+            passed = $passed; failed = $failed; ignored = $ignored
+            ignored_tests = $ignoredTests; full_library_suite = $true
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath reports/windows-lib/results.json -Encoding utf8
+          if ($rc -ne 0 -or $failed -ne 0) { throw 'Full Windows library suite failed.' }
+      - name: Preserve sanitized library result
+        if: ${{ always() && hashFiles('reports/windows-lib/results.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave23-windows-release-lib
+          path: reports/windows-lib/*.json
+          retention-days: 30
+          if-no-files-found: error
+
+  owned-tls:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-native
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-portable
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Audit exact integration parents and scoped paths
+        shell: bash
+        run: python -B scripts/verify-wave23-candidate.py --out reports/owned-tls/source.json
+      - name: Install pinned compiler
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Run the owned guest pthread/local-exec TLS proofs on the integrated code
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: python -B fixtures/arm_pthread_tls/probe.py --triple "$TRIPLE" --out reports/owned-tls/observations.json
+      - name: Run portable adapter unit tests without signed-worker or GUI claims
+        if: matrix.label == 'linux-portable'
+        shell: bash
+        run: python -B runtime_frontend/test_portable_input.py -v
+      - name: Preserve sanitized TLS result
+        if: ${{ always() && hashFiles('reports/owned-tls/observations.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave23-tls-${{ matrix.label }}
+          path: reports/owned-tls/*.json
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-frontend:
+    permissions:
+      contents: read
+      actions: read
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Audit exact integration parents and scoped paths
+        shell: pwsh
+        run: python -B scripts/verify-wave23-candidate.py --out reports/frontend/source.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-apk
+      - name: Build the integrated Windows executable and test old transport and adapter
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc test --offline --locked --release --test portable_input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B runtime_frontend/test_portable_input.py -v
+      - name: Drive the original signed APK through the integrated worker and adapter
+        shell: pwsh
+        run: |
+          $runtime = (Resolve-Path target/release/a64_runtime.exe).Path
+          $apk = (Resolve-Path pinned-apk/settings-summary.apk).Path
+          $pin = '0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9'
+          $manifest = (Get-Content -LiteralPath pinned-apk/SHA256SUMS -Raw).Trim()
+          $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant()
+          if ((Get-Item -LiteralPath $apk).Length -ne 10359 -or $manifest -cne "$pin  settings-summary.apk" -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Original APK artifact mismatch.'
+          }
+          python -B -m runtime_frontend.probe_settings_input --runtime $runtime --apk $apk --out reports/frontend/adapter.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -cne $exeHash -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Worker or original APK changed.'
+          }
+          $headless = Get-Content -LiteralPath reports/frontend/adapter.json -Raw
+          Write-Output $headless
+          if (($headless | ConvertFrom-Json).status -cne 'PASS') { throw 'No completed adapter proof.' }
+          [ordered]@{
+            runtime_commit = $env:GITHUB_SHA
+            runtime_exe_sha256 = $exeHash
+            apk_sha256 = $pin
+            apk_bytes = 10359
+            apk_artifact = 17462832469
+            apk_artifact_run = 50858470631
+            visible_windows_desktop_observed = $false
+            android_tested = $false
+          } | ConvertTo-Json | Set-Content -LiteralPath reports/frontend/provenance.json -Encoding utf8
+      - name: Verify actual withdrawn Tk controls and original one-button flow
+        shell: pwsh
+        run: |
+          $runtime = (Resolve-Path target/release/a64_runtime.exe).Path
+          $apk = (Resolve-Path pinned-apk/settings-summary.apk).Path
+          $pin = Get-Content -LiteralPath reports/frontend/provenance.json -Raw | ConvertFrom-Json
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -cne $pin.runtime_exe_sha256) {
+            throw 'Tk worker is not the same integrated executable.'
+          }
+          python -B runtime_frontend/smoke_settings_input_widgets.py --apk $apk --out reports/frontend/withdrawn-tk.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Get-Content -LiteralPath reports/frontend/withdrawn-tk.json -Raw
+          Write-Output $report
+          $widgets = $report | ConvertFrom-Json
+          if ($widgets.outcome -cne 'passed' -or $widgets.visible_window -ne $false) { throw 'Withdrawn Tk proof not observed.' }
+          python -B runtime_frontend/smoke_portable_input_widgets.py $pin.runtime_exe_sha256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -cne $pin.runtime_exe_sha256 -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin.apk_sha256) {
+            throw 'Worker or original APK changed during Tk verification.'
+          }
+      - name: Preserve sanitized frontend proof
+        if: ${{ always() && hashFiles('reports/frontend/*.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave23-integrated-windows-frontend
+          path: reports/frontend/*.json
+          retention-days: 30
+          if-no-files-found: error
