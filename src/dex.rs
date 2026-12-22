@@ -6143,16 +6143,53 @@ struct PortableMemberRow {
 /// or owned references. This reader does not turn symbolic references into
 /// calls; inheritance checks, access and execution belong to the runtime.
 pub fn read_portable_unit(dex: &[u8]) -> Result<PortableDexUnit, DexError> {
-    read_portable_unit_profile(dex, false)
+    read_portable_unit_with_type_diagnostic(dex, false).map_err(|(error, _)| error)
 }
 
 /// Parse local classes and symbols for the package linker. Only field
 /// ownership/type resolution and lifecycle ancestry may be cross-unit.
+#[cfg(test)]
 pub(crate) fn read_portable_unit_for_link(dex: &[u8]) -> Result<PortableDexUnit, DexError> {
-    read_portable_unit_profile(dex, true)
+    read_portable_unit_with_type_diagnostic(dex, true).map_err(|(error, _)| error)
 }
 
-fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDexUnit, DexError> {
+/// Only report fixed primitive tokens. Never copy arbitrary DEX name bytes
+/// into the worker diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortableTypeRejection {
+    pub(crate) index: usize,
+    pub(crate) primitive: Option<&'static str>,
+}
+
+impl PortableTypeRejection {
+    fn new(index: usize, descriptor: &str) -> Self {
+        let primitive = match descriptor {
+            "B" => Some("B"),
+            "C" => Some("C"),
+            "D" => Some("D"),
+            "F" => Some("F"),
+            "J" => Some("J"),
+            "S" => Some("S"),
+            "Z" => Some("Z"),
+            _ => None,
+        };
+        Self { index, primitive }
+    }
+}
+
+pub(crate) fn read_portable_unit_with_type_diagnostic(
+    dex: &[u8],
+    cross_unit: bool,
+) -> Result<PortableDexUnit, (DexError, Option<PortableTypeRejection>)> {
+    let mut rejection = None;
+    read_portable_unit_profile(dex, cross_unit, &mut rejection).map_err(|error| (error, rejection))
+}
+
+fn read_portable_unit_profile(
+    dex: &[u8],
+    cross_unit: bool,
+    rejection: &mut Option<PortableTypeRejection>,
+) -> Result<PortableDexUnit, DexError> {
     use std::collections::BTreeSet;
 
     check(
@@ -6170,11 +6207,13 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
     let mut unique_types = BTreeSet::new();
     for i in 0..r.tables[1].n {
         let desc = r.linked_name(word(dex, r.tables[1].at(i)?)?)?;
-        check(
-            desc.len() <= PORTABLE_NAME_LIMIT
-                && (matches!(desc, "I" | "V" | PORTABLE_OBJECT_ARRAY) || ascii_class_descriptor(desc.as_bytes())),
-            "unsupported portable DEX type",
-        )?;
+        if !(desc.len() <= PORTABLE_NAME_LIMIT
+            && (matches!(desc, "I" | "V" | PORTABLE_OBJECT_ARRAY)
+                || ascii_class_descriptor(desc.as_bytes())))
+        {
+            *rejection = Some(PortableTypeRejection::new(i, desc));
+            return Err(DexError("unsupported portable DEX type"));
+        }
         check(
             unique_types.insert(desc),
             "duplicate portable type descriptor",
@@ -7365,6 +7404,26 @@ mod portable_metadata_tests {
         ))
         .unwrap()
         .into_owned()
+    }
+
+    #[test]
+    fn portable_type_diagnostics_report_only_fixed_primitive_tokens() {
+        for token in ["B", "C", "D", "F", "J", "S", "Z"] {
+            let detail = PortableTypeRejection::new(17, token);
+            assert_eq!(detail.index, 17);
+            assert_eq!(detail.primitive, Some(token));
+        }
+        for other in ["", "[I", "LFoo/Name;", "F\nother line", "FFFF"] {
+            assert_eq!(PortableTypeRejection::new(2, other).primitive, None);
+        }
+        let dex = alpha();
+        let legacy = read_portable_unit(&dex).unwrap();
+        assert_eq!(
+            read_portable_unit_with_type_diagnostic(&dex, false),
+            Ok(legacy),
+        );
+        let failure = read_portable_unit_with_type_diagnostic(&[], true).unwrap_err();
+        assert_eq!(failure.1, None); // unrelated parse failures get no invented location
     }
 
     fn class<'a>(unit: &'a PortableDexUnit, desc: &str) -> &'a PortableClass {

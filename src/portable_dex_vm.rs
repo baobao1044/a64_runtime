@@ -154,6 +154,11 @@ pub struct UnsupportedOp {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PortableError {
     Dex(DexError),
+    UnsupportedDexType {
+        ordinal: u32,
+        type_id: usize,
+        primitive: Option<&'static str>,
+    },
     Link(PortableLinkError),
     InvalidUnit(&'static str),
     Entry(&'static str),
@@ -199,9 +204,21 @@ pub struct PortableProgram {
 }
 
 impl PortableProgram {
+    fn parse_unit(dex: &[u8], ordinal: u32, cross_unit: bool) -> Result<PortableDexUnit> {
+        dex::read_portable_unit_with_type_diagnostic(dex, cross_unit).map_err(|(error, detail)| {
+            match detail {
+                Some(rejected) => PortableError::UnsupportedDexType {
+                    ordinal,
+                    type_id: rejected.index,
+                    primitive: rejected.primitive,
+                },
+                None => PortableError::Dex(error),
+            }
+        })
+    }
+
     pub fn from_dex(dex: &[u8]) -> Result<Self> {
-        let unit = dex::read_portable_unit(dex).map_err(PortableError::Dex)?;
-        Self::from_unit(unit)
+        Self::from_unit(Self::parse_unit(dex, 1, false)?)
     }
 
     /// Parse and link numeric references only within their original canonical
@@ -218,8 +235,8 @@ impl PortableProgram {
             .iter()
             .enumerate()
             .map(|(i, bytes)| {
-                let unit = dex::read_portable_unit_for_link(bytes).map_err(PortableError::Dex)?;
-                Ok(((i + 1) as u32, unit))
+                let ordinal = (i + 1) as u32;
+                Ok((ordinal, Self::parse_unit(bytes, ordinal, true)?))
             })
             .collect::<Result<Vec<_>>>()?;
         let linked = link_portable_units(&parsed).map_err(PortableError::Link)?;
