@@ -12,7 +12,7 @@ use crate::{
         portable_activity_start_activity, portable_bundle_reference,
         portable_intent_context_class_constructor, portable_intent_reference,
         portable_integer_to_string_reference, portable_integer_value_of_reference,
-        portable_owned_class_descriptor, portable_owned_object_int_static_flags,
+        portable_owned_class_descriptor, portable_owned_object_static_flags, portable_private_direct_definition,
         portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
     },
     dex_decode::Op,
@@ -374,13 +374,17 @@ impl<'a> Local<'a> {
                 return Err(invalid(ordinal, "invalid method signature"));
             }
             let param_kind = match method.param_kind {
-                PortableParamKind::OwnedObjectInt(argument) => {
+                PortableParamKind::OwnedObjectInt(argument) | PortableParamKind::OwnedObjectVoid(argument) => {
                     let descriptor = unit.types.get(usize::from(argument))
                         .ok_or_else(|| invalid(ordinal, "object parameter type outside unit"))?;
                     if !portable_owned_class_descriptor(descriptor) {
                         return Err(invalid(ordinal, "object parameter is not an owned class descriptor"));
                     }
-                    PortableParamKind::OwnedObjectInt(local.type_id(argument)?)
+                    let argument = local.type_id(argument)?;
+                    match method.param_kind {
+                        PortableParamKind::OwnedObjectInt(_) => PortableParamKind::OwnedObjectInt(argument),
+                        _ => PortableParamKind::OwnedObjectVoid(argument),
+                    }
                 }
                 kind => kind,
             };
@@ -621,9 +625,9 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
         return (owner == ACTIVITY || portable_owned_class_descriptor(owner))
             && portable_activity_layout_lookup(&method.name, method.params, method.returns, method.param_kind);
     }
-    if matches!(method.param_kind, PortableParamKind::OwnedObjectInt(_)) {
+    if method.param_kind.owned_object_parameter().is_some() {
         return portable_owned_class_descriptor(owner) && member_name(&method.name)
-            && method.params == 2 && method.returns == PortableReturn::Int;
+            && method.param_kind.is_owned_object_static(method.params, method.returns);
     }
     if owner == PORTABLE_BUNDLE {
         return portable_bundle_reference(
@@ -704,7 +708,7 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     match method.param_kind {
         PortableParamKind::String | PortableParamKind::StringInt => false,
         PortableParamKind::ContextClass | PortableParamKind::Intent
-        | PortableParamKind::OwnedObjectInt(_) => false,
+        | PortableParamKind::OwnedObjectInt(_) | PortableParamKind::OwnedObjectVoid(_) => false,
         PortableParamKind::IntObjectArray => portable_activity_formatted_get_string(
             &method.name, method.params, method.returns, method.param_kind,
         ),
@@ -744,9 +748,10 @@ fn valid_declaration(
     definition: &PortableMethod,
     listener: bool,
 ) -> bool {
-    if matches!(reference.param_kind, PortableParamKind::OwnedObjectInt(_)) {
-        return definition.kind == PortableMethodKind::Static
-            && portable_owned_object_int_static_flags(definition.flags);
+    if reference.param_kind.owned_object_parameter().is_some() {
+        return reference.param_kind.is_owned_object_static(reference.params, reference.returns)
+            && definition.kind == PortableMethodKind::Static
+            && portable_owned_object_static_flags(definition.flags);
     }
     if portable_activity_get_intent(
         &reference.name,
@@ -804,6 +809,7 @@ fn valid_declaration(
                 && flags & 8 != 0
                 && flags & !0x1f == 0
         }
+        PortableMethodKind::PrivateDirect => portable_private_direct_definition(reference, flags),
         PortableMethodKind::Virtual => {
             reference.name != "<init>"
                 && flags & !0x15 == 0
@@ -820,14 +826,14 @@ fn validate_linked(
 ) -> Result<()> {
     let mut classes = vec![None; unit.types.len()];
     let mut field_defined = vec![false; unit.fields.len()];
-    let mut method_defined = vec![false; unit.methods.len()];
+    let mut method_defined = vec![None; unit.methods.len()];
     for class in &unit.classes {
         classes[usize::from(class.type_id)] = Some(class);
         for field in &class.fields {
             field_defined[usize::from(field.id)] = true;
         }
         for method in &class.members {
-            method_defined[usize::from(method.id)] = true;
+            method_defined[usize::from(method.id)] = Some(method.kind);
         }
     }
     let mut chains = vec![Vec::new(); unit.types.len()];
@@ -875,9 +881,9 @@ fn validate_linked(
     for key in methods.keys() {
         let owner = usize::from(key.owner);
         let owner_desc = &unit.types[owner];
-        if let PortableParamKind::OwnedObjectInt(argument) = key.param_kind {
+        if let Some(argument) = key.param_kind.owned_object_parameter() {
             if classes[usize::from(argument)].is_none() || classes[owner].is_none()
-                || !method_defined[usize::from(methods[key])]
+                || method_defined[usize::from(methods[key])] != Some(PortableMethodKind::Static)
             {
                 return Err(PortableLinkError::UnresolvedMethod {
                     owner: owner_desc.clone(),
@@ -902,17 +908,14 @@ fn validate_linked(
                 .iter()
                 .any(|id| classes[usize::from(*id)].is_some_and(|c| c.interface.is_some()));
         let resolution = if key.name == "<init>" {
-            methods
-                .get(key)
-                .is_some_and(|id| method_defined[usize::from(*id)])
+            methods.get(key).is_some_and(|id|
+                method_defined[usize::from(*id)] == Some(PortableMethodKind::Constructor))
         } else {
             class_chain.iter().any(|owner| {
                 methods
-                    .get(&MethodKey {
-                        owner: *owner,
-                        ..*key
-                    })
-                    .is_some_and(|id| method_defined[usize::from(*id)])
+                    .get(&MethodKey { owner: *owner, ..*key })
+                    .and_then(|id| method_defined[usize::from(*id)])
+                    .is_some_and(|kind| kind != PortableMethodKind::PrivateDirect || *owner == key.owner)
             })
         };
         let get_intent = portable_activity_get_intent(
@@ -945,7 +948,8 @@ fn validate_linked(
                 key.returns,
                 key.param_kind,
             ),
-            PortableParamKind::String | PortableParamKind::OwnedObjectInt(_) => false,
+            PortableParamKind::String | PortableParamKind::OwnedObjectInt(_)
+            | PortableParamKind::OwnedObjectVoid(_) => false,
             PortableParamKind::StringInt => portable_intent_reference(
                 owner_desc,
                 key.name,

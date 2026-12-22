@@ -71,6 +71,7 @@ pub enum DispatchKind {
     Constructor,
     Static,
     Virtual,
+    PrivateDirect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,9 +383,9 @@ impl PortableProgram {
                 {
                     return Err(InvalidUnit("duplicate definition or wrong method owner"));
                 }
-                let owned_object_int_def = matches!(r.param_kind, PortableParamKind::OwnedObjectInt(_))
+                let typed_static = r.param_kind.is_owned_object_static(r.params, r.returns)
                     && method.kind == PortableMethodKind::Static
-                    && dex::portable_owned_object_int_static_flags(method.flags);
+                    && dex::portable_owned_object_static_flags(method.flags);
                 let click_def = r.param_kind == PortableParamKind::View
                     && r.params == 1
                     && r.name == "onClick"
@@ -403,7 +404,7 @@ impl PortableProgram {
                 if (!matches!(
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
-                ) && !click_def && !start_override && !owned_object_int_def)
+                ) && !click_def && !start_override && !typed_static)
                     || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder | PortableReturn::Integer | PortableReturn::View)
                     || (r.returns == PortableReturn::Intent && !launch_override)
                 {
@@ -421,6 +422,8 @@ impl PortableProgram {
                 }
                 match (method.kind, r.name.as_str(), r.returns) {
                     (PortableMethodKind::Constructor, "<init>", PortableReturn::Void) => {}
+                    (PortableMethodKind::PrivateDirect, _, _)
+                        if dex::portable_private_direct_definition(r, method.flags) => {}
                     (PortableMethodKind::Static | PortableMethodKind::Virtual, n, _)
                         if !n.starts_with('<') => {}
                     _ => return Err(InvalidUnit("unsupported initializer or method kind")),
@@ -428,14 +431,14 @@ impl PortableProgram {
             }
         }
         for (id, reference) in unit.methods.iter().enumerate() {
-            if let PortableParamKind::OwnedObjectInt(argument) = reference.param_kind
-                && (reference.params != 2 || reference.returns != PortableReturn::Int
+            if let Some(argument) = reference.param_kind.owned_object_parameter()
+                && (!reference.param_kind.is_owned_object_static(reference.params, reference.returns)
                     || reference.bundle_param || reference.name.starts_with('<')
                     || classes.get(usize::from(argument)).is_none_or(Option::is_none)
                     || classes[usize::from(reference.owner)].is_none()
                     || definitions[id].is_none())
             {
-                return Err(InvalidUnit("object-plus-int method and parameter require exact owned definitions"));
+                return Err(InvalidUnit("typed static method and object parameter require exact owned definitions"));
             }
         }
         for f in &unit.fields {
@@ -592,7 +595,8 @@ impl PortableProgram {
             let class = self.class(at)?;
             if let Some(m) = class.members.iter().find(|m| {
                 let r = self.reference(m.id);
-                r.name == reference.name
+                (!inherited || m.kind != PortableMethodKind::PrivateDirect)
+                    && r.name == reference.name
                     && r.params == reference.params
                     && r.param_kind == reference.param_kind
                     && r.bundle_param == reference.bundle_param
@@ -3149,8 +3153,8 @@ impl PortableProgram {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn invoke_owned_object_int(
-        &self, site: Site, kind: InvokeKind, id: u16, parameter: u16, args: &[Value],
+    fn invoke_owned_object_static(
+        &self, site: Site, kind: InvokeKind, id: u16, args: &[Value],
         run: &mut Execution<'_>, depth: usize,
     ) -> Result<Option<Value>> {
         if kind != InvokeKind::Static {
@@ -3158,23 +3162,60 @@ impl PortableProgram {
         }
         let reference = self.reference(id);
         let actual = self.find_member(reference.owner, reference, false)
-            .ok_or(Runtime("unresolved owned object-plus-int static method"))?;
-        let method = self.member(actual).ok_or(Runtime("missing owned object-plus-int static target"))?;
+            .ok_or(Runtime("unresolved typed owned static method"))?;
+        let method = self.member(actual).ok_or(Runtime("missing typed owned static target"))?;
         if method.kind != PortableMethodKind::Static {
             return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
         }
         let caller = self.reference(site.method).owner;
         self.accessor(caller, reference.owner, actual, None)?;
-        let [object, number] = args else {
-            return Err(Runtime("owned object-plus-int method requires two arguments"));
+        let (object, parameter, number) = match (reference.param_kind, args) {
+            (PortableParamKind::OwnedObjectInt(parameter), [object, number]) =>
+                (*object, parameter, Some(number.int()?)),
+            (PortableParamKind::OwnedObjectVoid(parameter), [object]) => (*object, parameter, None),
+            (PortableParamKind::OwnedObjectInt(_), _) =>
+                return Err(Runtime("owned object-plus-int method requires two arguments")),
+            _ => return Err(Runtime("owned object-to-void method requires one argument")),
         };
         let obj = run.object(object.reference()?)?;
         if obj.status != Status::Ready || !self.is_subtype(obj.class, parameter) {
             return Err(Runtime("static object argument is uninitialized or not assignable"));
         }
-        let number = number.int()?;
         self.record(run, site, DispatchKind::Static, id, actual, None);
-        self.execute(actual, &[*object, Value::Int(number)], run, depth + 1)
+        if let Some(number) = number {
+            self.execute(actual, &[object, Value::Int(number)], run, depth + 1)
+        } else {
+            self.execute(actual, &[object], run, depth + 1)
+        }
+    }
+
+    fn invoke_private_direct(
+        &self, site: Site, reference: &PortableMethodRef, id: u16, args: &[Value],
+        run: &mut Execution<'_>, depth: usize,
+    ) -> Result<Option<Value>> {
+        let actual = self.find_member(reference.owner, reference, false)
+            .ok_or(Runtime("unresolved private direct method on its declared owner"))?;
+        let method = self.member(actual).ok_or(Runtime("missing private direct target"))?;
+        if method.kind != PortableMethodKind::PrivateDirect
+            || !dex::portable_private_direct_definition(reference, method.flags)
+        {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let caller = self.reference(site.method).owner;
+        if caller != reference.owner {
+            return Err(Runtime("private direct caller must be its declaring class"));
+        }
+        let [receiver] = args else {
+            return Err(Runtime("private direct method requires one receiver"));
+        };
+        let object = run.object(receiver.reference()?)?;
+        if object.status != Status::Ready || !self.is_subtype(object.class, reference.owner) {
+            return Err(Runtime("private direct receiver is uninitialized or not assignable"));
+        }
+        let class = object.class;
+        self.accessor(caller, reference.owner, actual, Some(class))?;
+        self.record(run, site, DispatchKind::PrivateDirect, id, actual, Some(class));
+        self.execute(actual, &[*receiver], run, depth + 1)
     }
 
     fn invoke(
@@ -3192,8 +3233,13 @@ impl PortableProgram {
             .methods
             .get(usize::from(id))
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
-        if let PortableParamKind::OwnedObjectInt(parameter) = reference.param_kind {
-            return self.invoke_owned_object_int(site, kind, id, parameter, args, run, depth);
+        if kind != InvokeKind::Direct
+            && self.member(id).is_some_and(|method| method.kind == PortableMethodKind::PrivateDirect)
+        {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        if reference.param_kind.owned_object_parameter().is_some() {
+            return self.invoke_owned_object_static(site, kind, id, args, run, depth);
         }
         if self.ty(reference.owner) == dex::PORTABLE_INTEGER {
             if dex::portable_integer_value_of_reference(
@@ -3417,6 +3463,7 @@ impl PortableProgram {
                 }
                 Ok(None)
             }
+            InvokeKind::Direct => self.invoke_private_direct(site, reference, id, args, run, depth),
             _ => Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
         }
     }
@@ -5506,26 +5553,26 @@ mod tests {
         let distinct = signature(other_arg);
         assert_ne!(id, distinct);
         let fresh_object = session.run.new_object(arg).unwrap();
-        assert_eq!(vm.invoke_owned_object_int(site, InvokeKind::Static, id, arg,
+        assert_eq!(vm.invoke_owned_object_static(site, InvokeKind::Static, id,
             &[fresh_object, Value::Int(1)], &mut session.run, 1),
             Err(Runtime("static object argument is uninitialized or not assignable")));
-        assert_eq!(vm.invoke_owned_object_int(site, InvokeKind::Static, id, arg,
+        assert_eq!(vm.invoke_owned_object_static(site, InvokeKind::Static, id,
             &[object, Value::Int(1)], &mut session.run, MAX_DEPTH),
             Err(Runtime("call depth exhausted")));
-        let mut direct = |site, kind, id, ty, incoming: &[Value]| {
-            vm.invoke_owned_object_int(site, kind, id, ty, incoming, &mut session.run, 1)
+        let mut direct = |site, kind, id, incoming: &[Value]| {
+            vm.invoke_owned_object_static(site, kind, id, incoming, &mut session.run, 1)
         };
-        assert_eq!(direct(unrelated_caller, InvokeKind::Static, id, arg, &[object,Value::Int(1)]),
+        assert_eq!(direct(unrelated_caller, InvokeKind::Static, id, &[object,Value::Int(1)]),
             Err(Runtime("method is not accessible")));
-        assert_eq!(direct(site, InvokeKind::Static, id, arg, &[object]),
+        assert_eq!(direct(site, InvokeKind::Static, id, &[object]),
             Err(Runtime("owned object-plus-int method requires two arguments")));
-        assert_eq!(direct(site, InvokeKind::Static, id, arg, &[Value::Ref(listener),Value::Int(1)]),
+        assert_eq!(direct(site, InvokeKind::Static, id, &[Value::Ref(listener),Value::Int(1)]),
             Err(Runtime("static object argument is uninitialized or not assignable")));
-        assert_eq!(direct(site, InvokeKind::Static, distinct, other_arg, &[object,Value::Int(1)]),
+        assert_eq!(direct(site, InvokeKind::Static, distinct, &[object,Value::Int(1)]),
             Err(Runtime("static object argument is uninitialized or not assignable")));
-        assert_eq!(direct(site, InvokeKind::Static, distinct, other_arg, &[Value::Ref(listener),Value::Int(-9)]),
+        assert_eq!(direct(site, InvokeKind::Static, distinct, &[Value::Ref(listener),Value::Int(-9)]),
             Ok(Some(Value::Int(-9))));
-        assert_eq!(direct(site, InvokeKind::Static, id, arg, &[object,Value::Int(1)]),
+        assert_eq!(direct(site, InvokeKind::Static, id, &[object,Value::Int(1)]),
             Ok(Some(Value::Int(1)))); // no earlier failed or overload call mutated this Activity
     }
 
@@ -5566,6 +5613,221 @@ mod tests {
         assert!(matches!(session.click(session.handle().unwrap(), 128),
             Err(PortableError::Unsupported(UnsupportedOp { reason: UnsupportedReason::DispatchKind, .. }))));
         assert_eq!(session.frame(), BEFORE);
+    }
+
+    fn portable_owned_render_callback_unit(resource_text: bool) -> (PortableDexUnit, [u16; 2]) {
+        let (mut unit, [adjust, _]) = portable_owned_object_int_callback();
+        let owner = unit.methods[usize::from(adjust)].owner;
+        let decimal = adjust + 2;
+        let publish = unit.methods.len() as u16;
+        let render = publish + 1;
+        unit.methods.extend([
+            dex::PortableMethodRef {
+                owner, name: "publishOwned".into(), params: 1, returns: PortableReturn::Void,
+                param_kind: PortableParamKind::OwnedObjectVoid(owner), bundle_param: false,
+            },
+            dex::PortableMethodRef {
+                owner, name: "refreshSnapshot".into(), params: 0, returns: PortableReturn::Void,
+                param_kind: PortableParamKind::Ints, bundle_param: false,
+            },
+        ]);
+        let render_code = if resource_text {
+            let array = unit.types.len() as u16;
+            unit.types.push(dex::PORTABLE_OBJECT_ARRAY.into());
+            let boxed = unit.methods.len() as u16;
+            let format = boxed + 1;
+            let integer = unit.methods[usize::from(decimal)].owner;
+            unit.methods.extend([
+                dex::PortableMethodRef {
+                    owner: integer, name: "valueOf".into(), params: 1, returns: PortableReturn::Integer,
+                    param_kind: PortableParamKind::Ints, bundle_param: false,
+                },
+                dex::PortableMethodRef {
+                    owner, name: "getString".into(), params: 2, returns: PortableReturn::String,
+                    param_kind: PortableParamKind::IntObjectArray, bundle_param: false,
+                },
+            ]);
+            vec![
+                0x5054, 0,                    // this.button
+                0x0114, 0x0002, 0x7f03,       // original ARSC format resource
+                0x5252, 1,                    // this.count
+                0x1071, boxed, 2, 0x020c,
+                0x1312, 0x3323, array, 0x0412, 0x024d, 0x0403,
+                0x306e, format, 0x0315, 0x010c,
+                0x206e, 4, 0x0010, 0x000e,
+            ]
+        } else {
+            vec![
+                0x5054, 0, 0x5152, 1,          // actual button and count of this
+                0x1071, decimal, 1, 0x010c, 0x206e, 4, 0x0010, 0x000e,
+            ]
+        };
+        unit.classes.iter_mut().find(|c| c.type_id == owner).unwrap().members.extend([
+            PortableMethod {
+                id: publish, flags: 0x1008, kind: PortableMethodKind::Static, outgoing: 1,
+                body: dex::LifecycleMethod {
+                    registers: 1, incoming: 1, code: vec![0x1070, render, 0, 0x000e],
+                },
+            },
+            PortableMethod {
+                id: render, flags: PRIVATE, kind: PortableMethodKind::PrivateDirect, outgoing: 3,
+                body: dex::LifecycleMethod { registers: 6, incoming: 1, code: render_code },
+            },
+        ]);
+        let listener = patch(&mut unit, 6);
+        let captured_field = listener.body.code[1];
+        listener.body.code = vec![
+            0x2054, captured_field, 0x0113, 5, 0x2071, adjust, 0x0010,  // intentionally ignore result
+            0x2054, captured_field, 0x1071, publish, 0, 0x000e,
+        ];
+        (unit, [publish, render])
+    }
+
+    #[test]
+    fn portable_owned_render_static_then_private_dispatch_keeps_capture_and_transaction() {
+        let (unit, _) = portable_owned_render_callback_unit(false);
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let mut a = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let mut b = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let a_handle = a.handle().unwrap();
+        let b_handle = b.handle().unwrap();
+        let first = a.click(a_handle, 128).unwrap();
+        assert_eq!(first.text, "5");
+        assert!(first.trace.iter().any(|edge| edge.kind == DispatchKind::Static
+            && edge.caller.class == CAPTURED_LISTENER && edge.selected.method == "publishOwned"
+            && edge.receiver.is_none()));
+        assert!(first.trace.iter().any(|edge| edge.kind == DispatchKind::PrivateDirect
+            && edge.caller.class == TAP_SCREEN && edge.caller.method == "publishOwned"
+            && edge.selected.method == "refreshSnapshot" && edge.receiver.as_deref() == Some(TAP_SCREEN)));
+        let fields = a.run.objects[a.activity].fields.clone();
+        assert!(matches!(a.click(a_handle, first.steps - 1), Err(PortableError::Fuel { .. })));
+        assert_eq!(a.run.objects[a.activity].fields, fields);
+        assert_eq!(a.frame(), "5");
+        assert_eq!(a.handle(), Some(a_handle));
+        assert_eq!(b.frame(), BEFORE);
+        assert_eq!(b.click(b_handle, 128).unwrap().text, "5");
+        assert_eq!(a.click(a_handle, 128).unwrap().text, "10");
+        assert_eq!(b.frame(), "5");
+        assert_eq!(vm.start_input_activity(TAP_SCREEN, None, 128).unwrap().frame(), BEFORE);
+    }
+
+    #[test]
+    fn portable_owned_render_rejects_wrong_owner_kind_callers_and_values() {
+        let (unit, [publish, render]) = portable_owned_render_callback_unit(false);
+        let mut nonexistent = unit.clone();
+        let missing = nonexistent.types.len() as u16;
+        nonexistent.types.push("Lcom/example/portablebutton/NotOwned;".into());
+        nonexistent.methods[usize::from(publish)].param_kind = PortableParamKind::OwnedObjectVoid(missing);
+        assert!(matches!(link_owned_callback_with_literal_sibling(nonexistent), Err(PortableError::Link(_))));
+        let mut invalid_kind = unit.clone();
+        patch(&mut invalid_kind, publish).kind = PortableMethodKind::PrivateDirect;
+        assert!(matches!(link_owned_callback_with_literal_sibling(invalid_kind), Err(PortableError::Link(_))));
+        let mut public_direct = unit.clone();
+        patch(&mut public_direct, render).flags = PUBLIC;
+        assert!(matches!(link_owned_callback_with_literal_sibling(public_direct), Err(PortableError::Link(_))));
+
+        for scenario in 0..5 {
+            let mut malformed = unit.clone();
+            match scenario {
+                0 => { // same-package listener cannot call its sibling's private method
+                    let code = &mut patch(&mut malformed, 6).body.code;
+                    code[9] = 0x1070;
+                    code[10] = render;
+                }
+                1 => patch(&mut malformed, publish).body.code[0] = 0x106e, // private target is not virtual
+                2 => patch(&mut malformed, 6).body.code[11] = 2, // owned listener, wrong parameter class
+                3 => { patch(&mut malformed, publish).body.code.splice(..0, [0x0012]); } // null receiver
+                4 => patch(&mut malformed, 6).body.code[9] = 0x106e, // owned void helper is static only
+                _ => unreachable!(),
+            }
+            let vm = link_owned_callback_with_literal_sibling(malformed).unwrap();
+            let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+            let handle = session.handle().unwrap();
+            let fields = session.run.objects[session.activity].fields.clone();
+            let err = session.click(handle, 128).unwrap_err();
+            match scenario {
+                0 => assert_eq!(err, Runtime("private direct caller must be its declaring class")),
+                1 | 4 => assert!(matches!(err,
+                    PortableError::Unsupported(UnsupportedOp { reason: UnsupportedReason::DispatchKind, .. }))),
+                2 => assert_eq!(err, Runtime("static object argument is uninitialized or not assignable")),
+                3 => assert_eq!(err, Runtime("expected owned object reference")),
+                _ => unreachable!(),
+            }
+            assert_eq!(session.run.objects[session.activity].fields, fields);
+            assert_eq!(session.frame(), BEFORE);
+            assert_eq!(session.handle(), Some(handle));
+        }
+    }
+
+    #[test]
+    fn portable_owned_render_declared_caller_and_ready_receiver_are_independent_checks() {
+        let (mut unit, [publish, render]) = portable_owned_render_callback_unit(false);
+        let parent = unit.methods[usize::from(render)].owner;
+        let child = unit.types.len() as u16;
+        unit.types.push("Lcom/example/portablebutton/TapScreenChild;".into());
+        let parent_def = unit.classes.iter_mut().find(|c| c.type_id == parent).unwrap();
+        parent_def.flags &= !FINAL;
+        let ctor = unit.methods.len() as u16;
+        unit.methods.push(dex::PortableMethodRef {
+            owner: child, name: "<init>".into(), params: 0, returns: PortableReturn::Void,
+            param_kind: PortableParamKind::Ints, bundle_param: false,
+        });
+        unit.classes.push(dex::PortableClass {
+            type_id: child, super_type: parent, interface: None, flags: PUBLIC,
+            fields: Vec::new(),
+            members: vec![PortableMethod {
+                id: ctor, flags: 0x10001, kind: PortableMethodKind::Constructor, outgoing: 1,
+                body: dex::LifecycleMethod {
+                    registers: 1, incoming: 1, code: vec![0x1070, 5, 0, 0x000e],
+                },
+            }],
+        });
+        let mut misowned = unit.clone();
+        let alias = misowned.methods.len() as u16;
+        misowned.methods.push(dex::PortableMethodRef { owner: child, ..misowned.methods[usize::from(render)].clone() });
+        patch(&mut misowned, publish).body.code[1] = alias;
+        assert!(matches!(link_owned_callback_with_literal_sibling(misowned), Err(PortableError::Link(_))));
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        let mut run = Execution::new(128, &vm.static_initializers);
+        let fresh = run.new_object(child).unwrap();
+        let direct_site = Site { method: publish, pc: 0, opcode: 0x70 };
+        let static_site = Site { method: 6, pc: 9, opcode: 0x71 };
+        let reference = vm.reference(render);
+        assert_eq!(vm.invoke_private_direct(direct_site, reference, render, &[fresh], &mut run, 1),
+            Err(Runtime("private direct receiver is uninitialized or not assignable")));
+        assert_eq!(vm.invoke_owned_object_static(static_site, InvokeKind::Static, publish, &[fresh], &mut run, 1),
+            Err(Runtime("static object argument is uninitialized or not assignable")));
+        let mut ctor_frame = None;
+        vm.invoke(direct_site, InvokeKind::Direct, ctor, &[fresh], &mut ctor_frame, &mut run, 1).unwrap();
+        let subclass_caller = Site { method: ctor, ..direct_site };
+        assert_eq!(vm.invoke_private_direct(subclass_caller, reference, render, &[fresh], &mut run, 1),
+            Err(Runtime("private direct caller must be its declaring class")));
+        // The declaring caller can select its private method on a Ready
+        // subtype; it reaches the body, which cannot render outside a scene.
+        let before = run.trace.len();
+        assert!(vm.invoke_private_direct(direct_site, reference, render, &[fresh], &mut run, 1).is_err());
+        assert!(run.trace[before..].iter().any(|edge|
+            edge.kind == DispatchKind::PrivateDirect
+                && edge.receiver.as_deref() == Some("Lcom/example/portablebutton/TapScreenChild;")));
+    }
+
+    #[test]
+    #[ignore = "supply the SHA-256 verified original Pocket Rally resources.arsc"]
+    fn portable_owned_render_uses_pinned_format_through_real_captured_private_call() {
+        let table = std::fs::read(std::env::var_os("A64_WAVE33_POCKET_ARSC").unwrap()).unwrap();
+        let (unit, _) = portable_owned_render_callback_unit(true);
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, Some(&table), 128).unwrap();
+        let click = session.handle().unwrap();
+        let independent = vm.start_input_activity(TAP_SCREEN, Some(&table), 128).unwrap();
+        for oracle in ["Score: 5", "Score: 10"] {
+            let report = session.click(click, 128).unwrap();
+            assert_eq!(report.text, oracle);
+            assert!(report.trace.iter().any(|edge|
+                edge.kind == DispatchKind::PrivateDirect && edge.selected.method == "refreshSnapshot"));
+            assert_eq!(independent.frame(), BEFORE);
+        }
+        println!("controlled captured Activity static accessor → private render: Score: 5 → Score: 10");
     }
 
     fn portable_bundle_callback_unit(reject: bool) -> (PortableDexUnit, [u16; 3]) {

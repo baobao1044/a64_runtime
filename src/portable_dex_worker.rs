@@ -294,6 +294,7 @@ pub fn evidence(run: &PortableRun) -> String {
             DispatchKind::Constructor => "constructor",
             DispatchKind::Virtual => "virtual",
             DispatchKind::Static => "static",
+            DispatchKind::PrivateDirect => "private-direct",
         };
         writeln!(
             &mut out,
