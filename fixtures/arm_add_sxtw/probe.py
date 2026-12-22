@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = "5fa4b1687233a15cd5a7839fc38bfdcadf101444"
-TEST_FILE = Path("tests/wave50_add_sxtw.rs")
+TEST_FILE = Path("tests/wave52_add_sxtw.rs")
 TEST = "owned_clang_signed_address_and_inbounds_interior_index"
 PREFIX = "OWNED_SXTW_PROOF "
 TSD = runpy.run_path(str(HERE.parent / "arm_pthread_tsd" / "probe.py"))
@@ -71,7 +71,7 @@ def witness(cwd, pin, elf, digest, mode):
     require(sha(elf.read_bytes()) == digest, "owned ELF changed before execution")
     p = subprocess.run(
         ("cargo", pin, "test", "--offline", "--locked", "--release", "--test",
-         "wave50_add_sxtw", TEST, "--", "--ignored", "--exact", "--nocapture"),
+         "wave52_add_sxtw", TEST, "--", "--ignored", "--exact", "--nocapture"),
         cwd=cwd, env=dict(os.environ, A64_OWNED_SXTW_ELF=str(elf), A64_OWNED_SXTW_MODE=mode),
         stdout=subprocess.PIPE, timeout=500, text=True, encoding="utf-8")
     print(p.stdout, end="")
