@@ -1,0 +1,126 @@
+name: Independent compiled DEX wide and original native jlong components
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-67
+
+permissions:
+  contents: read
+
+jobs:
+  owned-compiler-witness:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.freeze.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile and freeze just the owned DEX-only component
+        id: freeze
+        shell: pwsh
+        run: ./fixtures/owned_dex_wide/build-owned-component.ps1 -OutputDirectory frozen-wide
+      - name: Preserve frozen component and official compiler witness
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave67-frozen-owned-dex-component
+          path: frozen-wide/
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-independent-components:
+    needs: owned-compiler-witness
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      COMPONENT_PIN: ${{ needs.owned-compiler-witness.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Same frozen D8 component bytes from this run on both platforms
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: wave67-frozen-owned-dex-component
+          path: frozen-wide
+          digest-mismatch: error
+      - name: Already signed original Garden fixture for separate native control
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-garden
+      - name: Already signed original Settings positive control
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-settings
+      - name: Pin toolchain and ensure no product changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 1b91f2e97339c46877e8f4beea67f931b4792360 HEAD
+          test -z "$(git diff --name-only 4411726bf7c7e4e2039bf1be18f253617878511f HEAD -- src runtime_frontend Cargo.toml Cargo.lock)"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+      - name: Run separate original checked native jlong export
+        shell: bash
+        run: |
+          python -B fixtures/garden_native_probe/verify.py --artifact original-garden --proof proof/native --triple "$TRIPLE"
+      - name: Execute genuine compiler wide DEX call and reconstitute both words
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python -B fixtures/owned_dex_wide/component.py verify --frozen frozen-wide \
+            --pin "$COMPONENT_PIN" --out proof/dex --triple "$TRIPLE"
+      - name: Windows signed Garden denial and original Settings back/cold compatibility
+        if: ${{ !cancelled() && runner.os == 'Windows' && hashFiles('proof/native/native-measurement.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime
+          python -B - <<'PY'
+          import json, pathlib, runpy
+          from hashlib import sha256
+          base = runpy.run_path("scripts/check-wave58-dex-diagnostic.py")
+          root = pathlib.Path.cwd()
+          apk = root / "original-garden/garden-tally.apk"
+          result = base["observe"](root, "wave58", apk)
+          result["runtime"] = "4411726bf7c7e4e2039bf1be18f253617878511f"
+          result["original_apk_unchanged"] = sha256(apk.read_bytes()).hexdigest() == base["PIN"]
+          pathlib.Path("proof/original-garden-activity.json").write_text(json.dumps(result, indent=2) + "\n")
+          assert result["passes"] and result["original_apk_unchanged"]
+          PY
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk original-settings/settings-summary.apk --out proof/settings-control.json
+      - name: Preserve sanitized independent runtime receipts
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave67-wide-components-${{ matrix.triple }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
