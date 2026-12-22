@@ -10,6 +10,15 @@ use crate::{apk, arsc_label, axml_layout, classpath::DexSet, manifest, text_fram
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+#[cfg(test)]
+#[path = "../fixtures/owned_jni_long/linked_test.rs"]
+mod owned_garden_jlong;
+
+#[cfg(test)]
+type ProbeConfig = Option<owned_garden_jlong::Binding>;
+#[cfg(not(test))]
+type ProbeConfig = ();
+
 const MAX_CODE_UNITS: usize = 65_536;
 const MAX_CALL_DEPTH: usize = 32;
 const MAX_TRACE_HEAD: usize = 32;
@@ -1304,6 +1313,8 @@ struct Vm<'a> {
     package: String,
     archive: &'a [u8],
     images: &'a [DexImage<'a>],
+    #[cfg(test)]
+    owned_garden_jlong: ProbeConfig,
     class_owner: HashMap<String, usize>,
     clinit_state: HashMap<String, ClinitState>,
     resources: Option<&'a [u8]>,
@@ -1468,6 +1479,8 @@ impl<'a> Vm<'a> {
             package,
             archive,
             images,
+            #[cfg(test)]
+            owned_garden_jlong: None,
             class_owner,
             clinit_state: HashMap::new(),
             resources,
@@ -9241,6 +9254,13 @@ impl<'a> Vm<'a> {
             return Ok(CallOutcome::Stopped);
         };
         if access & ACC_NATIVE != 0 {
+            #[cfg(test)]
+            if let Some(result) = owned_garden_jlong::try_call(
+                self, caller_class, caller_method, caller_pc, op, &target_class,
+                access, code_opt.is_none(), sig, args,
+            )? {
+                return Ok(result);
+            }
             self.stop_at(
                 caller_class,
                 caller_method,
@@ -10951,6 +10971,14 @@ impl<'a> Vm<'a> {
 }
 
 pub fn run_apk_probe(archive: &[u8], fuel: u64) -> Result<ProbeReport, ProbeError> {
+    run_apk_probe_inner(archive, fuel, ProbeConfig::default())
+}
+
+fn run_apk_probe_inner(
+    archive: &[u8],
+    fuel: u64,
+    config: ProbeConfig,
+) -> Result<ProbeReport, ProbeError> {
     if fuel == 0 || fuel > MAX_FUEL {
         return err("fuel must be between 1 and 100000");
     }
@@ -10969,6 +10997,10 @@ pub fn run_apk_probe(archive: &[u8], fuel: u64) -> Result<ProbeReport, ProbeErro
     let resources = apk::read_optional_resource_table(archive)
         .map_err(|e| ProbeError(format!("resources.arsc: {e}")))?;
     let mut vm = Vm::new(info.package.clone(), archive, &images, resources, fuel)?;
+    #[cfg(test)]
+    { vm.owned_garden_jlong = config; }
+    #[cfg(not(test))]
+    let _ = config;
     let Some(&owner) = vm.class_owner.get(&launcher_desc) else {
         return err(format!(
             "launcher class not defined in DEX: {launcher_desc}"

@@ -1,0 +1,140 @@
+name: Private owned DEX to native jlong result test
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-68
+
+permissions:
+  contents: read
+
+jobs:
+  freeze-control:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.freeze.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Freeze separately authored exact private native caller
+        id: freeze
+        shell: pwsh
+        run: ./fixtures/owned_jni_long/build.ps1 -OutputDirectory frozen-jlong
+      - name: Preserve only the separate owned D8 control and compiler provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave68-frozen-owned-jlong-control
+          path: frozen-jlong/
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-private-link:
+    needs: freeze-control
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      COMPONENT_PIN: ${{ needs.freeze-control.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Identical frozen D8 control bytes on both hosts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: wave68-frozen-owned-jlong-control
+          path: frozen-jlong
+          digest-mismatch: error
+      - name: Exact original signed owned Garden Tally APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50995929153'
+          artifact-ids: '17521135330'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-garden
+      - name: Already signed original Settings positive control
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: original-settings
+      - name: Test-only typed DEX native wide result, exact two owned inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          python -B fixtures/owned_jni_long/component.py verify --frozen frozen-jlong \
+            --garden original-garden --pin "$COMPONENT_PIN" --out proof --triple "$TRIPLE"
+      - name: Ordinary release binary refuses the exact same control
+        if: ${{ !cancelled() && hashFiles('proof/jni-wide-measurement.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime
+          python -B - <<'PY'
+          import json, os, pathlib, subprocess
+          from hashlib import sha256
+          out = pathlib.Path("proof")
+          control = pathlib.Path("frozen-jlong/owned-jlong-dex.zip")
+          assert sha256(control.read_bytes()).hexdigest() == os.environ["COMPONENT_PIN"]
+          exe = pathlib.Path("target/release") / ("a64_runtime.exe" if os.name=="nt" else "a64_runtime")
+          p = subprocess.run([str(exe), "apk-run-probe", str(control), "256"],
+                             text=True, capture_output=True, timeout=15)
+          expected = ("status=STOPPED class=Lorg/a64runtime/gardentally/HarvestActivity; "
+                      "method=relay(II)J pc=0 reason=native method "
+                      "Lorg/a64runtime/gardentally/HarvestActivity;->estimate(II)J")
+          ok = (p.returncode == 0 and not p.stderr and expected in p.stdout.splitlines()
+                and not any(line.startswith("ui_text=") for line in p.stdout.splitlines()))
+          out.joinpath("normal-binary-control.json").write_text(json.dumps({
+              "ordinary_binary_still_refused": ok, "diagnostic": expected if ok else None,
+              "exit": p.returncode, "same_control_pin": os.environ["COMPONENT_PIN"]
+          }, indent=2) + "\n")
+          assert ok
+          PY
+      - name: Ordinary Windows Garden refusal and original signed Settings Back/cold
+        if: ${{ !cancelled() && runner.os == 'Windows' && hashFiles('proof/normal-binary-control.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json, pathlib, runpy
+          from hashlib import sha256
+          base = runpy.run_path("scripts/check-wave58-dex-diagnostic.py")
+          root = pathlib.Path.cwd()
+          apk = root / "original-garden/garden-tally.apk"
+          result = base["observe"](root, "wave58", apk)
+          result["original_apk_unchanged"] = sha256(apk.read_bytes()).hexdigest() == base["PIN"]
+          pathlib.Path("proof/original-garden-activity.json").write_text(json.dumps(result, indent=2) + "\n")
+          assert result["passes"] and result["original_apk_unchanged"]
+          PY
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk original-settings/settings-summary.apk --out proof/settings-control.json
+      - name: Test and normal control receipts only
+        if: ${{ always() && hashFiles('proof/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave68-owned-jlong-${{ matrix.triple }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
