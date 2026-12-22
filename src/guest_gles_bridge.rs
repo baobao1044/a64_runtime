@@ -39,6 +39,7 @@ pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 pub const GL_TEXTURE_MIN_LOD: u32 = 0x813A;
 pub const GL_TEXTURE_MAX_LOD: u32 = 0x813B;
+const DEFAULT_TEXTURE_LOD_BOUNDS: [f32; 2] = [-1000.0, 1000.0];
 pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 
@@ -2072,6 +2073,7 @@ struct Texture {
     depth_data: Option<Vec<f32>>,
     mipmaps: Vec<(u32, u32, Vec<u8>)>,
     immutable_levels: u32,
+    lod_bounds: [f32; 2],
     params: TextureParams,
 }
 
@@ -4685,6 +4687,8 @@ impl GuestGlesContext {
         if let Some(angle) = self.angle.as_mut() {
             angle.tex_parameter_f_for_id(texture, pname, value)?;
         }
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.lod_bounds[usize::from(pname == GL_TEXTURE_MAX_LOD)] = value;
         Ok(())
     }
 
@@ -4775,6 +4779,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -4857,6 +4862,7 @@ impl GuestGlesContext {
                 depth_data: Some(vec![1.0f32; count]),
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -5224,6 +5230,8 @@ impl GuestGlesContext {
         if let Some(angle) = self.angle.as_mut() {
             angle.tex_parameter_fv_for_id(texture, pname, values)?;
         }
+        let tex = self.textures.get_mut(&texture).expect("checked");
+        tex.lod_bounds[usize::from(pname == GL_TEXTURE_MAX_LOD)] = values[0];
         Ok(())
     }
 
@@ -5274,6 +5282,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params: TextureParams::default(),
             },
         );
@@ -5844,6 +5853,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
@@ -6339,10 +6349,21 @@ impl GuestGlesContext {
                 depth_data,
                 mipmaps,
                 immutable_levels: levels,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );
         Ok(id)
+    }
+
+    /// Retained `[min, max]` LOD state. The software sampler does not yet
+    /// use these parameters for mip selection.
+    pub fn texture_lod_bounds(&self, texture: u32) -> Result<[f32; 2], GlesError> {
+        Ok(self
+            .textures
+            .get(&texture)
+            .ok_or(GlesError::InvalidTexture(texture))?
+            .lod_bounds)
     }
 
     pub fn texture_immutable_levels(&self, texture: u32) -> Result<u32, GlesError> {
@@ -6464,6 +6485,7 @@ impl GuestGlesContext {
                 depth_data: None,
                 mipmaps: Vec::new(),
                 immutable_levels: 0,
+                lod_bounds: DEFAULT_TEXTURE_LOD_BOUNDS,
                 params,
             },
         );

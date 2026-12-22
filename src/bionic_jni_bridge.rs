@@ -13,7 +13,7 @@ use crate::guest_cpu::{CpuState, PcError, Reg, Reg31Role, Width};
 use crate::guest_dbt::{DbtEngine, DbtStop, VecRegs};
 use crate::guest_gles_bridge::{
     BlendFactor, BufferTarget, CullMode, DepthFunc, DrawMode, EGL_HEIGHT, EGL_WIDTH, EglCommand,
-    EglCommandResult, FramebufferAttachment, FramebufferTarget, GlesCap, GlesCommand,
+    EglCommandResult, FramebufferAttachment, FramebufferTarget, GL_INVALID_ENUM, GlesCap, GlesCommand,
     GlesCommandResult, GlesStringName, GuestGlesContext, IndexType, RenderbufferFormat, ShaderKind,
     StencilFunc, StencilOp, TextureFilter, TextureParams, TextureWrap,
 };
@@ -2334,10 +2334,17 @@ fn days_from_civil(year: i64, month0: i64, mday: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlesFloatAbi {
+    Legacy,
+    ClearColor,
+    ClearColorAndTexParameterF,
+}
+
 pub struct BionicJniBridge {
     arena: GuestArena,
     engine: DbtEngine,
-    aapcs64_gl_clear_color: bool,
+    gles_float_abi: GlesFloatAbi,
     dsos: Vec<elf_dynlink::LoadedDso>,
     exports: BTreeMap<String, u64>,
     dl_table: DlTable,
@@ -4272,7 +4279,18 @@ impl BionicJniBridge {
     /// retain the legacy GPR bit convention and APK entry points do not opt in.
     pub fn link_with_aapcs64_gl_clear_color(dsos: &[(&str, &[u8])]) -> Result<Self, BridgeError> {
         let mut bridge = Self::link(dsos)?;
-        bridge.aapcs64_gl_clear_color = true;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColor;
+        Ok(bridge)
+    }
+
+    /// Link owned DSOs with AAPCS64 float arguments for `glClearColor` and
+    /// `glTexParameterf` only. The latter supports the existing modeled 2D
+    /// texture LOD pnames; the two integer arguments still come from W0/W1.
+    pub fn link_with_aapcs64_gl_clear_color_and_tex_parameter_f(
+        dsos: &[(&str, &[u8])],
+    ) -> Result<Self, BridgeError> {
+        let mut bridge = Self::link(dsos)?;
+        bridge.gles_float_abi = GlesFloatAbi::ClearColorAndTexParameterF;
         Ok(bridge)
     }
 
@@ -4382,7 +4400,7 @@ impl BionicJniBridge {
         Ok(Self {
             arena,
             engine: DbtEngine::new(),
-            aapcs64_gl_clear_color: false,
+            gles_float_abi: GlesFloatAbi::Legacy,
             dsos: image.dsos,
             exports: image.exports,
             dl_table,
@@ -5078,7 +5096,7 @@ impl BionicJniBridge {
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
         // One FP/SIMD bank per guest call, shared by its successive trap slices.
-        let mut vecs = self.aapcs64_gl_clear_color.then(VecRegs::default);
+        let mut vecs = (self.gles_float_abi != GlesFloatAbi::Legacy).then(VecRegs::default);
 
         loop {
             let mem = self.arena.memory_mut();
@@ -11178,14 +11196,29 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::GlTexParameterf => {
+                let aapcs64 = self.gles_float_abi == GlesFloatAbi::ClearColorAndTexParameterF;
+                let bits = if aapcs64 {
+                    // This explicit path only models GL_TEXTURE_2D.
+                    if a0 as u32 != 0x0DE1 {
+                        self.gl_last_err = GL_INVALID_ENUM;
+                        return Ok(0);
+                    }
+                    let vecs = vecs.ok_or(BridgeError::InvalidArgument("missing guest FP bank"))?;
+                    vecs.lo[0] as u32
+                } else {
+                    a2 as u32
+                };
                 if let Some(gid) = self.gl_active_tex
                     && let Some(&real_t) = self.gl_tex_map.get(&gid)
                 {
                     let _ = self.exec_gl(GlesCommand::TexParameterF {
                         texture: real_t,
                         pname: a1 as u32,
-                        value: f32::from_bits(a2 as u32),
+                        value: f32::from_bits(bits),
                     });
+                } else if aapcs64 {
+                    // The narrow modeled path requires a live uploaded texture.
+                    self.gl_last_err = crate::guest_gles_bridge::GL_INVALID_OPERATION;
                 }
                 Ok(0)
             }
@@ -13015,3 +13048,7 @@ mod owned_pbuffer;
 #[cfg(test)]
 #[path = "../fixtures/arm_egl_clear_color/owned_clear_color.rs"]
 mod owned_clear_color;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_egl_tex_parameter_f/owned_tex_parameter_f.rs"]
+mod owned_tex_parameter_f;
