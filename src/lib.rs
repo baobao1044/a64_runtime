@@ -158,3 +158,4 @@ mod portable_dex_link;
 pub mod portable_dex_vm;
 pub mod portable_dex_worker;
 pub mod portable_input_worker;
+mod portable_resource_int_format;

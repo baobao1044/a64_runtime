@@ -8,6 +8,7 @@ use crate::dex_decode::{
     ValueKind,
 };
 use crate::portable_dex_link::{PortableLinkError, link_portable_units};
+use crate::portable_resource_int_format::{MAX_RESOURCE_FORMAT_ARGS, format_resource_i32};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -298,6 +299,7 @@ impl PortableProgram {
                     INTENT,
                     STRING_BUILDER,
                     dex::PORTABLE_INTEGER,
+                    dex::PORTABLE_OBJECT_ARRAY,
                     CLICK_LISTENER,
                     CHAR_SEQUENCE,
                     STRING,
@@ -372,7 +374,7 @@ impl PortableProgram {
                     r.param_kind,
                     PortableParamKind::Ints | PortableParamKind::Bundle
                 ) && !click_def && !start_override)
-                    || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder)
+                    || matches!(r.returns, PortableReturn::String | PortableReturn::StringBuilder | PortableReturn::Integer)
                     || (r.returns == PortableReturn::Intent && !launch_override)
                 {
                     return Err(InvalidUnit(
@@ -1041,8 +1043,10 @@ pub(crate) fn decode_portable_body(
             | 0x1a
             | 0x1c
             | 0x22
+            | 0x23
             | 0x29
             | 0x32..=0x3d
+            | 0x4d
             | 0x52
             | 0x54
             | 0x59
@@ -1096,6 +1100,8 @@ enum Value {
     Intent(usize),
     ActivityClass(u16),
     StringBuilder(usize),
+    BoxedInt(usize),
+    ObjectArray(usize),
     LiteralString(u32),
     ResolvedString(usize),
 }
@@ -1110,7 +1116,7 @@ impl Value {
     fn object_value(self) -> Result<Self> {
         match self {
             Self::Null | Self::Zero => Ok(Self::Null),
-            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(self)
             }
             _ => Err(Runtime("expected initialized reference or null")),
@@ -1119,7 +1125,7 @@ impl Value {
     fn is_zero(self) -> Result<bool> {
         match self {
             Self::Null | Self::Zero => Ok(true),
-            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(false)
             }
             _ => Ok(self.int()? == 0),
@@ -1134,6 +1140,8 @@ impl Value {
                 | Self::Intent(_)
                 | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
+                | Self::BoxedInt(_)
+                | Self::ObjectArray(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) || matches!(
@@ -1144,6 +1152,8 @@ impl Value {
                 | Self::Intent(_)
                 | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
+                | Self::BoxedInt(_)
+                | Self::ObjectArray(_)
                 | Self::LiteralString(_)
                 | Self::ResolvedString(_)
         ) {
@@ -1221,6 +1231,8 @@ struct Execution<'a> {
     objects: Vec<Object>,
     intents: Vec<GuestIntent>,
     builders: Vec<GuestStringBuilder>,
+    boxed_ints: Vec<i32>,
+    object_arrays: Vec<Vec<Option<usize>>>,
     strings: Vec<String>,
     resource_text_sets: usize,
     static_ints: BTreeMap<u16, i32>,
@@ -1241,6 +1253,8 @@ impl Execution<'_> {
             objects: Vec::new(),
             intents: Vec::new(),
             builders: Vec::new(),
+            boxed_ints: Vec::new(),
+            object_arrays: Vec::new(),
             strings: Vec::new(),
             resource_text_sets: 0,
             static_ints: static_initializers.clone(),
@@ -1258,7 +1272,50 @@ impl Execution<'_> {
     }
     fn at_object_limit(&self) -> bool {
         self.objects.len() + self.intents.len() + self.builders.len()
+            + self.boxed_ints.len() + self.object_arrays.len()
             + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
+    }
+    fn boxed_int(&mut self, value: i32) -> Result<Value> {
+        // Match the required Integer.valueOf identity range within this
+        // execution. This slice does not model a wider optional host cache.
+        if (-128..=127).contains(&value)
+            && let Some(id) = self.boxed_ints.iter().position(|stored| *stored == value)
+        {
+            return Ok(Value::BoxedInt(id));
+        }
+        if self.at_object_limit() {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = self.boxed_ints.len();
+        self.boxed_ints.push(value);
+        Ok(Value::BoxedInt(id))
+    }
+    fn new_object_array(&mut self, len: i32) -> Result<Value> {
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= MAX_RESOURCE_FORMAT_ARGS)
+            .ok_or(Runtime("formatted resource array length outside bounds"))?;
+        if self.at_object_limit() {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = self.object_arrays.len();
+        self.object_arrays.push(vec![None; len]);
+        Ok(Value::ObjectArray(id))
+    }
+    fn put_object_array(&mut self, array: Value, index: i32, value: Value) -> Result<()> {
+        let Value::ObjectArray(id) = array else {
+            return Err(Runtime("expected initialized formatted resource Object[]"));
+        };
+        let index = usize::try_from(index).map_err(|_| Runtime("negative Object[] index"))?;
+        let boxed = match value.object_value()? {
+            Value::Null => None,
+            Value::BoxedInt(id) if self.boxed_ints.get(id).is_some() => Some(id),
+            _ => return Err(Runtime("formatted resource Object[] expects boxed integers or null")),
+        };
+        let slot = self.object_arrays.get_mut(id).and_then(|array| array.get_mut(index))
+            .ok_or(Runtime("formatted resource Object[] index outside bounds"))?;
+        *slot = boxed;
+        Ok(())
     }
     fn initialized_intent(&self, value: Value) -> Result<usize> {
         let Value::Intent(id) = value else {
@@ -1474,8 +1531,10 @@ impl<'a> PortableInputSession<'a> {
         candidate.trace.clear();
         candidate.click_activity = Some(self.activity);
         // No guest register survives callbacks, and framework strings cannot
-        // enter fields. Retain view text, not old scratch string handles.
+        // enter fields. Retain view text, not old scratch handles.
         candidate.strings.clear();
+        candidate.object_arrays.clear();
+        candidate.boxed_ints.clear();
         candidate.resource_text_sets = 0;
         self.program.execute(
             callback,
@@ -1657,6 +1716,7 @@ enum TextCall {
     SetTextResource,
     Attach,
     GetString,
+    GetFormattedString,
     SetListener,
 }
 
@@ -1973,6 +2033,16 @@ impl PortableProgram {
                     }
                     regs[idx(dst)] = run.new_object(ty.0)?;
                 }
+                Op::NewObjectArray { dst, len, ty } => {
+                    if self.unit.types.get(usize::from(ty.0)).is_none_or(|t| t != dex::PORTABLE_OBJECT_ARRAY) {
+                        return Err(self.unsupported(site, UnsupportedReason::Signature));
+                    }
+                    let count = regs[idx(len)].int()?;
+                    regs[idx(dst)] = run.new_object_array(count)?;
+                }
+                Op::PutObjectArray { src, array, index } => {
+                    run.put_object_array(regs[idx(array)], regs[idx(index)].int()?, regs[idx(src)])?;
+                }
                 Op::GetStaticInt { dst, field } => {
                     regs[idx(dst)] = Value::Int(self.static_int(site, field.0, run)?);
                 }
@@ -2147,7 +2217,7 @@ impl PortableProgram {
                     dst,
                 } => {
                     let val = result.ok_or(Runtime("missing immediately pending object result"))?;
-                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_) | Value::StringBuilder(_)) {
+                    if !matches!(val, Value::ResolvedString(_) | Value::Intent(_) | Value::StringBuilder(_) | Value::BoxedInt(_)) {
                         return Err(Runtime("move-result-object received an unsupported value"));
                     }
                     regs[idx(dst)] = val;
@@ -2215,10 +2285,20 @@ impl PortableProgram {
     }
 
     fn text_call(&self, r: &PortableMethodRef, kind: InvokeKind) -> Option<TextCall> {
-        if r.params != 1 || r.bundle_param {
+        if r.bundle_param {
             return None;
         }
         let activity_owner = self.activity.is_some_and(|a| self.is_subtype(r.owner, a));
+        if kind == InvokeKind::Virtual && activity_owner
+            && dex::portable_activity_formatted_get_string(
+                &r.name, r.params, r.returns, r.param_kind,
+            )
+        {
+            return Some(TextCall::GetFormattedString);
+        }
+        if r.params != 1 {
+            return None;
+        }
         let ty = self.ty(r.owner);
         if kind == InvokeKind::Virtual
             && dex::portable_set_text_resource(ty, &r.name, r.params, r.returns, r.param_kind)
@@ -2287,7 +2367,7 @@ impl PortableProgram {
         }
         let class = receiver.class;
         let symbol = self.reference(id);
-        if matches!(call, TextCall::Attach | TextCall::GetString)
+        if matches!(call, TextCall::Attach | TextCall::GetString | TextCall::GetFormattedString)
             && (!self.is_subtype(class, symbol.owner)
                 || self.find_member(class, symbol, true).is_some())
         {
@@ -2454,6 +2534,33 @@ impl PortableProgram {
                     return Err(PortableError::Text(PortableTextError::TextLimit));
                 }
                 let value = resolve_text_resource(table, res_id)?;
+                result = Some(Value::ResolvedString(run.strings.len()));
+                run.strings.push(value);
+                (DispatchKind::Virtual, class)
+            }
+            (TextCall::GetFormattedString, [Value::Ref(context), number, Value::ObjectArray(id)])
+                if *context == activity =>
+            {
+                let res_id = number.int()? as u32;
+                let table = scene.resources
+                    .ok_or(PortableError::Text(PortableTextError::MissingResourceTable))?;
+                if run.strings.len() >= MAX_TEXT_VALUES {
+                    return Err(PortableError::Text(PortableTextError::TextLimit));
+                }
+                let array = run.object_arrays.get(*id)
+                    .ok_or(Runtime("expected initialized formatted resource Object[]"))?;
+                let mut ints = [0; MAX_RESOURCE_FORMAT_ARGS];
+                let args = ints.get_mut(..array.len())
+                    .ok_or(Runtime("formatted resource array length outside bounds"))?;
+                for (slot, boxed) in args.iter_mut().zip(array) {
+                    let boxed = boxed.ok_or(Runtime("resource format requires boxed integer arguments"))?;
+                    *slot = *run.boxed_ints.get(boxed)
+                        .ok_or(Runtime("missing formatted resource boxed integer"))?;
+                }
+                let format = resolve_text_resource(table, res_id)?;
+                let value = format_resource_i32(&format, args)
+                    .map_err(|_| Runtime("unsupported or invalid formatted text resource"))?;
+                validate_text(&value)?;
                 result = Some(Value::ResolvedString(run.strings.len()));
                 run.strings.push(value);
                 (DispatchKind::Virtual, class)
@@ -2775,6 +2882,20 @@ impl PortableProgram {
             .get(usize::from(id))
             .ok_or_else(|| self.unsupported(site, UnsupportedReason::Signature))?;
         if self.ty(reference.owner) == dex::PORTABLE_INTEGER {
+            if dex::portable_integer_value_of_reference(
+                self.ty(reference.owner), &reference.name, reference.params,
+                reference.returns, reference.param_kind,
+            ) {
+                if kind != InvokeKind::Static || reference.bundle_param {
+                    return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+                }
+                let [argument] = args else {
+                    return Err(Runtime("Integer.valueOf expects one int and no receiver"));
+                };
+                let value = run.boxed_int(argument.int()?)?;
+                self.record(run, site, DispatchKind::Static, id, id, None);
+                return Ok(Some(value));
+            }
             return self.invoke_integer_to_string(site, kind, id, args, run);
         }
         if self.ty(reference.owner) == STRING_BUILDER {
@@ -2792,7 +2913,7 @@ impl PortableProgram {
         if let Some(call) = self.text_call(reference, kind) {
             return self.invoke_text(site, call, id, args, run);
         }
-        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder)
+        if matches!(reference.returns, PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder | PortableReturn::Integer)
             || !matches!(
                 reference.param_kind,
                 PortableParamKind::Ints | PortableParamKind::Bundle
@@ -4759,6 +4880,178 @@ mod tests {
         // Original CharSequence-only bytecode still works without any table.
         let original = PortableProgram::from_dex(&dex).unwrap();
         assert!(original.run_text_activity(TEXT_LITERAL, None, 128).is_ok());
+    }
+
+    fn portable_formatted_callback_unit(resource: u32, store: &[u16]) -> PortableDexUnit {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let inherited = unit.types.iter().position(|ty| ty == TAP_SCREEN).unwrap() as u16;
+        let integer = unit.types.len() as u16;
+        let array = integer + 1;
+        unit.types.extend([dex::PORTABLE_INTEGER.into(), dex::PORTABLE_OBJECT_ARRAY.into()]);
+        let boxed = unit.methods.len() as u16;
+        let formatted = boxed + 1;
+        unit.methods.extend([
+            dex::PortableMethodRef {
+                owner: integer, name: "valueOf".into(), params: 1,
+                returns: PortableReturn::Integer, param_kind: PortableParamKind::Ints,
+                bundle_param: false,
+            },
+            dex::PortableMethodRef {
+                owner: inherited, name: "getString".into(), params: 2,
+                returns: PortableReturn::String, param_kind: PortableParamKind::IntObjectArray,
+                bundle_param: false,
+            },
+        ]);
+
+        // Keep the fixture's original count update and first text write.
+        let callback = patch(&mut unit, 6);
+        callback.outgoing = 3;
+        let end = callback.body.code.len() - 1;
+        let mut render = vec![
+            0x3152, 1,                   // iget v1, v3, count
+            0x1071, boxed, 1, 0x010c,   // v1 = Integer.valueOf(v1)
+            0x1212, 0x2223, array,      // v2 = new Object[v2 = 1]
+        ];
+        render.extend_from_slice(store);
+        render.extend([
+            0x0414, resource as u16, (resource >> 16) as u16,
+            0x306e, formatted, 0x0243, 0x010c, // v1 = v3.getString(v4, v2)
+            0x206e, 4, 0x0010,                // v0.setText(v1)
+        ]);
+        callback.body.code.splice(end..end, render);
+        unit
+    }
+
+    fn link_formatted_callback(unit: PortableDexUnit) -> Result<PortableProgram> {
+        // Relocate the modeled array type and method references through the
+        // ordinary multi-DEX linker, including a distinct harmless first unit.
+        let sibling_dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
+        let sibling = dex::read_portable_unit_for_link(&sibling_dex).unwrap();
+        let linked = link_portable_units(&[(1, sibling), (2, unit)]).map_err(PortableError::Link)?;
+        PortableProgram::from_linked(linked.unit, linked.class_units)
+    }
+
+    fn portable_formatted_callback(resource: u32, store: &[u16]) -> PortableProgram {
+        let unit = portable_formatted_callback_unit(resource, store);
+        let vm = link_formatted_callback(unit).unwrap();
+        assert_eq!(vm.class_unit(TAP_SCREEN), Some(2));
+        vm
+    }
+
+    #[test]
+    fn portable_formatted_resource_wrong_owner_or_boxing_opcode_rejects() {
+        const STORE: &[u16] = &[0x0412, 0x014d, 0x0402];
+        let unit = portable_formatted_callback_unit(0x7f010001, STORE);
+        let mut unrelated = unit.clone();
+        let button = unrelated.types.iter().position(|ty| ty == BUTTON).unwrap() as u16;
+        unrelated.methods.last_mut().unwrap().owner = button;
+        assert!(matches!(link_formatted_callback(unrelated), Err(PortableError::Link(_))));
+        let mut wrong_boxing_opcode = unit;
+        let body = &mut patch(&mut wrong_boxing_opcode, 6).body.code;
+        let pc = body.iter().position(|&op| op == 0x1071).unwrap();
+        body[pc] = 0x106e;
+        let vm = link_formatted_callback(wrong_boxing_opcode).unwrap();
+        let table = crate::apk::read_resource_table(RESOURCE_A).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, Some(table), 128).unwrap();
+        assert!(matches!(session.click(session.handle().unwrap(), 128),
+            Err(PortableError::Unsupported(UnsupportedOp {
+                opcode: 0x6e, reason: UnsupportedReason::DispatchKind, ..
+            }))));
+        assert_eq!(session.frame(), BEFORE);
+    }
+
+    #[test]
+    fn portable_formatted_resource_arrays_are_initialized_bounded_and_isolated() {
+        let initializers = BTreeMap::new();
+        let mut first = Execution::new(128, &initializers);
+        let second = &mut Execution::new(128, &initializers);
+        let a = first.new_object_array(2).unwrap();
+        let b = first.new_object_array(2).unwrap();
+        let c = second.new_object_array(2).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a, c); // arena indices are local, not shared objects
+        assert_eq!(first.object_arrays, [vec![None; 2], vec![None; 2]]);
+        let cached = first.boxed_int(-128).unwrap();
+        assert_eq!(first.boxed_int(-128).unwrap(), cached);
+        assert_ne!(first.boxed_int(128).unwrap(), first.boxed_int(128).unwrap());
+        for (array, index, value) in [
+            (a, -1, cached), (a, 2, cached), (a, 0, Value::Int(7)),
+            (a, 0, Value::BoxedInt(99)), (Value::Null, 0, cached),
+        ] {
+            assert!(first.put_object_array(array, index, value).is_err());
+            assert_eq!(first.object_arrays, [vec![None; 2], vec![None; 2]]);
+        }
+        first.put_object_array(a, 1, cached).unwrap();
+        assert_eq!(first.object_arrays, [vec![None, Some(0)], vec![None; 2]]);
+        assert_eq!(second.object_arrays, [vec![None; 2]]);
+        first.put_object_array(a, 1, Value::Null).unwrap();
+        assert_eq!(first.object_arrays, [vec![None; 2], vec![None; 2]]);
+        assert!(first.new_object_array(-1).is_err());
+        assert!(first.new_object_array(MAX_RESOURCE_FORMAT_ARGS as i32 + 1).is_err());
+        let count = first.object_arrays.len() + first.boxed_ints.len();
+        for _ in count..MAX_OBJECTS {
+            first.new_object_array(0).unwrap();
+        }
+        assert!(matches!(first.new_object_array(0), Err(Runtime("object budget exhausted"))));
+        assert_eq!(first.boxed_int(-128).unwrap(), cached);
+        assert!(matches!(first.boxed_int(128), Err(Runtime("object budget exhausted"))));
+    }
+
+    #[test]
+    fn portable_formatted_resource_wrong_type_or_slot_rolls_back_click() {
+        const STORE: &[u16] = &[0x0412, 0x014d, 0x0402];
+        let table = crate::apk::read_resource_table(RESOURCE_A).unwrap();
+        for (res, resources, store, expected) in [
+            (0x7f010001, Some(table), &[][..],
+                Runtime("resource format requires boxed integer arguments")),
+            (0x7f010001, Some(table), &[0x1412, 0x014d, 0x0402][..],
+                Runtime("formatted resource Object[] index outside bounds")),
+            (0x7f010001, Some(table), &[0x1412, 0x044d, 0x0402][..],
+                Runtime("expected initialized reference or null")),
+            (0x7f010001, Some(table), &[0x0412, 0x004d, 0x0402][..],
+                Runtime("formatted resource Object[] expects boxed integers or null")),
+            (0x7f010001, None, STORE, PortableError::Text(PortableTextError::MissingResourceTable)),
+            (0x7f01007f, Some(table), STORE,
+                PortableError::Text(PortableTextError::InvalidResource(0x7f01007f))),
+        ] {
+            let vm = portable_formatted_callback(res, store);
+            let mut session = vm.start_input_activity(TAP_SCREEN, resources, 128).unwrap();
+            let handle = session.handle().unwrap();
+            let fields = session.run.objects[session.activity].fields.clone();
+            for _ in 0..2 {
+                assert_eq!(&session.click(handle, 128).unwrap_err(), &expected);
+                assert_eq!(session.frame(), BEFORE);
+                assert_eq!(session.handle(), Some(handle));
+                assert_eq!(session.run.objects[session.activity].fields, fields);
+                assert!(session.run.object_arrays.is_empty());
+                assert!(session.run.boxed_ints.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "supply hash-verified original owned Pocket Rally resources.arsc"]
+    fn portable_formatted_resource_executes_with_pinned_pocket_rally_table() {
+        let path = std::env::var_os("A64_WAVE33_POCKET_ARSC").unwrap();
+        let table = std::fs::read(path).unwrap();
+        let vm = portable_formatted_callback(0x7f030002, &[0x0412, 0x014d, 0x0402]);
+        let mut session = vm.start_input_activity(TAP_SCREEN, Some(&table), 128).unwrap();
+        let other = vm.start_input_activity(TAP_SCREEN, Some(&table), 128).unwrap();
+        let handle = session.handle().unwrap();
+        assert_eq!(session.frame(), BEFORE);
+        for oracle in ["Score: 1", "Score: 2"] {
+            let out = session.click(handle, 128).unwrap();
+            assert_eq!(out.text, oracle);
+            assert_eq!(out.trace.iter().filter(|edge| edge.selected.class == dex::PORTABLE_INTEGER
+                && edge.selected.method == "valueOf" && edge.kind == DispatchKind::Static).count(), 1);
+            assert_eq!(out.trace.iter().filter(|edge| edge.selected.class == TAP_SCREEN
+                && edge.selected.method == "getString" && edge.kind == DispatchKind::Virtual).count(), 1);
+            assert_eq!(session.handle(), Some(handle));
+            assert_eq!(other.frame(), BEFORE);
+        }
+        assert_eq!(vm.start_input_activity(TAP_SCREEN, Some(&table), 128).unwrap().frame(), BEFORE);
+        println!("controlled typed guest callback with Pocket Rally ARSC: Score: 1 -> Score: 2");
     }
 
     fn portable_text_resource_callback(resource: u32) -> PortableProgram {

@@ -1,0 +1,117 @@
+name: Owned Pocket Rally portable formatted-resource slice
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-33
+
+permissions:
+  contents: read
+
+jobs:
+  release-library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Full offline Release library and explicit portable scope result
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -o pipefail
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib -- --test-threads=2 --color never 2>&1 | tee proof/release.txt
+      - name: Preserve test names and exact totals
+        if: ${{ always() && hashFiles('proof/release.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave33-release-${{ matrix.label }}
+          path: proof/release.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-pinned-pocket-and-settings:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: wave33
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fa1f7ad32b1831f928b8f817cdefbb55087dbb88
+          path: wave32
+          persist-credentials: false
+      - name: Retrieve exact original signed Pocket Rally fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50954473371'
+          artifact-ids: '17502978579'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-pocket-rally
+      - name: Retrieve exact original signed Settings regression control
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-settings
+      - name: Build unchanged baseline and candidate Release workers
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          (cd wave32 && cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime)
+          (cd wave33 && cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime)
+      - name: Check same signed APK before and after; separately execute the typed guest slice
+        shell: pwsh
+        run: python -B wave33/scripts/probe-wave33-pocket-format.py --baseline wave32 --candidate wave33 --apk pinned-pocket-rally/pocket-rally.apk --out proof/pocket-format.json
+      - name: Verify unchanged original Settings two-screen input and Back
+        if: ${{ always() && hashFiles('wave33/target/release/a64_runtime.exe') != '' && hashFiles('pinned-settings/settings-summary.apk') != '' }}
+        shell: pwsh
+        working-directory: wave33
+        run: |
+          $apk = (Resolve-Path ../pinned-settings/settings-summary.apk).Path
+          $pin = '0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9'
+          if ((Get-Item -LiteralPath $apk).Length -ne 10359 -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Original Settings artifact bytes do not match.'
+          }
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe --apk $apk --out ../proof/settings-control.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant() -cne $pin) {
+            throw 'Original Settings artifact changed during the test.'
+          }
+          Get-Content -LiteralPath ../proof/settings-control.json
+      - name: Preserve only sanitized observations
+        if: ${{ always() && (hashFiles('proof/pocket-format.json') != '' || hashFiles('proof/settings-control.json') != '') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave33-pocket-format-and-settings-windows
+          path: proof/*.json
+          if-no-files-found: error
+          retention-days: 30

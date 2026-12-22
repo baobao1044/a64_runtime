@@ -131,6 +131,16 @@ pub enum Op {
         dst: Register,
         ty: TypeId,
     },
+    NewObjectArray {
+        dst: Register,
+        len: Register,
+        ty: TypeId,
+    },
+    PutObjectArray {
+        src: Register,
+        array: Register,
+        index: Register,
+    },
     ConstClass {
         dst: Register,
         ty: TypeId,
@@ -471,6 +481,25 @@ fn decode_with_profile(
                     2,
                 )
             }
+            0x23 if profile == DecodeProfile::Portable => (
+                Op::NewObjectArray {
+                    dst: reg(low)?,
+                    len: reg(high)?,
+                    ty: TypeId(read(1)?),
+                },
+                2,
+            ),
+            0x4d if profile == DecodeProfile::Portable => {
+                let bc = read(1)?;
+                (
+                    Op::PutObjectArray {
+                        src: reg(u16::from(a))?,
+                        array: reg(bc & 255)?,
+                        index: reg(bc >> 8)?,
+                    },
+                    2,
+                )
+            }
             0x28..=0x2a => {
                 if opcode != 0x28 && a != 0 {
                     return Err(malformed);
@@ -704,6 +733,22 @@ fn decode_with_profile(
 mod tests {
     use super::*;
     use crate::{apk, dex};
+
+    #[test]
+    fn only_portable_profile_decodes_exact_bounded_object_array_operations() {
+        let words = [0x2223, 19, 0x014d, 0x0402, 0x000e];
+        assert_eq!(decode(5, &words), Err(DecodeError::Unsupported { pc: 0, opcode: 0x23 }));
+        let ops = decode_portable(5, &words).unwrap();
+        assert_eq!(ops.instruction_at(0).unwrap().op,
+            Op::NewObjectArray { dst: Register(2), len: Register(2), ty: TypeId(19) });
+        assert_eq!(ops.instruction_at(2).unwrap().op,
+            Op::PutObjectArray { src: Register(1), array: Register(2), index: Register(4) });
+        assert_eq!(decode_portable(4, &words), Err(DecodeError::BadRegister { pc: 2, index: 4 }));
+        assert_eq!(decode_portable(5, &[0x2223]), Err(DecodeError::Truncated { pc: 0 }));
+        assert_eq!(decode_portable(5, &[0x014d]), Err(DecodeError::Truncated { pc: 0 }));
+        assert_eq!(decode_portable(5, &[0x0024, 19, 0, 0x000e]),
+            Err(DecodeError::Unsupported { pc: 0, opcode: 0x24 }));
+    }
 
     #[test]
     fn actual_d8_caller_and_secondary_method_produce_typed_local_ops() {

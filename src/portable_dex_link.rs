@@ -7,9 +7,11 @@ use crate::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
         PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTEGER, PORTABLE_INTENT,
         PORTABLE_LINEAR_LAYOUT,
-        PORTABLE_STRING_BUILDER, portable_activity_get_intent, portable_activity_start_activity,
+        PORTABLE_OBJECT_ARRAY, PORTABLE_STRING_BUILDER, portable_activity_formatted_get_string,
+        portable_activity_get_intent, portable_activity_start_activity,
         portable_intent_context_class_constructor, portable_intent_reference,
-        portable_integer_to_string_reference, portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
+        portable_integer_to_string_reference, portable_integer_value_of_reference,
+        portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
     },
     dex_decode::Op,
     portable_dex_vm::{UnsupportedReason, decode_portable_body},
@@ -218,7 +220,7 @@ pub fn link_portable_units(inputs: &[(u32, PortableDexUnit)]) -> Result<LinkedPo
         let mut seen = BTreeSet::new();
         for ty in &unit.types {
             if ty.len() > MAX_NAME
-                || (!matches!(ty.as_str(), "I" | "V") && !object_descriptor(ty))
+                || (!matches!(ty.as_str(), "I" | "V" | PORTABLE_OBJECT_ARRAY) && !object_descriptor(ty))
                 || !seen.insert(ty.as_str())
             {
                 return Err(invalid(*origin, "invalid or duplicate local type"));
@@ -564,7 +566,7 @@ impl<'a> Local<'a> {
                 continue;
             }
             let (old, table) = match insn.op {
-                Op::NewInstance { ty, .. } | Op::ConstClass { ty, .. } => {
+                Op::NewInstance { ty, .. } | Op::ConstClass { ty, .. } | Op::NewObjectArray { ty, .. } => {
                     (ty.0, self.types.as_slice())
                 }
                 Op::GetField { field, .. } | Op::PutField { field, .. }
@@ -603,12 +605,13 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     }
     if owner == PORTABLE_INTEGER {
         return portable_integer_to_string_reference(
-            owner,
-            &method.name,
-            method.params,
-            method.returns,
-            method.param_kind,
+            owner, &method.name, method.params, method.returns, method.param_kind,
+        ) || portable_integer_value_of_reference(
+            owner, &method.name, method.params, method.returns, method.param_kind,
         );
+    }
+    if method.returns == PortableReturn::Integer {
+        return false;
     }
     if owner == PORTABLE_LINEAR_LAYOUT {
         return portable_linear_layout_reference(
@@ -674,6 +677,9 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     match method.param_kind {
         PortableParamKind::String | PortableParamKind::StringInt => false,
         PortableParamKind::ContextClass | PortableParamKind::Intent => false,
+        PortableParamKind::IntObjectArray => portable_activity_formatted_get_string(
+            &method.name, method.params, method.returns, method.param_kind,
+        ),
         Bundle => {
             method.name == "onCreate"
                 && method.returns == PortableReturn::Void
@@ -740,6 +746,7 @@ fn valid_declaration(
     if matches!(
         reference.returns,
         PortableReturn::String | PortableReturn::Intent | PortableReturn::StringBuilder
+            | PortableReturn::Integer
     )
         || !matches!(
             reference.param_kind,
@@ -870,11 +877,9 @@ fn validate_linked(
         );
         let framework = match key.param_kind {
             _ if owner_desc == PORTABLE_INTEGER => portable_integer_to_string_reference(
-                owner_desc,
-                key.name,
-                key.params,
-                key.returns,
-                key.param_kind,
+                owner_desc, key.name, key.params, key.returns, key.param_kind,
+            ) || portable_integer_value_of_reference(
+                owner_desc, key.name, key.params, key.returns, key.param_kind,
             ),
             _ if owner_desc == PORTABLE_LINEAR_LAYOUT => portable_linear_layout_reference(
                 owner_desc,
@@ -899,6 +904,10 @@ fn validate_linked(
                 key.param_kind,
             ),
             PortableParamKind::Intent => start_activity && activity_owner,
+            PortableParamKind::IntObjectArray => activity_owner &&
+                portable_activity_formatted_get_string(
+                    key.name, key.params, key.returns, key.param_kind,
+                ),
             PortableParamKind::Bundle => owner_desc == ACTIVITY,
             PortableParamKind::ContextClass => portable_intent_context_class_constructor(
                 owner_desc, key.name, key.params, key.returns, key.param_kind,

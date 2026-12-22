@@ -5808,11 +5808,13 @@ pub enum PortableReturn {
     String,
     Intent,
     StringBuilder,
+    Integer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PortableParamKind {
     Ints,
+    IntObjectArray,
     String,
     StringInt,
     Bundle,
@@ -5926,6 +5928,31 @@ pub(crate) fn portable_linear_layout_reference(
 }
 
 pub(crate) const PORTABLE_INTEGER: &str = "Ljava/lang/Integer;";
+pub(crate) const PORTABLE_OBJECT_ARRAY: &str = "[Ljava/lang/Object;";
+
+pub(crate) fn portable_integer_value_of_reference(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == PORTABLE_INTEGER
+        && name == "valueOf"
+        && params == 1
+        && returns == PortableReturn::Integer
+        && kind == PortableParamKind::Ints
+}
+
+pub(crate) fn portable_activity_formatted_get_string(
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    name == "getString" && params == 2 && returns == PortableReturn::String
+        && kind == PortableParamKind::IntObjectArray
+}
 
 pub(crate) fn portable_integer_to_string_reference(
     owner: &str,
@@ -6077,7 +6104,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         let desc = r.linked_name(word(dex, r.tables[1].at(i)?)?)?;
         check(
             desc.len() <= PORTABLE_NAME_LIMIT
-                && (matches!(desc, "I" | "V") || ascii_class_descriptor(desc.as_bytes())),
+                && (matches!(desc, "I" | "V" | PORTABLE_OBJECT_ARRAY) || ascii_class_descriptor(desc.as_bytes())),
             "unsupported portable DEX type",
         )?;
         check(
@@ -6156,8 +6183,12 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
         )?;
         let integer_to_string =
             portable_integer_to_string_reference(owner_type, name, params, returns, param_kind);
+        let integer_box =
+            portable_integer_value_of_reference(owner_type, name, params, returns, param_kind);
         check(
-            owner_type != PORTABLE_INTEGER || integer_to_string,
+            (owner_type != PORTABLE_INTEGER && returns != PortableReturn::Integer)
+                || integer_to_string
+                || integer_box,
             "unsupported portable Integer method reference",
         )?;
         let linear_layout =
@@ -6193,6 +6224,13 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             && returns == PortableReturn::String
             && param_kind == PortableParamKind::Ints
             && activity_owner();
+        let formatted_get_string =
+            portable_activity_formatted_get_string(name, params, returns, param_kind)
+                && activity_owner();
+        check(
+            param_kind != PortableParamKind::IntObjectArray || formatted_get_string,
+            "unsupported formatted resource method reference",
+        )?;
         let set_content = name == "setContentView"
             && params == 1
             && returns == PortableReturn::Void
@@ -6227,6 +6265,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || linear_layout
                 || text_set
                 || get_string
+                || formatted_get_string
                 || string_builder
                 || integer_to_string
                 || set_content
@@ -6239,6 +6278,7 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 || name == "<init>"
                 || bundle_param
                 || get_string
+                || formatted_get_string
                 || set_content
                 || get_intent
                 || start_activity,
@@ -6548,6 +6588,7 @@ impl<'a> Reader<'a> {
             PORTABLE_STRING => PortableReturn::String,
             PORTABLE_INTENT => PortableReturn::Intent,
             PORTABLE_STRING_BUILDER => PortableReturn::StringBuilder,
+            PORTABLE_INTEGER => PortableReturn::Integer,
             _ => return Err(DexError("unsupported portable return type")),
         };
         let off = word(self.b, row + 8)?;
@@ -6590,6 +6631,28 @@ impl<'a> Reader<'a> {
                 "portable shorty does not match prototype",
             )?;
             return Ok((2, returns, PortableParamKind::StringInt));
+        }
+        if returns == PortableReturn::String
+            && let Some([res_id, args]) = type_lists.get(&off).map(Vec::as_slice)
+            && portable_type(types, usize::from(*res_id))? == "I"
+            && portable_type(types, usize::from(*args))? == PORTABLE_OBJECT_ARRAY
+        {
+            check(
+                self.same_string(word(self.b, row)?, "LIL")?,
+                "portable shorty does not match prototype",
+            )?;
+            return Ok((2, returns, PortableParamKind::IntObjectArray));
+        }
+        if returns == PortableReturn::Integer {
+            let Some([parameter]) = type_lists.get(&off).map(Vec::as_slice) else {
+                return Err(DexError("unsupported portable Integer return prototype"));
+            };
+            check(
+                portable_type(types, usize::from(*parameter))? == "I"
+                    && self.same_string(word(self.b, row)?, "LI")?,
+                "unsupported portable Integer return prototype",
+            )?;
+            return Ok((1, returns, PortableParamKind::Ints));
         }
         if returns == PortableReturn::StringBuilder {
             let Some([parameter]) = type_lists.get(&off).map(Vec::as_slice) else {
@@ -6891,6 +6954,7 @@ impl<'a> Reader<'a> {
                                 PortableReturn::String
                                     | PortableReturn::Intent
                                     | PortableReturn::StringBuilder
+                                    | PortableReturn::Integer
                             )),
                     "guest definition of a modeled text method is unsupported",
                 )?;
