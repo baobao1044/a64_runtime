@@ -1,0 +1,47 @@
+name: Installed Windows graphics prerequisites and owned WARP offscreen control
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-65
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME: 4411726bf7c7e4e2039bf1be18f253617878511f
+
+jobs:
+  windows-native-warp-vs-owned-software:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - name: No-load installed ANGLE inventory and approved System32 WARP only
+        shell: pwsh
+        run: ./driver/fixtures/windows_warp_oracle/run-preinstalled.ps1 -OutputDirectory proof
+      - name: Compare fixed full RGBA rows with unchanged owned ARM64 software renderer
+        if: ${{ always() && hashFiles('proof/warp-status.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          python -B driver/fixtures/windows_warp_oracle/compare.py --runtime runtime --out proof
+      - name: Preserve capability and test receipts, no copied DLLs or executables
+        if: ${{ always() && hashFiles('proof/angle-inventory.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave65-windows-graphics-provenance-and-offscreen-results
+          path: |
+            proof/*.json
+            proof/*.txt
+          if-no-files-found: error
+          retention-days: 30
