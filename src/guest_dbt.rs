@@ -192,6 +192,12 @@ pub enum DbtOp {
         sub: bool,
         set_flags: bool,
     },
+    AddUxtwX {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        amount: u8,
+    },
     LogicalReg {
         width: Width,
         rd: u8,
@@ -1131,6 +1137,16 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             sub: word & (1 << 30) != 0,
             set_flags: word & (1 << 29) != 0,
         });
+    }
+
+    // Non-flag-setting 64-bit ADD (extended register), UXTW only.
+    // This form uses SP for register 31 at Rn/Rd, but WZR at Rm.
+    if word & 0xffe0_e000 == 0x8b20_4000 {
+        let amount = ((word >> 10) & 7) as u8;
+        if amount > 4 {
+            return Err(DecodeError::ReservedEncoding(word));
+        }
+        return Ok(DbtOp::AddUxtwX { rd, rn, rm, amount });
     }
 
     // Logical (shifted register): sf opc(2) 01010 shift(2) N Rm imm6 Rn Rd
@@ -2924,6 +2940,12 @@ pub fn step_dbt_with_vec(
                 if set_flags {
                     next.nzcv = flags;
                 }
+            }
+            DbtOp::AddUxtwX { rd, rn, rm, amount } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let lhs = cpu.read(reg(rn, Sp)?, Width::X64);
+                let rhs = cpu.read(reg(rm, Zr)?, Width::W32) << amount;
+                next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(rhs));
             }
             DbtOp::LogicalReg {
                 width,
@@ -9749,6 +9771,13 @@ mod win64 {
                             em.emit_pack_flags(sub);
                         }
                         em.emit_store_reg_rax(rd, false);
+                    }
+                    BlockOp::Op(DbtOp::AddUxtwX { rd, rn, rm, amount }) => {
+                        em.emit_load_reg_rax(rn, true, true);
+                        em.emit_load_reg_rdx(rm, false, false); // EDX write zero-extends Wm.
+                        em.emit_shift_rdx(true, ShiftKind::Lsl, amount);
+                        em.push(&[0x48, 0x01, 0xd0]); // add rax, rdx; do not pack guest flags.
+                        em.emit_store_reg_rax(rd, true);
                     }
                     BlockOp::Op(DbtOp::LogicalReg {
                         width,
