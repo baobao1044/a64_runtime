@@ -1,0 +1,7 @@
+Fresh launch: Garden Tally, Beans: 0, Peas: 0. Buttons: Plant bean, Plant pea, Estimate harvest.
+Tap Plant bean twice then Plant pea three times: Beans: 2, Peas: 3.
+Tap Estimate harvest: Harvest Estimate, Estimated pods: 35 (8 bean pods + 21 pea pods + 6 pair bonus).
+Use Android Back: Garden Tally, Beans: 2, Peas: 3.
+Tap Plant bean once: Beans: 3, Peas: 3. Tap Estimate harvest: Estimated pods: 42 (12 + 21 + 9).
+Remove task and force-stop, then cold launch without clearing data: Beans: 0, Peas: 0.
+Tap Estimate harvest: Harvest Estimate, Estimated pods: 0.

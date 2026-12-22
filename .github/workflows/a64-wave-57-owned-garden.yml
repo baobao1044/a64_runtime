@@ -1,0 +1,108 @@
+name: Independent signed Garden Tally JNI baseline
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-57
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME: cc5757580b562af9785b82ac7fd7a0374420b680
+
+jobs:
+  freeze-ordinary-sdk-ndk-apk:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.pin.outputs.apk_sha256 }}
+      bytes: ${{ steps.pin.outputs.apk_bytes }}
+      artifact: ${{ steps.apk.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Official Android toolchain preflight, ordinary AGP build, and frozen pin
+        id: pin
+        shell: pwsh
+        run: ./fixtures/garden_tally/build-owned-apk.ps1 -OutputDirectory frozen-garden
+      - name: Freeze exact signed public-owned APK before the runtime job
+        id: apk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: garden-tally-independent-owned-signed-apk
+          path: |
+            frozen-garden/garden-tally.apk
+            frozen-garden/SHA256SUMS
+            frozen-garden/signing-verification.txt
+            frozen-garden/sdk-badging.txt
+            frozen-garden/arm64-provider-disassembly.txt
+            frozen-garden/build-provenance.json
+          if-no-files-found: error
+          retention-days: 30
+
+  headless-windows-unchanged-wave54:
+    needs: freeze-ordinary-sdk-ndk-apk
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.freeze-ordinary-sdk-ndk-apk.outputs.artifact }}
+          path: pinned-garden
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Locked unchanged Wave 54 Windows x64 Release worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          mkdir -p proof
+          (cd runtime && cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime) 2>&1 | tee proof/worker-build.txt
+      - name: Observe original signed Garden Tally APK without retuning either input
+        shell: bash
+        env:
+          APK_PIN: ${{ needs.freeze-ordinary-sdk-ndk-apk.outputs.digest }}
+          APK_BYTES: ${{ needs.freeze-ordinary-sdk-ndk-apk.outputs.bytes }}
+        run: |
+          python -B driver/fixtures/garden_tally/probe.py baseline --runtime runtime \
+            --apk pinned-garden/garden-tally.apk --pin "$APK_PIN" --size "$APK_BYTES" --out proof/garden-wave54.json
+      - name: Retrieve the original signed Settings control
+        if: ${{ always() && hashFiles('proof/garden-wave54.json') != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: pinned-settings
+      - name: Actual signed Settings control on the same exact worker
+        if: ${{ always() && hashFiles('pinned-settings/settings-summary.apk') != '' }}
+        shell: bash
+        working-directory: runtime
+        run: |
+          python -B -m runtime_frontend.probe_settings_input --runtime target/release/a64_runtime.exe \
+            --apk ../pinned-settings/settings-summary.apk --out ../proof/settings-control.json
+      - name: Preserve measured first stop or oracle and original Settings proof
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: garden-tally-exact-wave54-windows-evidence
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
