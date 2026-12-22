@@ -1,0 +1,158 @@
+name: Daymark inert nested Tk adapter and legacy controls
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-61
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUNTIME: fededc1a9caaad083283dfea8a5d615cd1af0e1a
+
+jobs:
+  windows-static-and-existing-input:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 22
+    env:
+      TRIPLE: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+          architecture: x64
+      - name: Obtain the exact Wave 60 signed-model proof with its original inert SVG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51001080376'
+          artifact-ids: '17523225522'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: original-svg-proof
+      - name: Retrieve the original signed Daymark APK only for its independent boot check
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50999176132'
+          artifact-ids: '17521941780'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: daymark
+      - name: Original signed Settings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: settings
+      - name: Build only the exact previously verified Wave 60 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          test "$(git -C driver rev-parse HEAD^)" = "$RUNTIME"
+          test -z "$(git -C driver diff --name-only "$RUNTIME" HEAD -- src)"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir proof
+          (cd runtime && cargo "+1.100.1-$TRIPLE" build --offline --locked --release --bin a64_runtime) 2>&1 | tee proof/worker-build.txt
+      - name: Actual label-only Tk materialization stays withdrawn; original Daymark stays blocked
+        shell: bash
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          python -B -m runtime_frontend.test_nested_preview -v 2>&1 | tee ../proof/static-parser.txt
+          python -B -m runtime_frontend.smoke_nested_preview_widgets --bundle ../original-svg-proof \
+            --runtime ../runtime --apk ../daymark/daymark.apk --out ../proof/withdrawn-static-preview.json
+      - name: Separate unchanged signed single and flat input callbacks, stale routing and Back
+        if: ${{ always() && hashFiles('proof/withdrawn-static-preview.json') != '' }}
+        shell: bash
+        working-directory: runtime
+        run: |
+          set -euo pipefail
+          python -B runtime_frontend/test_portable_input.py -v 2>&1 | tee ../proof/legacy-input-unit.txt
+          exe_pin="$(python -c 'from pathlib import Path; from hashlib import sha256; print(sha256(Path("target/release/a64_runtime.exe").read_bytes()).hexdigest())')"
+          python -B runtime_frontend/smoke_portable_input_widgets.py "$exe_pin" | tee ../proof/legacy-single-tk.json
+          python -B runtime_frontend/smoke_settings_input_widgets.py --apk ../settings/settings-summary.apk \
+            --out ../proof/legacy-flat-settings-tk.json
+          python -B -c 'from pathlib import Path; import json; r=json.loads(Path("../proof/legacy-flat-settings-tk.json").read_text(encoding="utf-8")); assert r["outcome"] == "passed" and r["visible_window"] is False and len(r["labels"]) == 8'
+      - name: Separate full Release library on the unmodified Windows Wave 60 runtime
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        shell: bash
+        working-directory: runtime
+        run: |
+          set -euo pipefail
+          cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib 2>&1 | tee ../proof/full-release.txt
+      - name: Preserve sanitized evidence; no APK, worker or new SVG bundled
+        if: ${{ always() && hashFiles('proof/worker-build.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave61-withdrawn-static-tk-and-legacy-control
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-static-parser-and-library:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      TRIPLE: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RUNTIME }}
+          path: runtime
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '51001080376'
+          artifact-ids: '17523225522'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: original-svg-proof
+      - name: Portable parser only; exact unchanged Wave 60 Linux Release library separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+          test "$(git -C driver rev-parse HEAD^)" = "$RUNTIME"
+          test -z "$(git -C driver diff --name-only "$RUNTIME" HEAD -- src)"
+          mkdir proof
+          (
+            cd driver
+            python -B -m runtime_frontend.test_nested_preview -v
+            python -B -c 'from pathlib import Path; from runtime_frontend.nested_preview import VERSION, parse_static, owned_daymark_svg; m=parse_static(owned_daymark_svg(Path("../original-svg-proof/new/daymark-controlled-inert.svg")),version=VERSION); assert [leaf.text for leaf in m.children[1].children]==["Early","Late"]; print("Original SVG portable inert parsing verified; no Linux Tk, signature or signed runtime claim.")'
+          ) 2>&1 | tee proof/static-parser.txt
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          (cd runtime && cargo "+1.100.1-$TRIPLE" test --offline --locked --release --lib) 2>&1 | tee proof/full-release.txt
+      - name: Preserve Linux parser and library evidence
+        if: ${{ always() && hashFiles('proof/static-parser.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave61-linux-portable-static-parser-and-library
+          path: proof/
+          if-no-files-found: error
+          retention-days: 30

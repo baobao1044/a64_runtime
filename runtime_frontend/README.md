@@ -88,3 +88,21 @@ Wave 18 tách kiểm thử adapter không GUI, thử adapter với worker Window
 APK gốc, và thử callback Tk trong cửa sổ ẩn nếu Tk khả dụng. Cửa sổ ẩn không
 chứng minh hiển thị thực trên desktop. Không mở SVG trong trình duyệt,
 không ảnh chụp màn hình, không chạy trên thiết bị Android.
+
+## Daymark: standalone static nested preview
+
+The optional label-only Tk viewer accepts the exact
+[Wave 60 inert SVG](https://github.com/baobao1044/a64_runtime/actions/runs/51001080376/artifacts/17523225522)
+(`new/daymark-controlled-inert.svg` inside the download). From the repo root,
+using a Python installation that has Tk:
+
+```powershell
+py -3 -B -m runtime_frontend.nested_preview --daymark-svg "C:\path with spaces\daymark-controlled-inert.svg"
+```
+
+This explicit `static-v1` path reads that fixed byte pin, decodes a small
+whitelisted hierarchy, and creates Tk labels and frames. It does not open
+or execute SVG, start an input worker, or add a mode to the old interactive
+window. Early and Late are siblings in a horizontal group, not interactive
+buttons. This is a host preview of the controlled signed model, **not**
+Daymark boot, an Android layout compositor, or live guest input.
