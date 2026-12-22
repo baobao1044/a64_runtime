@@ -5928,6 +5928,22 @@ pub(crate) fn portable_linear_layout_reference(
 }
 
 pub(crate) const PORTABLE_INTEGER: &str = "Ljava/lang/Integer;";
+pub(crate) const PORTABLE_BUNDLE: &str = BUNDLE;
+
+pub(crate) fn portable_bundle_reference(
+    owner: &str,
+    name: &str,
+    params: u8,
+    returns: PortableReturn,
+    kind: PortableParamKind,
+) -> bool {
+    owner == BUNDLE && matches!((name, params, returns, kind),
+        ("<init>", 0, PortableReturn::Void, PortableParamKind::Ints)
+        | ("getInt", 1, PortableReturn::Int, PortableParamKind::String)
+        | ("putInt", 2, PortableReturn::Void, PortableParamKind::StringInt)
+    )
+}
+
 pub(crate) const PORTABLE_OBJECT_ARRAY: &str = "[Ljava/lang/Object;";
 
 pub(crate) fn portable_integer_value_of_reference(
@@ -6157,6 +6173,11 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             param_kind != PortableParamKind::Intent || start_activity,
             "unsupported portable startActivity method reference",
         )?;
+        let bundle_call = portable_bundle_reference(owner_type, name, params, returns, param_kind);
+        check(
+            owner_type != BUNDLE || bundle_call,
+            "unsupported portable Bundle integer method reference",
+        )?;
         let intent_context_class =
             portable_intent_context_class_constructor(owner_type, name, params, returns, param_kind);
         check(
@@ -6168,7 +6189,8 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 && returns != PortableReturn::Intent)
                 || portable_intent_reference(owner_type, name, params, returns, param_kind)
                 || intent_context_class
-                || get_intent,
+                || get_intent
+                || bundle_call,
             "unsupported portable Intent method reference",
         )?;
         let string_builder =
@@ -6178,7 +6200,8 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
                 && param_kind != PortableParamKind::String
                 && returns != PortableReturn::StringBuilder
                 && !(returns == PortableReturn::String && params == 0))
-                || string_builder,
+                || string_builder
+                || bundle_call,
             "unsupported portable StringBuilder method reference",
         )?;
         let integer_to_string =
@@ -6592,6 +6615,33 @@ impl<'a> Reader<'a> {
             _ => return Err(DexError("unsupported portable return type")),
         };
         let off = word(self.b, row + 8)?;
+        // These two prototype shapes are admitted only for exact Bundle
+        // owners and names by method-reference and package-link checks.
+        if returns == PortableReturn::Int
+            && let Some([key]) = type_lists.get(&off).map(Vec::as_slice)
+            && portable_type(types, usize::from(*key))? == PORTABLE_STRING
+        {
+            check(self.same_string(word(self.b, row)?, "IL")?,
+                "portable shorty does not match prototype")?;
+            return Ok((1, returns, PortableParamKind::String));
+        }
+        if returns == PortableReturn::Void
+            && let Some([key, value]) = type_lists.get(&off).map(Vec::as_slice)
+            && portable_type(types, usize::from(*key))? == PORTABLE_STRING
+            && portable_type(types, usize::from(*value))? == "I"
+        {
+            check(self.same_string(word(self.b, row)?, "VLI")?,
+                "portable shorty does not match prototype")?;
+            return Ok((2, returns, PortableParamKind::StringInt));
+        }
+        if returns == PortableReturn::Int
+            && let Some([object, value]) = type_lists.get(&off).map(Vec::as_slice)
+            && portable_type(types, usize::from(*object))?.starts_with('L')
+            && portable_type(types, usize::from(*object))? != PORTABLE_STRING
+            && portable_type(types, usize::from(*value))? == "I"
+        {
+            return Err(DexError("unsupported portable object-plus-int parameter prototype"));
+        }
         if returns == PortableReturn::Void
             && let Some(list) = type_lists.get(&off)
             && let [context, class] = list.as_slice()
@@ -7749,6 +7799,42 @@ mod portable_text_metadata_tests {
             read_portable_unit(&unrelated).unwrap_err().0,
             "unsupported portable text method reference"
         );
+    }
+}
+
+#[cfg(test)]
+mod portable_bundle_metadata_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "supply SHA-256 verified original Pocket Rally classes2.dex"]
+    fn pinned_pocket_rally_bundle_shapes_and_next_unsupported_prototype() {
+        let raw = std::fs::read(std::env::var_os("A64_WAVE34_POCKET_DEX").unwrap()).unwrap();
+        let reader = Reader::new(&raw).unwrap();
+        let types = (0..reader.tables[1].n).map(|i| {
+            let offset = reader.tables[1].at(i).unwrap();
+            reader.linked_name(word(&raw, offset).unwrap()).unwrap().to_owned()
+        }).collect::<Vec<_>>();
+        let lists = reader.portable_type_lists().unwrap();
+        for (method_id, owner, name, proto) in [
+            (3, PORTABLE_BUNDLE, "getInt", 0),
+            (4, PORTABLE_BUNDLE, "putInt", 12),
+            (12, "Lorg/a64runtime/scoreboard/ScoreActivity;", "access$012", 1),
+        ] {
+            let row = reader.tables[4].at(method_id).unwrap();
+            assert_eq!(types[usize::from(w16(&raw, row).unwrap())], owner);
+            assert_eq!(w16(&raw, row + 2).unwrap(), proto);
+            assert_eq!(reader.linked_name(word(&raw, row + 4).unwrap()).unwrap(), name);
+        }
+        assert_eq!(reader.portable_prototype(0, &types, &lists),
+            Ok((1, PortableReturn::Int, PortableParamKind::String)));
+        assert_eq!(reader.portable_prototype(12, &types, &lists),
+            Ok((2, PortableReturn::Void, PortableParamKind::StringInt)));
+        assert_eq!(reader.portable_prototype(1, &types, &lists).unwrap_err().0,
+            "unsupported portable object-plus-int parameter prototype");
+        assert_eq!(read_portable_unit_for_link(&raw).unwrap_err().0,
+            "unsupported portable object-plus-int parameter prototype");
+        println!("Pocket Rally classes2.dex: Bundle getInt (proto 0) / putInt (proto 12) recognized; first unsupported proto 1 is ScoreActivity.access$012(ScoreActivity,int):int");
     }
 }
 

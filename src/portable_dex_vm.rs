@@ -18,7 +18,7 @@ use std::{
 
 const ROOT: &str = "Ljava/lang/Object;";
 const ACTIVITY: &str = "Landroid/app/Activity;";
-const BUNDLE: &str = "Landroid/os/Bundle;";
+const BUNDLE: &str = dex::PORTABLE_BUNDLE;
 const CONTEXT: &str = "Landroid/content/Context;";
 const VIEW: &str = "Landroid/view/View;";
 const TEXT_VIEW: &str = "Landroid/widget/TextView;";
@@ -51,6 +51,8 @@ const MAX_CODE: usize = 256;
 const INTENT: &str = dex::PORTABLE_INTENT;
 const MAX_INTENT_EXTRAS: usize = 16;
 const MAX_INTENT_KEY_BYTES: usize = 128;
+const MAX_BUNDLE_ENTRIES: usize = 16;
+const MAX_BUNDLE_KEY_BYTES: usize = 128;
 const MAX_OBJECTS: usize = 64;
 const MAX_DEPTH: usize = 24;
 const MAX_FUEL: u64 = 4096;
@@ -422,6 +424,8 @@ impl PortableProgram {
                     && dex::portable_intent_reference(owner, &r.name, r.params, r.returns, r.param_kind))
                 || (r.param_kind == PortableParamKind::String
                     && dex::portable_string_builder_reference(owner, &r.name, r.params, r.returns, r.param_kind))
+                || (r.params > 0
+                    && dex::portable_bundle_reference(owner, &r.name, r.params, r.returns, r.param_kind))
             )
         });
         let mut program = Self {
@@ -1098,6 +1102,7 @@ enum Value {
     Ref(usize),
     TextView(usize),
     Intent(usize),
+    Bundle(usize),
     ActivityClass(u16),
     StringBuilder(usize),
     BoxedInt(usize),
@@ -1116,7 +1121,7 @@ impl Value {
     fn object_value(self) -> Result<Self> {
         match self {
             Self::Null | Self::Zero => Ok(Self::Null),
-            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::Bundle(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(self)
             }
             _ => Err(Runtime("expected initialized reference or null")),
@@ -1125,7 +1130,7 @@ impl Value {
     fn is_zero(self) -> Result<bool> {
         match self {
             Self::Null | Self::Zero => Ok(true),
-            Self::Ref(_) | Self::Intent(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
+            Self::Ref(_) | Self::Intent(_) | Self::Bundle(_) | Self::ActivityClass(_) | Self::StringBuilder(_) | Self::BoxedInt(_) | Self::ObjectArray(_) | Self::TextView(_) | Self::LiteralString(_) | Self::ResolvedString(_) => {
                 Ok(false)
             }
             _ => Ok(self.int()? == 0),
@@ -1138,6 +1143,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::Bundle(_)
                 | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
                 | Self::BoxedInt(_)
@@ -1150,6 +1156,7 @@ impl Value {
                 | Self::Null
                 | Self::TextView(_)
                 | Self::Intent(_)
+                | Self::Bundle(_)
                 | Self::ActivityClass(_)
                 | Self::StringBuilder(_)
                 | Self::BoxedInt(_)
@@ -1200,6 +1207,19 @@ struct GuestIntent {
     extras: BTreeMap<String, IntentExtra>,
 }
 
+#[derive(Clone, Copy)]
+enum BundleEntry {
+    Int(i32),
+    #[cfg(test)]
+    Other,
+}
+
+#[derive(Clone, Default)]
+struct GuestBundle {
+    initialized: bool,
+    entries: BTreeMap<String, BundleEntry>,
+}
+
 #[derive(Clone, Default)]
 struct GuestStringBuilder {
     initialized: bool,
@@ -1230,6 +1250,7 @@ struct Execution<'a> {
     left: u64,
     objects: Vec<Object>,
     intents: Vec<GuestIntent>,
+    bundles: Vec<GuestBundle>,
     builders: Vec<GuestStringBuilder>,
     boxed_ints: Vec<i32>,
     object_arrays: Vec<Vec<Option<usize>>>,
@@ -1252,6 +1273,7 @@ impl Execution<'_> {
             left: limit,
             objects: Vec::new(),
             intents: Vec::new(),
+            bundles: Vec::new(),
             builders: Vec::new(),
             boxed_ints: Vec::new(),
             object_arrays: Vec::new(),
@@ -1271,7 +1293,7 @@ impl Execution<'_> {
         self.lifecycle.or(self.click_activity)
     }
     fn at_object_limit(&self) -> bool {
-        self.objects.len() + self.intents.len() + self.builders.len()
+        self.objects.len() + self.intents.len() + self.bundles.len() + self.builders.len()
             + self.boxed_ints.len() + self.object_arrays.len()
             + self.text.as_ref().map_or(0, |t| t.views.len()) >= MAX_OBJECTS
     }
@@ -1343,6 +1365,15 @@ impl Execution<'_> {
         self.intents[id] = GuestIntent { initialized: true, component: None, extras: entries };
         Ok(value)
     }
+    fn new_bundle(&mut self) -> Result<Value> {
+        if self.at_object_limit() {
+            return Err(Runtime("object budget exhausted"));
+        }
+        let id = self.bundles.len();
+        self.bundles.push(GuestBundle::default());
+        Ok(Value::Bundle(id))
+    }
+
     fn new_builder(&mut self) -> Result<Value> {
         if self.at_object_limit() {
             return Err(Runtime("object budget exhausted"));
@@ -1535,6 +1566,7 @@ impl<'a> PortableInputSession<'a> {
         candidate.strings.clear();
         candidate.object_arrays.clear();
         candidate.boxed_ints.clear();
+        candidate.bundles.clear();
         candidate.resource_text_sets = 0;
         self.program.execute(
             callback,
@@ -1670,6 +1702,7 @@ impl<'a> PortableInputSession<'a> {
         self.suspended = None;
         self.run.objects.clear();
         self.run.intents.clear();
+        self.run.bundles.clear();
         self.run.builders.clear();
         self.run.strings.clear();
         self.run.text = None;
@@ -1983,6 +2016,10 @@ impl PortableProgram {
                     regs[idx(dst)] = Value::ActivityClass(ty.0);
                 }
                 Op::NewInstance { dst, ty } => {
+                    if self.unit.types.get(usize::from(ty.0)).is_some_and(|t| t == BUNDLE) {
+                        regs[idx(dst)] = run.new_bundle()?;
+                        continue;
+                    }
                     if self.unit.types.get(usize::from(ty.0)).is_some_and(|ty| ty == STRING_BUILDER) {
                         regs[idx(dst)] = run.new_builder()?;
                         continue;
@@ -2668,6 +2705,65 @@ impl PortableProgram {
         Ok(class)
     }
 
+    fn bundle_key<'a>(&'a self, key: Value, run: &'a Execution<'_>) -> Result<&'a str> {
+        let value = match key {
+            Value::LiteralString(i) => self.unit.strings.get(i as usize),
+            Value::ResolvedString(i) => run.strings.get(i),
+            _ => None,
+        }.ok_or(Runtime("Bundle integer key requires a guest string"))?;
+        if value.len() > MAX_BUNDLE_KEY_BYTES {
+            return Err(Runtime("Bundle integer key budget exhausted"));
+        }
+        validate_text(value)?;
+        Ok(value)
+    }
+
+    fn invoke_bundle(
+        &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
+    ) -> Result<Option<Value>> {
+        let symbol = self.reference(id);
+        if symbol.bundle_param || !dex::portable_bundle_reference(
+            self.ty(symbol.owner), &symbol.name, symbol.params, symbol.returns, symbol.param_kind,
+        ) {
+            return Err(self.unsupported(site, UnsupportedReason::DispatchKind));
+        }
+        let result = match (kind, symbol.name.as_str(), args) {
+            (InvokeKind::Direct, "<init>", [Value::Bundle(obj)]) => {
+                let bundle = run.bundles.get_mut(*obj).ok_or(Runtime("missing guest Bundle"))?;
+                if bundle.initialized {
+                    return Err(Runtime("Bundle initialized more than once"));
+                }
+                bundle.initialized = true;
+                None
+            }
+            (InvokeKind::Virtual, "getInt", [Value::Bundle(obj), key]) => {
+                let key = self.bundle_key(*key, run)?;
+                let bundle = run.bundles.get(*obj).filter(|b| b.initialized)
+                    .ok_or(Runtime("expected initialized guest Bundle"))?;
+                let value = match bundle.entries.get(key) {
+                    Some(BundleEntry::Int(value)) => *value,
+                    _ => 0,
+                };
+                Some(Value::Int(value))
+            }
+            (InvokeKind::Virtual, "putInt", [Value::Bundle(obj), key, value]) => {
+                let key = self.bundle_key(*key, run)?.to_owned();
+                let value = value.int()?;
+                let bundle = run.bundles.get_mut(*obj).filter(|b| b.initialized)
+                    .ok_or(Runtime("expected initialized guest Bundle"))?;
+                if bundle.entries.len() >= MAX_BUNDLE_ENTRIES && !bundle.entries.contains_key(&key) {
+                    return Err(Runtime("Bundle integer entry budget exhausted"));
+                }
+                bundle.entries.insert(key, BundleEntry::Int(value));
+                None
+            }
+            _ => return Err(self.unsupported(site, UnsupportedReason::DispatchKind)),
+        };
+        let dispatch = if kind == InvokeKind::Direct { DispatchKind::Constructor } else { DispatchKind::Virtual };
+        self.record(run, site, dispatch, id, id, Some(symbol.owner));
+        Ok(result)
+    }
+
     fn invoke_intent(
         &self, site: Site, kind: InvokeKind, id: u16, args: &[Value], run: &mut Execution<'_>,
     ) -> Result<Option<Value>> {
@@ -2900,6 +2996,9 @@ impl PortableProgram {
         }
         if self.ty(reference.owner) == STRING_BUILDER {
             return self.invoke_builder(site, kind, id, args, run);
+        }
+        if self.ty(reference.owner) == BUNDLE {
+            return self.invoke_bundle(site, kind, id, args, run);
         }
         if self.ty(reference.owner) == INTENT {
             return self.invoke_intent(site, kind, id, args, run);
@@ -4882,6 +4981,169 @@ mod tests {
         assert!(original.run_text_activity(TEXT_LITERAL, None, 128).is_ok());
     }
 
+    fn portable_bundle_callback_unit(reject: bool) -> (PortableDexUnit, [u16; 3]) {
+        let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
+        let mut unit = dex::read_portable_unit(&dex).unwrap();
+        let bundle = unit.types.iter().position(|ty| ty == BUNDLE).unwrap() as u16;
+        let integer = unit.types.len() as u16;
+        unit.types.push(dex::PORTABLE_INTEGER.into());
+        let ctor = unit.methods.len() as u16;
+        let (get, put, decimal) = (ctor + 1, ctor + 2, ctor + 3);
+        for (owner, name, params, param_kind, returns) in [
+            (bundle, "<init>", 0, PortableParamKind::Ints, PortableReturn::Void),
+            (bundle, "getInt", 1, PortableParamKind::String, PortableReturn::Int),
+            (bundle, "putInt", 2, PortableParamKind::StringInt, PortableReturn::Void),
+            (integer, "toString", 1, PortableParamKind::Ints, PortableReturn::String),
+        ] {
+            unit.methods.push(dex::PortableMethodRef {
+                owner, name: name.into(), params, param_kind, returns, bundle_param: false,
+            });
+        }
+        let key = unit.strings.len() as u16;
+        unit.strings.push("points".into());
+
+        // A real cold event must take the null path and call Activity super.
+        // If the VM synthesized a Bundle, this body would return before super.
+        patch(&mut unit, 7).body.code.splice(..0, [0x0238, 3, 0x000e]);
+        let method = patch(&mut unit, 6);
+        method.outgoing = 3;
+        let end = method.body.code.len() - 1;
+        let mut bytecode = vec![
+            0x041a, key,                              // v4 = "points"
+            0x0122, bundle, 0x1070, ctor, 1,          // initialize Bundle v1
+            0x0222, bundle, 0x1070, ctor, 2,          // independently initialize v2
+            0x0313, (-7i16) as u16, 0x306e, put, 0x0341, // v1.putInt(v4,-7)
+        ];
+        if reject {
+            bytecode.extend([0x306e, put, 0x0241]); // a Bundle is not an int value
+        }
+        bytecode.extend([
+            0x206e, get, 0x0042, 0x030a, 0x0338, 3, 0x000e, // v2.getInt(v4) must be zero
+            0x206e, get, 0x0041, 0x030a,                     // v3 = v1.getInt(v4)
+            0x1071, decimal, 3, 0x030c,                      // v3 = Integer.toString(v3)
+            0x206e, 4, 0x0030,                             // button v0.setText(v3)
+        ]);
+        method.body.code.splice(end..end, bytecode);
+        (unit, [ctor, get, put])
+    }
+
+    #[test]
+    fn portable_guest_bundle_dex_proves_true_cold_null_and_independent_integer_values() {
+        let (unit, _) = portable_bundle_callback_unit(false);
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        assert_eq!(vm.class_unit(TAP_SCREEN), Some(2));
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let independent = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let handle = session.handle().unwrap();
+        assert_eq!(session.frame(), BEFORE);
+        assert!(session.run.bundles.is_empty());
+        assert!(session.start_trace().iter().any(|edge|
+            edge.selected.class == ACTIVITY && edge.selected.method == "onCreate"));
+        for _ in 0..2 {
+            let report = session.click(handle, 128).unwrap();
+            assert_eq!(report.text, "-7");
+            let calls: Vec<_> = report.trace.iter()
+                .filter(|edge| edge.selected.class == BUNDLE)
+                .map(|edge| (edge.selected.method.as_str(), edge.kind))
+                .collect();
+            assert_eq!(calls, [
+                ("<init>", DispatchKind::Constructor), ("<init>", DispatchKind::Constructor),
+                ("putInt", DispatchKind::Virtual), ("getInt", DispatchKind::Virtual),
+                ("getInt", DispatchKind::Virtual),
+            ]);
+            assert_eq!(session.run.bundles.len(), 2);
+            assert_eq!(independent.frame(), BEFORE);
+            assert!(independent.run.bundles.is_empty());
+        }
+        session.close();
+        assert!(session.run.bundles.is_empty());
+        assert_eq!(vm.start_input_activity(TAP_SCREEN, None, 128).unwrap().frame(), BEFORE);
+    }
+
+    #[test]
+    fn portable_guest_bundle_typed_defaults_presence_capacity_and_no_partial_update() {
+        let (unit, [ctor, get, put]) = portable_bundle_callback_unit(false);
+        let literal = unit.strings.iter().position(|s| s == "points").unwrap() as u32;
+        let vm = PortableProgram::from_unit(unit).unwrap();
+        let mut run = Execution::new(128, &vm.static_initializers);
+        let site = Site { method: 6, pc: 0, opcode: 0x6e };
+        let key = Value::LiteralString(literal);
+        let a = run.new_bundle().unwrap();
+        let b = run.new_bundle().unwrap();
+        assert_eq!(a.equals(b), Ok(false));
+        assert_eq!(a.is_zero(), Ok(false));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,key], &mut run),
+            Err(Runtime("expected initialized guest Bundle")));
+        assert!(vm.invoke_bundle(site, InvokeKind::Direct, ctor, &[Value::Null], &mut run).is_err());
+        for bundle in [a,b] {
+            vm.invoke_bundle(site, InvokeKind::Direct, ctor, &[bundle], &mut run).unwrap();
+        }
+        assert!(vm.invoke_bundle(site, InvokeKind::Direct, ctor, &[a], &mut run).is_err());
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,key], &mut run),
+            Ok(Some(Value::Int(0))));
+        run.bundles[0].entries.insert("points".into(), BundleEntry::Other);
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,key], &mut run),
+            Ok(Some(Value::Int(0))));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, put, &[a,key,Value::Zero], &mut run), Ok(None));
+        assert!(matches!(run.bundles[0].entries.get("points"), Some(BundleEntry::Int(0))));
+        assert!(!run.bundles[1].entries.contains_key("points"));
+        run.strings = (0..MAX_BUNDLE_ENTRIES)
+            .map(|i| format!("point{i}")).chain([String::from("Points"), "x".repeat(MAX_BUNDLE_KEY_BYTES+1)]).collect();
+        for i in 0..MAX_BUNDLE_ENTRIES-1 {
+            let entry = Value::ResolvedString(i);
+            assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, put, &[a,entry,Value::Int(i as i32)], &mut run), Ok(None));
+        }
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, put,
+            &[a,Value::ResolvedString(MAX_BUNDLE_ENTRIES),Value::Int(9)], &mut run),
+            Err(Runtime("Bundle integer entry budget exhausted")));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, put,
+            &[a,Value::ResolvedString(MAX_BUNDLE_ENTRIES+1),Value::Int(9)], &mut run),
+            Err(Runtime("Bundle integer key budget exhausted")));
+        assert!(vm.invoke_bundle(site, InvokeKind::Static, put, &[a,key,Value::Int(9)], &mut run).is_err());
+        assert!(vm.invoke_bundle(site, InvokeKind::Virtual, put, &[a,key,b], &mut run).is_err());
+        assert!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,Value::Null], &mut run).is_err());
+        assert_eq!(run.bundles[0].entries.len(), MAX_BUNDLE_ENTRIES);
+        assert!(matches!(run.bundles[0].entries.get("points"), Some(BundleEntry::Int(0))));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, put, &[a,key,Value::Int(i32::MIN)], &mut run), Ok(None));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,key], &mut run),
+            Ok(Some(Value::Int(i32::MIN))));
+        assert_eq!(vm.invoke_bundle(site, InvokeKind::Virtual, get, &[a,Value::ResolvedString(MAX_BUNDLE_ENTRIES)], &mut run),
+            Ok(Some(Value::Int(0)))); // case-sensitive distinct key
+        for _ in 2..MAX_OBJECTS {
+            run.new_bundle().unwrap();
+        }
+        assert_eq!(run.new_bundle(), Err(Runtime("object budget exhausted")));
+        assert_eq!(run.bundles.len(), MAX_OBJECTS);
+    }
+
+    #[test]
+    fn portable_guest_bundle_bad_callback_rolls_back_and_saved_state_remains_unmodeled() {
+        let (unit, [_, get, _]) = portable_bundle_callback_unit(true);
+        let mut mismatched = unit.clone();
+        mismatched.methods[usize::from(get)].owner = mismatched.types.iter()
+            .position(|ty| ty == BUTTON).unwrap() as u16;
+        assert!(matches!(link_owned_callback_with_literal_sibling(mismatched), Err(PortableError::Link(_))));
+        let mut unsupported_save = unit.clone();
+        let activity = unsupported_save.types.iter().position(|ty| ty == ACTIVITY).unwrap() as u16;
+        unsupported_save.methods.push(dex::PortableMethodRef {
+            owner: activity, name: "onSaveInstanceState".into(), params: 1,
+            returns: PortableReturn::Void, param_kind: PortableParamKind::Bundle, bundle_param: true,
+        });
+        assert!(matches!(link_owned_callback_with_literal_sibling(unsupported_save), Err(PortableError::Link(_))));
+
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let mut session = vm.start_input_activity(TAP_SCREEN, None, 128).unwrap();
+        let handle = session.handle().unwrap();
+        let fields = session.run.objects[session.activity].fields.clone();
+        for _ in 0..2 {
+            assert_eq!(session.click(handle, 128), Err(Runtime("expected initialized i32")));
+            assert_eq!(session.run.objects[session.activity].fields, fields);
+            assert_eq!(session.frame(), BEFORE);
+            assert_eq!(session.handle(), Some(handle));
+            assert!(session.run.bundles.is_empty());
+        }
+    }
+
     fn portable_formatted_callback_unit(resource: u32, store: &[u16]) -> PortableDexUnit {
         let dex = crate::apk::read_classes_dex(TAP_APK).unwrap();
         let mut unit = dex::read_portable_unit(&dex).unwrap();
@@ -4923,7 +5185,7 @@ mod tests {
         unit
     }
 
-    fn link_formatted_callback(unit: PortableDexUnit) -> Result<PortableProgram> {
+    fn link_owned_callback_with_literal_sibling(unit: PortableDexUnit) -> Result<PortableProgram> {
         // Relocate the modeled array type and method references through the
         // ordinary multi-DEX linker, including a distinct harmless first unit.
         let sibling_dex = crate::apk::read_classes_dex(LITERAL_APK).unwrap();
@@ -4934,7 +5196,7 @@ mod tests {
 
     fn portable_formatted_callback(resource: u32, store: &[u16]) -> PortableProgram {
         let unit = portable_formatted_callback_unit(resource, store);
-        let vm = link_formatted_callback(unit).unwrap();
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
         assert_eq!(vm.class_unit(TAP_SCREEN), Some(2));
         vm
     }
@@ -4946,12 +5208,12 @@ mod tests {
         let mut unrelated = unit.clone();
         let button = unrelated.types.iter().position(|ty| ty == BUTTON).unwrap() as u16;
         unrelated.methods.last_mut().unwrap().owner = button;
-        assert!(matches!(link_formatted_callback(unrelated), Err(PortableError::Link(_))));
+        assert!(matches!(link_owned_callback_with_literal_sibling(unrelated), Err(PortableError::Link(_))));
         let mut wrong_boxing_opcode = unit;
         let body = &mut patch(&mut wrong_boxing_opcode, 6).body.code;
         let pc = body.iter().position(|&op| op == 0x1071).unwrap();
         body[pc] = 0x106e;
-        let vm = link_formatted_callback(wrong_boxing_opcode).unwrap();
+        let vm = link_owned_callback_with_literal_sibling(wrong_boxing_opcode).unwrap();
         let table = crate::apk::read_resource_table(RESOURCE_A).unwrap();
         let mut session = vm.start_input_activity(TAP_SCREEN, Some(table), 128).unwrap();
         assert!(matches!(session.click(session.handle().unwrap(), 128),

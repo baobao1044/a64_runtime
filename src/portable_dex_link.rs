@@ -5,10 +5,10 @@
 use crate::{
     dex::{
         PortableClass, PortableDexUnit, PortableField, PortableFieldRef, PortableMethod,
-        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_INTEGER, PORTABLE_INTENT,
+        PortableMethodKind, PortableMethodRef, PortableParamKind, PortableReturn, PORTABLE_BUNDLE, PORTABLE_INTEGER, PORTABLE_INTENT,
         PORTABLE_LINEAR_LAYOUT,
         PORTABLE_OBJECT_ARRAY, PORTABLE_STRING_BUILDER, portable_activity_formatted_get_string,
-        portable_activity_get_intent, portable_activity_start_activity,
+        portable_activity_get_intent, portable_activity_start_activity, portable_bundle_reference,
         portable_intent_context_class_constructor, portable_intent_reference,
         portable_integer_to_string_reference, portable_integer_value_of_reference,
         portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
@@ -603,6 +603,11 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if owner == PORTABLE_BUNDLE {
+        return portable_bundle_reference(
+            owner, &method.name, method.params, method.returns, method.param_kind,
+        );
+    }
     if owner == PORTABLE_INTEGER {
         return portable_integer_to_string_reference(
             owner, &method.name, method.params, method.returns, method.param_kind,
@@ -876,6 +881,9 @@ fn validate_linked(
             key.name, key.params, key.returns, key.param_kind,
         );
         let framework = match key.param_kind {
+            _ if owner_desc == PORTABLE_BUNDLE => portable_bundle_reference(
+                owner_desc, key.name, key.params, key.returns, key.param_kind,
+            ),
             _ if owner_desc == PORTABLE_INTEGER => portable_integer_to_string_reference(
                 owner_desc, key.name, key.params, key.returns, key.param_kind,
             ) || portable_integer_value_of_reference(
