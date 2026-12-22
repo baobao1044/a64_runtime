@@ -1,0 +1,106 @@
+name: Owned Windows x64 Settings demo ZIP
+
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-24
+
+permissions:
+  contents: read
+
+jobs:
+  package-windows-zip:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 16
+    outputs:
+      artifact_id: ${{ steps.demo.outputs.artifact-id }}
+      zip_sha256: ${{ steps.pack.outputs.zip_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: wave24
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f2d132d315034b1065d145135126adac650500cf
+          path: wave23
+          persist-credentials: false
+      - name: Test the exact package allowlist and checksums
+        shell: pwsh
+        run: python -B -m unittest discover -s wave24/packaging/windows_demo -p test_pack_demo.py -v
+      - name: Build the Wave 23 Windows x64 executable with pinned Rust
+        working-directory: wave23
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f2d132d315034b1065d145135126adac650500cf') { throw 'Wrong candidate source.' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate source is dirty.' }
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.100.1-x86_64-pc-windows-msvc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1-x86_64-pc-windows-msvc build --offline --locked --release --bin a64_runtime
+      - name: Build and audit the exact demo ZIP
+        id: pack
+        shell: pwsh
+        run: |
+          python -B wave24/packaging/windows_demo/pack_demo.py --source wave23 --out packaged/a64-runtime-wave23-windows-x64-demo.zip
+      - name: Store the single demo ZIP as-is
+        id: demo
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: packaged/a64-runtime-wave23-windows-x64-demo.zip
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: Confirm the CI artifact digest equals the original ZIP digest
+        shell: pwsh
+        env:
+          EXPECTED_SHA256: ${{ steps.pack.outputs.zip_sha256 }}
+          STORED_SHA256: ${{ steps.demo.outputs.artifact-digest }}
+        run: |
+          if ($env:EXPECTED_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPECTED_SHA256 -cne $env:STORED_SHA256) {
+            throw 'CI artifact digest does not match the package.'
+          }
+
+  verify-redownload-windows:
+    needs: package-windows-zip
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: wave24
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f2d132d315034b1065d145135126adac650500cf
+          path: wave23-source-only
+          persist-credentials: false
+      - name: Re-download the exact raw demo ZIP on a fresh Windows runner
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package-windows-zip.outputs.artifact_id }}
+          path: 'downloaded demo ZIP'
+          skip-decompress: true
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download the separately pinned original owned APK only for the smoke
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: 'original APK artifact'
+      - name: Verify ZIP members, non-root paths with spaces, real signed worker and withdrawn Tk
+        shell: pwsh
+        env:
+          ZIP_SHA256: ${{ needs.package-windows-zip.outputs.zip_sha256 }}
+        run: |
+          python -B wave24/packaging/windows_demo/verify_demo.py --source wave23-source-only --download-dir "downloaded demo ZIP" --sha256 $env:ZIP_SHA256 --apk "original APK artifact/settings-summary.apk"
