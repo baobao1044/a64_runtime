@@ -38,7 +38,8 @@ static void take_row(volatile Word *out, unsigned with_b) {
 
 struct Task {
     volatile Word *volatile out;
-    volatile unsigned row;
+    /* Use LP64 offsets for integer-only portable guest address arithmetic. */
+    volatile Word row;
     volatile unsigned nest;
 };
 
@@ -86,7 +87,7 @@ static void init_retry(void) {
     effect = 0x9abcu;
     if (stall) {
         /* A finite workload that exceeds the explicitly small guest budget. */
-        for (unsigned i = 0; i < 2048; ++i) spin += i;
+        for (Word i = 0; i < 2048; ++i) spin += i;
     }
     completed = 0xdef0u;
 }
