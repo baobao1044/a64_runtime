@@ -19,6 +19,7 @@ fn owned_clang_guest_tsd_is_separate_from_elf_tls() {
     assert_eq!(core.x0, 0);
     let field = |n: u64| bridge.memory().read_u64(DATA + 8 * n).unwrap();
     let tids = [0, 3, 7, 10, 15, 19].map(field);
+    println!("TSD_OBSERVER core_status={} parent_tid={tid} slots={tids:?}", core.x0);
     assert_eq!(tids[0], tid);
     assert_eq!(tids.into_iter().collect::<BTreeSet<_>>().len(), 6);
     assert_eq!(field(29), tid);

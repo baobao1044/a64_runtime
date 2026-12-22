@@ -19,7 +19,9 @@ No callback execution, destructor retries, asynchronous scheduling or
 new integration with ELF TPIDR_EL0 is implemented.
 
 The owned Clang AArch64 fixture is checked to contain ordinary pthread
-PLT calls and no PT_TLS segment. It compares exact before/after data
+PLT calls and no PT_TLS segment. It is built with Clang's
+general-register-only option so this integer test does not also require
+FP register preservation. It compares exact before/after data
 from the same per-host ELF; the older source gets only a temporary
 cfg-test observer to measure it. A parent sets one value, sibling and
 nested children exercise separate values with new logical TIDs, a late

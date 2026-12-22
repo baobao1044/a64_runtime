@@ -20,11 +20,11 @@ struct Probe {
     volatile unsigned spin;
 };
 struct Child {
-    struct Probe *probe;
-    unsigned slot;
-    unsigned marker;
-    unsigned nested;
-    unsigned remove_key;
+    struct Probe *volatile probe;
+    volatile unsigned slot;
+    volatile unsigned marker;
+    volatile unsigned nested;
+    volatile unsigned remove_key;
 };
 
 static unsigned identity(struct Probe *p, const void *value) {

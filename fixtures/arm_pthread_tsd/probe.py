@@ -46,7 +46,7 @@ def build(work, pin, triple):
     source = HERE / "caller.c"
     obj, elf = (work / name for name in ("caller.o", "libowned_tsd.so"))
     run(ROOT, clang, "--target=aarch64-unknown-linux-gnu", "-O2", "-ffreestanding",
-        "-fPIC", "-fno-builtin", "-fno-unroll-loops", "-fno-stack-protector", "-fno-ident",
+        "-fPIC", "-mgeneral-regs-only", "-fno-builtin", "-fno-unroll-loops", "-fno-stack-protector", "-fno-ident",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-addrsig",
         "-Wall", "-Wextra", "-Werror", "-c", str(source), "-o", str(obj), timeout=30)
     run(ROOT, *ld, "-m", "aarch64linux", "-shared", "--build-id=none", "--hash-style=sysv",
@@ -78,9 +78,13 @@ def build(work, pin, triple):
 def witness(work, pin, elf, digest, isolated):
     require(sha(elf.read_bytes()) == digest, "owned compiled ELF changed")
     env = dict(os.environ, A64_OWNED_PTHREAD_TSD_ELF=str(elf))
-    output = run(work, "cargo", pin, "test", "--offline", "--locked", "--release", "--lib",
-                 TEST, "--", "--ignored", "--exact", "--nocapture", env=env)
+    observed = subprocess.run(
+        ("cargo", pin, "test", "--offline", "--locked", "--release", "--lib",
+         TEST, "--", "--ignored", "--exact", "--nocapture"),
+        cwd=work, env=env, text=True, encoding="utf-8", stdout=subprocess.PIPE, timeout=500)
+    output = observed.stdout
     print(output, end="")
+    require(observed.returncode == 0, "owned integer-only guest TSD witness failed")
     tag = "OWNED_TSD_PROOF "
     rows = [json.loads(line[len(tag):]) for line in output.splitlines() if line.startswith(tag)]
     require(len(rows) == 1 and rows[0]["isolated"] == isolated, "missing exact scope proof")
