@@ -61,10 +61,18 @@ jobs:
           if ($env:VSCMD_ARG_TGT_ARCH -notin @('x64','amd64') -or $env:VSCMD_ARG_HOST_ARCH -notin @('x64','amd64')) {
             throw 'Unexpected selected Visual Studio architecture.'
           }
-          $link = (Get-Command link.exe -CommandType Application).Source
-          $cl = (Get-Command cl.exe -CommandType Application).Source
-          $expectedLink = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64/link.exe'
-          $expectedCl = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64/cl.exe'
+          $toolBin = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64'
+          $expectedLink = Join-Path $toolBin 'link.exe'
+          $expectedCl = Join-Path $toolBin 'cl.exe'
+          if (-not (Test-Path -LiteralPath $expectedLink -PathType Leaf) -or
+              -not (Test-Path -LiteralPath $expectedCl -PathType Leaf)) {
+            throw 'The selected installed VS toolset has no native x64 link.exe/cl.exe.'
+          }
+          # Keep the selected official tools ahead of any unrelated PATH alias
+          # for this one CI process and both pairs of builds, not globally.
+          $env:Path = "$toolBin;$env:Path"
+          $link = (Get-Command link.exe -CommandType Application | Select-Object -First 1).Source
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
           if ((Get-Item -LiteralPath $link).FullName -ne (Get-Item -LiteralPath $expectedLink).FullName -or
               (Get-Item -LiteralPath $cl).FullName -ne (Get-Item -LiteralPath $expectedCl).FullName) {
             throw 'The PATH-selected tools are not the chosen installed x64 MSVC toolset.'

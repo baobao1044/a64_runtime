@@ -68,7 +68,11 @@ def build(root, label, out, opted):
               "Cargo silently redirected the ordinary target directory")
     p = subprocess.run(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, encoding="utf-8", timeout=500)
-    clean = re.sub(re.escape(str(root)), "<runtime-" + label + ">", p.stdout, flags=re.I)
+    clean = p.stdout
+    for parent, replacement in ((root, f"<runtime-{label}>"), (Path(os.environ["GITHUB_WORKSPACE"]), "<job>"),
+                                (Path(os.environ["RUNNER_TEMP"]), "<job-temp>")):
+        for spelling in {str(parent), parent.as_posix()}:
+            clean = re.sub(re.escape(spelling), replacement, clean, flags=re.I)
     (out / ("compile-" + label + ("-opt" if opted else "") + ".txt")).write_text(clean, encoding="utf-8")
     if p.returncode:
         raise RuntimeError(f"owned {'opted' if opted else 'normal'} build {label} exit {p.returncode}")
@@ -183,6 +187,7 @@ def main():
              "binary_released_or_copied": False}
     normal_a, normal_b = build(a, "A", out, False), build(b, "B", out, False)
     normal = facts["normal"] = same_pair(normal_a, normal_b)
+    report(out / "reproducibility.json", facts)
     sample, label = normal_a[0], "normal-A"
     if not normal["comparison"]["exact_bytes_equal"]:
         try:
