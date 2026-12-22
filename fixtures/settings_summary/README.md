@@ -215,3 +215,20 @@ read-only new frame. The comparison checks Summary: 2 after two increments
 and Summary: 0 on a fresh independent process. It archives only sanitized
 host SVGs. This slice does not implement Back, Android composition,
 external/implicit delivery, or an Activity stack.
+
+## Wave 16: retained host Back
+
+For this two-scene owned slice, forward navigation retains one validated
+post-callback Settings execution, including its actual objects and fields.
+The private `BACK <current frame header>\n` command restores that scene
+instead of calling guest code again. Back validates the snapshot before
+commit and returns a fresh frame header and action identities. A stale
+header, an action token in place of a header, or Back without a saved scene
+does not change the live frame. There is no general Activity stack or
+Android lifecycle emulation.
+
+The original signed APK comparison covers Settings 0→1→2, actual Summary: 2,
+Back to retained Settings 2 with zero guest steps, a real Increment to 3,
+actual Summary: 3, and a second Back to 3. A new worker starts at Settings 0
+with no saved scene and rejects the previous worker's actions. The
+comparison saves only sanitized host SVGs.

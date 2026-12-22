@@ -18,6 +18,7 @@ const TITLE: &str = "Portable Activity";
 #[derive(Debug, PartialEq, Eq)]
 enum Command<'a> {
     Click { token: &'a str, fuel: u64 },
+    Back { header: &'a str },
     State,
     Close,
 }
@@ -31,6 +32,15 @@ fn parse_command(line: &[u8]) -> Result<Command<'_>, &'static str> {
     match line {
         "STATE" => Ok(Command::State),
         "CLOSE" => Ok(Command::Close),
+        _ if line.starts_with("BACK ") => {
+            let header = &line[5..];
+            if header.len() != 72
+                || !header.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("protocol");
+            }
+            Ok(Command::Back { header })
+        }
         _ => {
             let mut words = line.split(' ');
             let (Some("CLICK"), Some(token), Some(fuel), None) =
@@ -112,6 +122,13 @@ enum Routes {
 }
 
 impl Routes {
+    fn header(&self) -> &str {
+        match self {
+            Self::Single(_, token) => token,
+            Self::Layout { header, .. } => header,
+        }
+    }
+
     fn token_for(&self, handle: PortableViewHandle) -> Option<&str> {
         match self {
             Self::Layout { actions, .. } => actions.iter().find(|(view, _)| *view == handle)
@@ -249,6 +266,23 @@ pub fn serve<R: BufRead, W: Write>(
             Ok(Command::State) => {
                 frame(&mut output, "state", &routes, 0, &session, session.frame())?
             }
+            Ok(Command::Back { header }) => {
+                if header != routes.header() {
+                    write_line(&mut output, "REJECT handle")?;
+                    continue;
+                }
+                let previous_scene = session.scene_epoch();
+                match session.back() {
+                    Ok(run) => {
+                        if session.scene_epoch() == previous_scene || run.steps != 0 {
+                            return Err("portable input back did not commit a zero-step scene transition".into());
+                        }
+                        routes = routes_for_scene(&session, &mut issuer)?;
+                        frame(&mut output, "back", &routes, 0, &session, &run.text)?;
+                    }
+                    Err(_) => write_line(&mut output, "REJECT runtime")?,
+                }
+            }
             Ok(Command::Click { token, fuel }) => {
                 let Some(view) = routes.handle_for(token) else {
                     write_line(&mut output, "REJECT handle")?;
@@ -286,6 +320,25 @@ pub fn serve<R: BufRead, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_back_navigation_header_grammar() {
+        let header = "a0".repeat(36);
+        let command = format!("BACK {header}\n");
+        assert_eq!(parse_command(command.as_bytes()), Ok(Command::Back { header: &header }));
+        for invalid in [
+            "BACK\n".to_owned(),
+            "BACK \n".to_owned(),
+            format!("BACK  {header}\n"),
+            format!("BACK {header}"),
+            format!("BACK {header}\r\n"),
+            format!("BACK {header} 1\n"),
+            format!("BACK {}\n", &header[..71]),
+            format!("BACK {}\n", header.to_uppercase()),
+        ] {
+            assert_eq!(parse_command(invalid.as_bytes()), Err("protocol"));
+        }
+    }
 
     #[test]
     fn portable_linear_scene_neutral_header_is_not_routable() {

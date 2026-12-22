@@ -837,7 +837,7 @@ impl PortableProgram {
         let session = NEXT_INPUT_SESSION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Input(PortableInputError::SessionLimit))?;
-        let layout = self.input_layout(&run, activity, session)?;
+        let layout = self.input_layout(&run, activity, session, 1)?;
         let (handle, frame) = if let Some(layout) = &layout {
             (None, layout.frame_text())
         } else {
@@ -849,12 +849,12 @@ impl PortableProgram {
         let start_trace = std::mem::take(&mut run.trace);
         Ok(PortableInputSession {
             program: self, run, activity, frame, start_steps, start_trace,
-            handle, layout, session, epoch: 1,
+            handle, layout, session, epoch: 1, suspended: None,
         })
     }
 
     fn input_layout(
-        &self, run: &Execution<'_>, activity: usize, session: u64,
+        &self, run: &Execution<'_>, activity: usize, session: u64, generation: u64,
     ) -> Result<Option<AttachedInputLayout>> {
         let scene = run.text.as_ref().filter(|s| s.allow_input)
             .ok_or(Input(PortableInputError::Closed))?;
@@ -891,7 +891,7 @@ impl PortableProgram {
             rows.push(PortableInputRow {
                 text: child.text.as_ref().ok_or(PortableError::Text(PortableTextError::MissingText))?.clone(),
                 button: ty == BUTTON,
-                handle: callback.map(|_| PortableViewHandle { session, generation: 1, view: id }),
+                handle: callback.map(|_| PortableViewHandle { session, generation, view: id }),
             });
             bindings.push((id, child.type_id, callback));
         }
@@ -1403,6 +1403,12 @@ impl AttachedInputLayout {
     }
 }
 
+struct SuspendedInput<'a> {
+    run: Execution<'a>,
+    activity: usize,
+    frame: String,
+}
+
 /// A persistent, text-only Activity. Each click has a new bounded guest fuel
 /// counter; the Activity's heap is retained but updated only on full success.
 pub struct PortableInputSession<'a> {
@@ -1413,6 +1419,7 @@ pub struct PortableInputSession<'a> {
     layout: Option<AttachedInputLayout>,
     session: u64,
     epoch: u64,
+    suspended: Option<SuspendedInput<'a>>,
     frame: String,
     start_steps: u64,
     start_trace: Vec<DispatchTrace>,
@@ -1481,7 +1488,7 @@ impl<'a> PortableInputSession<'a> {
             return self.commit_forward(candidate, request);
         }
         let (layout, text) = if let Some(previous) = &self.layout {
-            let updated = self.program.input_layout(&candidate, self.activity, self.session)?
+            let updated = self.program.input_layout(&candidate, self.activity, self.session, self.epoch)?
                 .ok_or(Input(PortableInputError::InvalidHandle))?;
             let old_scene = self.run.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
             let new_scene = candidate.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
@@ -1508,13 +1515,17 @@ impl<'a> PortableInputSession<'a> {
     }
 
     fn commit_forward(
-        &mut self, source: Execution<'a>, request: ForwardRequest,
+        &mut self, mut source: Execution<'a>, request: ForwardRequest,
     ) -> Result<PortableTextRun> {
+        if self.suspended.is_some() {
+            return Err(Runtime("a source Activity is already suspended"));
+        }
         let current = self.run.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
         let after = source.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
         if !current.same_structure(after) {
             return Err(Input(PortableInputError::InvalidHandle));
         }
+        let (_, _, source_frame) = self.checked_source_snapshot(&source, self.activity, self.epoch)?;
         let epoch = self.epoch.checked_add(1).ok_or(Input(PortableInputError::SessionLimit))?;
         let target = self.program.identify_activity(self.program.ty(request.component))?;
         // Only the typed launch snapshot crosses scopes. Destination cannot
@@ -1536,8 +1547,9 @@ impl<'a> PortableInputSession<'a> {
             text: &text, button: false, token: None,
         }]).map_err(|_| Input(PortableInputError::FrameRejected))?;
         let steps = source.limit - destination.left;
-        let mut trace = source.trace;
+        let mut trace = std::mem::take(&mut source.trace);
         trace.append(&mut destination.trace);
+        self.suspended = Some(SuspendedInput { run: source, activity: self.activity, frame: source_frame });
         self.run = destination;
         self.activity = activity;
         self.handle = None;
@@ -1551,11 +1563,52 @@ impl<'a> PortableInputSession<'a> {
         Ok(PortableTextRun { text, steps, trace })
     }
 
+    fn checked_source_snapshot(
+        &self, run: &Execution<'a>, activity: usize, epoch: u64,
+    ) -> Result<(Option<AttachedInputLayout>, Option<PortableViewHandle>, String)> {
+        if let Some(layout) = self.program.input_layout(run, activity, self.session, epoch)? {
+            let frame = layout.frame_text();
+            return Ok((Some(layout), None, frame));
+        }
+        let (view, label) = self.program.input_view(run, activity)?;
+        if let Some(listener) = label.listener {
+            let object = run.object(listener)?;
+            if object.status != Status::Ready {
+                return Err(Input(PortableInputError::InvalidListener));
+            }
+            self.program.listener_method(object.class)?;
+        }
+        let handle = PortableViewHandle { session: self.session, generation: epoch, view };
+        Ok((None, Some(handle), checked_input_frame(label.text.as_deref())?))
+    }
+
+    /// Restore the one suspended source without rerunning its guest lifecycle.
+    pub(crate) fn back(&mut self) -> Result<PortableTextRun> {
+        if self.run.text.is_none() {
+            return Err(Input(PortableInputError::Closed));
+        }
+        let source = self.suspended.as_ref().ok_or(Runtime("no suspended Activity to restore"))?;
+        let epoch = self.epoch.checked_add(1).ok_or(Input(PortableInputError::SessionLimit))?;
+        let (layout, handle, frame) = self.checked_source_snapshot(&source.run, source.activity, epoch)?;
+        if frame != source.frame {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+        let source = self.suspended.take().ok_or(Runtime("no suspended Activity to restore"))?;
+        self.run = source.run;
+        self.activity = source.activity;
+        self.epoch = epoch;
+        self.layout = layout;
+        self.handle = handle;
+        self.frame = frame.clone();
+        Ok(PortableTextRun { text: frame, steps: 0, trace: Vec::new() })
+    }
+
     /// Revoke the session handle and discard modeled objects. The last frame
     /// remains only as a previously committed immutable snapshot.
     pub fn close(&mut self) {
         self.handle = None;
         self.layout = None;
+        self.suspended = None;
         self.run.objects.clear();
         self.run.intents.clear();
         self.run.builders.clear();
@@ -4184,6 +4237,88 @@ mod tests {
         include_bytes!("../fixtures/portable_android_view/portable-view-wrong-resource-v2.apk");
 
     const FORWARD_TARGET: &str = "Lcom/example/portablebutton/ForwardSummary;";
+
+    fn portable_back_navigation_program() -> PortableProgram {
+        let forward = portable_forward_navigation_program(true, false);
+        let mut unit = forward.unit;
+        let key = (unit.strings.len() - 1) as u16;
+        assert_eq!(unit.strings[usize::from(key)], "count");
+        let code = &mut patch(&mut unit, 6).body.code;
+        let count_constant = code.windows(4)
+            .position(|words| words == [0x011a, key, 0x2212, 0x306e]).unwrap() + 2;
+        code.splice(count_constant..count_constant + 1, [0x3252, 1]); // extra = real Activity count
+        assert_eq!(code[12], 0x0022);
+        code.splice(12..12, [
+            0x0433, 9,   // summary button branches straight to forward code
+            0x3152, 1,   // increment button reads the actual instance field
+            0x01d8, 0x0101,
+            0x3159, 1,
+            0x000e,      // no navigation when incrementing
+        ]);
+        PortableProgram::from_unit(unit).unwrap()
+    }
+
+    #[test]
+    fn portable_back_navigation_restores_actual_source_and_refreshes_every_handle() {
+        let vm = portable_back_navigation_program();
+        let registry = VerifiedActivityDestinations::for_test(&[FORWARD_TARGET]);
+        let mut session = vm.start_verified_input_activity(TAP_SCREEN, None, 128, &registry).unwrap();
+        assert!(matches!(session.back(), Err(Runtime("no suspended Activity to restore"))));
+        let increment = session.rows().unwrap()[1].handle.unwrap();
+        let summary = session.rows().unwrap()[2].handle.unwrap();
+        session.click(increment, 128).unwrap();
+        session.click(increment, 128).unwrap();
+        assert_eq!(session.click(summary, 128).unwrap().text, "2");
+        let suspended = session.suspended.as_ref().unwrap();
+        let source_frame = suspended.frame.clone();
+        let activity = suspended.activity;
+        let source_fields = suspended.run.objects[activity].fields.clone();
+        assert_eq!(source_fields[&1], Value::Int(2));
+        assert_eq!(session.scene_epoch(), 2);
+
+        let back = session.back().unwrap();
+        assert_eq!((back.text, back.steps), (source_frame, 0));
+        assert!(back.trace.is_empty());
+        assert_eq!(session.scene_epoch(), 3);
+        assert_eq!(session.activity, activity);
+        assert_eq!(session.run.objects[activity].fields, source_fields);
+        assert_eq!(session.rows().unwrap()[1].text, FIRST);
+        assert_eq!(session.rows().unwrap()[2].text, SECOND);
+        assert!(matches!(session.back(), Err(Runtime("no suspended Activity to restore"))));
+        for stale in [increment, summary] {
+            assert_eq!(session.click(stale, 128), Err(Input(PortableInputError::InvalidHandle)));
+        }
+        let new_increment = session.rows().unwrap()[1].handle.unwrap();
+        let new_summary = session.rows().unwrap()[2].handle.unwrap();
+        assert_eq!((new_increment.view, new_summary.view), (increment.view, summary.view));
+        assert_eq!((new_increment.generation, new_summary.generation), (3, 3));
+        session.click(new_increment, 128).unwrap();
+        assert_eq!(session.rows().unwrap()[2].handle, Some(new_summary));
+        assert_eq!(session.click(new_summary, 128).unwrap().text, "3");
+        session.close();
+        assert!(session.suspended.is_none());
+        assert_eq!(session.back(), Err(Input(PortableInputError::Closed)));
+    }
+
+    #[test]
+    fn portable_back_navigation_revalidation_error_keeps_current_and_suspended_scenes() {
+        let vm = portable_back_navigation_program();
+        let registry = VerifiedActivityDestinations::for_test(&[FORWARD_TARGET]);
+        let mut session = vm.start_verified_input_activity(TAP_SCREEN, None, 128, &registry).unwrap();
+        let summary = session.rows().unwrap()[2].handle.unwrap();
+        session.click(summary, 128).unwrap();
+        let source = session.suspended.as_mut().unwrap();
+        let view = &mut source.run.text.as_mut().unwrap().views[summary.view];
+        let old_text = view.text.replace("x".repeat(MAX_TEXT_BYTES + 1));
+        let current = session.frame().to_owned();
+        assert_eq!(session.back(), Err(Input(PortableInputError::FrameRejected)));
+        assert_eq!(session.scene_epoch(), 2);
+        assert_eq!(session.frame(), current);
+        assert_eq!(session.rows().unwrap()[0].handle, None);
+        session.suspended.as_mut().unwrap().run.text.as_mut().unwrap().views[summary.view].text = old_text;
+        assert!(session.back().is_ok());
+        assert_eq!(session.scene_epoch(), 3);
+    }
 
     fn portable_forward_navigation_program(attach_target: bool, double_start: bool) -> PortableProgram {
         let source = portable_linear_scene_program(true, false);
