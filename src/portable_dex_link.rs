@@ -11,6 +11,7 @@ use crate::{
         portable_activity_get_intent, portable_activity_start_activity, portable_bundle_reference,
         portable_intent_context_class_constructor, portable_intent_reference,
         portable_integer_to_string_reference, portable_integer_value_of_reference,
+        portable_owned_class_descriptor, portable_owned_object_int_static_flags,
         portable_linear_layout_reference, portable_set_text_resource, portable_string_builder_reference,
     },
     dex_decode::Op,
@@ -371,12 +372,23 @@ impl<'a> Local<'a> {
             if !valid_method_signature(owner, method) {
                 return Err(invalid(ordinal, "invalid method signature"));
             }
+            let param_kind = match method.param_kind {
+                PortableParamKind::OwnedObjectInt(argument) => {
+                    let descriptor = unit.types.get(usize::from(argument))
+                        .ok_or_else(|| invalid(ordinal, "object parameter type outside unit"))?;
+                    if !portable_owned_class_descriptor(descriptor) {
+                        return Err(invalid(ordinal, "object parameter is not an owned class descriptor"));
+                    }
+                    PortableParamKind::OwnedObjectInt(local.type_id(argument)?)
+                }
+                kind => kind,
+            };
             let key = MethodKey {
                 owner: local.type_id(method.owner)?,
                 name: &method.name,
                 params: method.params,
                 returns: method.returns,
-                param_kind: method.param_kind,
+                param_kind,
                 bundle_param: method.bundle_param,
             };
             if !seen.insert(key) {
@@ -603,6 +615,10 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     if method.bundle_param != (method.param_kind == Bundle) {
         return false;
     }
+    if matches!(method.param_kind, PortableParamKind::OwnedObjectInt(_)) {
+        return portable_owned_class_descriptor(owner) && member_name(&method.name)
+            && method.params == 2 && method.returns == PortableReturn::Int;
+    }
     if owner == PORTABLE_BUNDLE {
         return portable_bundle_reference(
             owner, &method.name, method.params, method.returns, method.param_kind,
@@ -681,7 +697,8 @@ fn valid_method_signature(owner: &str, method: &PortableMethodRef) -> bool {
     }
     match method.param_kind {
         PortableParamKind::String | PortableParamKind::StringInt => false,
-        PortableParamKind::ContextClass | PortableParamKind::Intent => false,
+        PortableParamKind::ContextClass | PortableParamKind::Intent
+        | PortableParamKind::OwnedObjectInt(_) => false,
         PortableParamKind::IntObjectArray => portable_activity_formatted_get_string(
             &method.name, method.params, method.returns, method.param_kind,
         ),
@@ -721,6 +738,10 @@ fn valid_declaration(
     definition: &PortableMethod,
     listener: bool,
 ) -> bool {
+    if matches!(reference.param_kind, PortableParamKind::OwnedObjectInt(_)) {
+        return definition.kind == PortableMethodKind::Static
+            && portable_owned_object_int_static_flags(definition.flags);
+    }
     if portable_activity_get_intent(
         &reference.name,
         reference.params,
@@ -848,6 +869,21 @@ fn validate_linked(
     for key in methods.keys() {
         let owner = usize::from(key.owner);
         let owner_desc = &unit.types[owner];
+        if let PortableParamKind::OwnedObjectInt(argument) = key.param_kind {
+            if classes[usize::from(argument)].is_none() || classes[owner].is_none()
+                || !method_defined[usize::from(methods[key])]
+            {
+                return Err(PortableLinkError::UnresolvedMethod {
+                    owner: owner_desc.clone(),
+                    name: key.name.to_owned(),
+                    params: key.params,
+                    returns: key.returns,
+                    param_kind: key.param_kind,
+                    bundle_param: key.bundle_param,
+                });
+            }
+            continue;
+        }
         let class_chain = &chains[owner];
         let activity_owner = owner_desc == ACTIVITY
             || class_chain
@@ -903,7 +939,7 @@ fn validate_linked(
                 key.returns,
                 key.param_kind,
             ),
-            PortableParamKind::String => false,
+            PortableParamKind::String | PortableParamKind::OwnedObjectInt(_) => false,
             PortableParamKind::StringInt => portable_intent_reference(
                 owner_desc,
                 key.name,

@@ -5814,6 +5814,9 @@ pub enum PortableReturn {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PortableParamKind {
     Ints,
+    // DEX-local first-parameter type ID before linking; exact relocated
+    // owned class ID in a linked program. The second parameter is an int.
+    OwnedObjectInt(u16),
     IntObjectArray,
     String,
     StringInt,
@@ -5929,6 +5932,16 @@ pub(crate) fn portable_linear_layout_reference(
 
 pub(crate) const PORTABLE_INTEGER: &str = "Ljava/lang/Integer;";
 pub(crate) const PORTABLE_BUNDLE: &str = BUNDLE;
+
+pub(crate) fn portable_owned_class_descriptor(descriptor: &str) -> bool {
+    ascii_class_descriptor(descriptor.as_bytes())
+        && !["Ljava/", "Ljavax/", "Landroid/", "Ldalvik/"]
+            .iter().any(|prefix| descriptor.starts_with(prefix))
+}
+
+pub(crate) fn portable_owned_object_int_static_flags(flags: u32) -> bool {
+    flags & 8 != 0 && flags & !(0x1f | 0x1000) == 0 && (flags & 7).count_ones() <= 1
+}
 
 pub(crate) fn portable_bundle_reference(
     owner: &str,
@@ -6158,6 +6171,14 @@ fn read_portable_unit_profile(dex: &[u8], cross_unit: bool) -> Result<PortableDe
             .ok_or(DexError("portable prototype index outside table"))?;
         let name = r.linked_name(word(dex, row + 4)?)?;
         let bundle_param = param_kind == PortableParamKind::Bundle;
+        if let PortableParamKind::OwnedObjectInt(argument) = param_kind {
+            check(
+                portable_owned_class_descriptor(owner_type)
+                    && (cross_unit || (owned.contains(&owner) && owned.contains(&argument)))
+                    && name != "<init>",
+                "portable object-plus-int method owner and parameter must be owned",
+            )?;
+        }
         let activity_owner = || {
             cross_unit
                 || owner_type == ACTIVITY
@@ -6640,7 +6661,13 @@ impl<'a> Reader<'a> {
             && portable_type(types, usize::from(*object))? != PORTABLE_STRING
             && portable_type(types, usize::from(*value))? == "I"
         {
-            return Err(DexError("unsupported portable object-plus-int parameter prototype"));
+            check(
+                portable_owned_class_descriptor(portable_type(types, usize::from(*object))?),
+                "unsupported portable object-plus-int parameter prototype",
+            )?;
+            check(self.same_string(word(self.b, row)?, "ILI")?,
+                "portable shorty does not match prototype")?;
+            return Ok((2, returns, PortableParamKind::OwnedObjectInt(*object)));
         }
         if returns == PortableReturn::Void
             && let Some(list) = type_lists.get(&off)
@@ -6977,6 +7004,11 @@ impl<'a> Reader<'a> {
                 check(seen.insert(id), "duplicate portable member definition")?;
                 let flags = uleb(item, &mut p)?;
                 let code = uleb(item, &mut p)? as usize;
+                let is_owned_object_int = matches!(reference.param_kind, PortableParamKind::OwnedObjectInt(_));
+                check(
+                    !is_owned_object_int || (direct && portable_owned_object_int_static_flags(flags)),
+                    "portable object-plus-int definition must be an ordinary owned static method",
+                )?;
                 let is_callback =
                     reference.param_kind == PortableParamKind::View && reference.name == "onClick";
                 let is_get_intent = portable_activity_get_intent(
@@ -6994,6 +7026,7 @@ impl<'a> Reader<'a> {
                 check(
                     is_get_intent
                         || is_start_activity
+                        || is_owned_object_int
                         || ((is_callback
                             || matches!(
                                 reference.param_kind,
@@ -7033,7 +7066,7 @@ impl<'a> Reader<'a> {
                     PortableMethodKind::Constructor
                 } else if flags & 8 != 0 {
                     check(
-                        direct && flags & !0x1f == 0,
+                        direct && (flags & !0x1f == 0 || is_owned_object_int),
                         "invalid portable static method flags or dispatch",
                     )?;
                     PortableMethodKind::Static
@@ -7820,6 +7853,8 @@ mod portable_bundle_metadata_tests {
             (3, PORTABLE_BUNDLE, "getInt", 0),
             (4, PORTABLE_BUNDLE, "putInt", 12),
             (12, "Lorg/a64runtime/scoreboard/ScoreActivity;", "access$012", 1),
+            (13, "Lorg/a64runtime/scoreboard/ScoreActivity;", "access$100", 13),
+            (15, "Lorg/a64runtime/scoreboard/ScoreActivity;", "findViewById", 2),
         ] {
             let row = reader.tables[4].at(method_id).unwrap();
             assert_eq!(types[usize::from(w16(&raw, row).unwrap())], owner);
@@ -7830,11 +7865,48 @@ mod portable_bundle_metadata_tests {
             Ok((1, PortableReturn::Int, PortableParamKind::String)));
         assert_eq!(reader.portable_prototype(12, &types, &lists),
             Ok((2, PortableReturn::Void, PortableParamKind::StringInt)));
-        assert_eq!(reader.portable_prototype(1, &types, &lists).unwrap_err().0,
-            "unsupported portable object-plus-int parameter prototype");
+        let activity = types.iter().position(|ty| ty == "Lorg/a64runtime/scoreboard/ScoreActivity;").unwrap();
+        assert_eq!(reader.portable_prototype(1, &types, &lists),
+            Ok((2, PortableReturn::Int, PortableParamKind::OwnedObjectInt(activity as u16))));
+        assert_eq!(reader.portable_prototype(2, &types, &lists).unwrap_err().0,
+            "unsupported portable return type");
         assert_eq!(read_portable_unit_for_link(&raw).unwrap_err().0,
-            "unsupported portable object-plus-int parameter prototype");
-        println!("Pocket Rally classes2.dex: Bundle getInt (proto 0) / putInt (proto 12) recognized; first unsupported proto 1 is ScoreActivity.access$012(ScoreActivity,int):int");
+            "unsupported portable return type");
+        assert_eq!(reader.portable_prototype(13, &types, &lists).unwrap_err().0,
+            "unsupported portable parameter type");
+        let classes = reader.portable_class_rows(&types, &lists).unwrap();
+        let screen = classes.iter().find(|row| usize::from(row.ty) == activity).unwrap();
+        let class_data = reader.region(0x2000, screen.data, 1).unwrap();
+        let mut at = 0;
+        let (static_fields, fields, direct_methods, _) = (
+            uleb(class_data, &mut at).unwrap(), uleb(class_data, &mut at).unwrap(),
+            uleb(class_data, &mut at).unwrap(), uleb(class_data, &mut at).unwrap(),
+        );
+        for _ in 0..static_fields + fields {
+            uleb(class_data, &mut at).unwrap();
+            uleb(class_data, &mut at).unwrap();
+        }
+        let mut index = 0;
+        let mut accessors = Vec::new();
+        for _ in 0..direct_methods {
+            index += uleb(class_data, &mut at).unwrap();
+            let flags = uleb(class_data, &mut at).unwrap();
+            let code = uleb(class_data, &mut at).unwrap();
+            if matches!(index, 12 | 13) {
+                accessors.push((index, flags, code));
+            }
+        }
+        assert_eq!(accessors, [(12, 0x1008, 0x3f4), (13, 0x1008, 0x428)]);
+        assert_eq!((w16(&raw, 0x3f4).unwrap(), w16(&raw, 0x3f6).unwrap(),
+            w16(&raw, 0x3f8).unwrap(), word(&raw, 0x3f4 + 12).unwrap()), (3, 2, 0, 6));
+        let insn = |code: usize, pc: usize| w16(&raw, code + 16 + 2 * pc).unwrap();
+        assert_eq!((0..6).map(|pc| insn(0x3f4, pc)).collect::<Vec<_>>(),
+            [0x1052, 7, 0x20b0, 0x1059, 7, 0x000f]);
+        assert_eq!((4..7).map(|pc| insn(0x3c8, pc)).collect::<Vec<_>>(),
+            [0x2071, 12, 0x0010]);
+        assert_eq!((9..12).map(|pc| insn(0x3c8, pc)).collect::<Vec<_>>(),
+            [0x1071, 13, 0]);
+        println!("Pocket Rally classes2.dex: real owned accessor #12 has read/add/write/return; recognized prototype #1, first rejected is prototype #2 ScoreActivity.findViewById(int):View");
     }
 }
 
