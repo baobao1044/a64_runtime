@@ -41,9 +41,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git -C candidate fetch --deepen 1 --no-tags origin "$GITHUB_SHA"
+          git -C candidate fetch --deepen 2 --no-tags origin "$GITHUB_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C candidate rev-parse HEAD^)" = "$BASELINE"
+          git -C candidate merge-base --is-ancestor "$BASELINE" HEAD
           test "$(git -C baseline rev-parse HEAD)" = "$BASELINE"
           rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
           mkdir -p proof

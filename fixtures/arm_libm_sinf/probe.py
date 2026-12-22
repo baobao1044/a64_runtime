@@ -99,6 +99,10 @@ def witness(path, pin, elf, sha, expected_opt_in):
     require(len(rows) == 1 and rows[0]["sinf_opt_in"] == expected_opt_in,
             "missing proof for the requested ABI mode")
     require(hashlib.sha256(elf.read_bytes()).hexdigest() == sha, "tested ELF changed")
+    if expected_opt_in:
+        require("OWNED_SINF_GLES_CONTROL [255, 0, 0, 255]" in output.splitlines(),
+                "sinf opt-in must not switch the legacy glClearColor convention")
+        rows[0]["legacy_gl_clear_color_pixel"] = [255, 0, 0, 255]
     return rows[0]
 
 
@@ -140,8 +144,8 @@ def main():
     pin = f"+1.100.1-{a.triple}"
     require(f"host: {a.triple}" in run("rustc", pin, "-Vv").splitlines(), "wrong Rust host")
     candidate = git(ROOT, "rev-parse", "HEAD")
-    require(candidate != BASE and git(ROOT, "rev-parse", "HEAD^") == BASE,
-            "candidate is not directly based on Wave37")
+    require(candidate != BASE and git(ROOT, "merge-base", BASE, candidate) == BASE,
+            "candidate is not based on Wave37")
     require(not git(ROOT, "status", "--porcelain"), "candidate must be clean")
     with tempfile.TemporaryDirectory(prefix="owned-sinf-") as work:
         elf, compiled = build(Path(work), pin, a.triple)

@@ -5151,10 +5151,14 @@ impl BionicJniBridge {
                         return Err(BridgeError::UnexpectedTrap { pc, imm });
                     }
                     trap_calls = trap_calls.saturating_add(1);
+                    // Persistent storage is not permission for unrelated
+                    // modeled traps to switch from their legacy GPR ABI.
+                    let expose_fp = self.gles_float_abi != GlesFloatAbi::Legacy
+                        || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf);
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
-                        vecs.as_mut(),
+                        if expose_fp { vecs.as_mut() } else { None },
                         &mut remaining,
                         &mut total_instructions,
                         &mut trap_calls,

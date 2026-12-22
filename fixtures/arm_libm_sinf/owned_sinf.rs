@@ -73,4 +73,24 @@ fn clang_owned_sinf_reads_and_returns_s0() {
     // No change to an unrelated libm result or legacy GPR return convention.
     let cosf_control = bridge.call(TrapId::LibmCosf.stub_addr(), &[0], 32).unwrap();
     assert_eq!((cosf_control.x0, cosf_control.trap_calls), (0x3f80_0000, 1));
+
+    if EXPECT_AAPCS64 {
+        // The presence of a persistent S0 bank is not a GLES opt-in:
+        // glClearColor must still receive red from the integer bit gateway.
+        let mut gles = GuestGlesContext::new();
+        gles.create_surface(1, 1).unwrap();
+        bridge.attach_gles(gles);
+        for (trap, args) in [
+            (TrapId::GlClearColor, &[0x3f80_0000, 0, 0, 0x3f80_0000][..]),
+            (TrapId::GlClear, &[0x4000][..]),
+        ] {
+            let result = bridge.call(trap.stub_addr(), args, 32).unwrap();
+            assert_eq!((result.x0, result.trap_calls), (0, 1));
+        }
+        let mut pixels = GuestMemory::new();
+        pixels.map(DATA, 4, Perms::READ_WRITE, &[]).unwrap();
+        bridge.gles().unwrap().read_pixels_rgba8(&mut pixels, DATA, 1, 1).unwrap();
+        assert_eq!(pixels.read_u32(DATA).unwrap().to_le_bytes(), [255, 0, 0, 255]);
+        println!("OWNED_SINF_GLES_CONTROL [255, 0, 0, 255]");
+    }
 }
