@@ -1,0 +1,68 @@
+name: Combined owned AArch64 PT_TLS and pthread key TSD
+on:
+  push:
+    branches:
+      - dot/a64-runtime-wave-49
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 2d38165fe0c4d50cf0cb706a3b30e91d05a3f36b
+
+jobs:
+  combined-guest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025-vs2026
+            triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            label: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Pin public source and official Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C candidate fetch --deepen 3 --no-tags origin "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"
+          rustup toolchain install "1.100.1-$TRIPLE" --profile minimal
+          mkdir -p proof
+          {
+            printf 'candidate=%s\nbase=%s\nrunner=%s\n' "$GITHUB_SHA" "$BASELINE" "$RUNNER_OS"
+            rustc "+1.100.1-$TRIPLE" -Vv
+          } | tee proof/provenance.txt
+      - name: Combined owned ELF and independent Clang TSD control
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_pthread_tls_tsd/probe.py --triple "$TRIPLE"             --out proof/tls-tsd.json | tee proof/tls-tsd.txt
+      - name: Independent original PT_TLS and legacy pthread controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B candidate/fixtures/arm_pthread_tls/probe.py --triple "$TRIPLE"             --out proof/elf-pt-tls.json | tee proof/elf-pt-tls.txt
+          (
+            cd candidate
+            cargo "+1.100.1-$TRIPLE" test --offline --locked --release --test stage2b_native_bionic               pthread_mutex_once_and_tls_keys_enforce_contracts -- --exact
+          ) 2>&1 | tee proof/legacy-once.txt
+      - name: Preserve sanitized per-platform results
+        if: ${{ always() && hashFiles('proof/provenance.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wave49-pthread-tls-tsd-${{ matrix.label }}
+          path: proof/*
+          if-no-files-found: error
+          retention-days: 30

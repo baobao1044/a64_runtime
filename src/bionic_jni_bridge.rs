@@ -13213,3 +13213,7 @@ mod owned_tsd;
 #[cfg(test)]
 #[path = "../fixtures/arm_pthread_once/owned_once.rs"]
 mod owned_once;
+
+#[cfg(test)]
+#[path = "../fixtures/arm_pthread_tls_tsd/owned_combined.rs"]
+mod owned_combined;
