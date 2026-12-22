@@ -19,6 +19,7 @@ pub enum FrameError {
     TooManyLines,
     InvalidActionToken,
     DuplicateActionToken,
+    StaticLayoutLimit,
 }
 
 impl fmt::Display for FrameError {
@@ -31,6 +32,7 @@ impl fmt::Display for FrameError {
             Self::TooManyLines => "guest text exceeds the viewport line limit",
             Self::InvalidActionToken => "invalid layout action token",
             Self::DuplicateActionToken => "duplicate layout action token",
+            Self::StaticLayoutLimit => "static layout exceeds its depth, node, text or viewport budget",
         })
     }
 }
@@ -214,9 +216,144 @@ fn render_layout_line(
     Ok(())
 }
 
+/// Display-only hierarchy for a standalone host SVG. It deliberately has no
+/// action handles and cannot be emitted as an interactive worker frame.
+pub enum StaticLayout<'a> {
+    Column(Vec<StaticLayout<'a>>),
+    Row(Vec<StaticLayout<'a>>),
+    Caption(&'a str),
+}
+
+const STATIC_GAP: u32 = 10;
+const STATIC_WIDTH: u32 = 320;
+const STATIC_HEIGHT: u32 = 592;
+const STATIC_MAX_NODES: usize = 17;
+
+struct StaticPlan<'a> {
+    width: u32,
+    height: u32,
+    caption: Option<&'a str>,
+    horizontal: bool,
+    children: Vec<StaticPlan<'a>>,
+}
+
+fn plan_static<'a>(
+    node: &StaticLayout<'a>, depth: usize, left: &mut usize, text_left: &mut usize,
+) -> Result<StaticPlan<'a>, FrameError> {
+    *left = left.checked_sub(1).ok_or(FrameError::StaticLayoutLimit)?;
+    if depth > 2 {
+        return Err(FrameError::StaticLayoutLimit);
+    }
+    let (horizontal, nodes) = match node {
+        StaticLayout::Column(nodes) => (false, nodes),
+        StaticLayout::Row(nodes) => (true, nodes),
+        StaticLayout::Caption(text) => {
+            *text_left = text_left.checked_sub(text.len()).ok_or(FrameError::TextTooLong)?;
+            if !text.chars().all(xml_char) {
+                return Err(FrameError::InvalidXmlCharacter);
+            }
+            let units = text.encode_utf16().count();
+            if units == 0 || units > MAX_LINE_CHARS || text.contains(['\t', '\r', '\n']) {
+                return Err(FrameError::StaticLayoutLimit);
+            }
+            return Ok(StaticPlan {
+                width: (units as u32) * 9 + 12,
+                height: 26,
+                caption: Some(text),
+                horizontal: false,
+                children: Vec::new(),
+            });
+        }
+    };
+    if nodes.is_empty() || nodes.len() > *left {
+        return Err(FrameError::StaticLayoutLimit);
+    }
+    let (mut width, mut height) = (0, 0);
+    let mut children = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let child = plan_static(node, depth + 1, left, text_left)?;
+        let gap = if children.is_empty() { 0 } else { STATIC_GAP };
+        if horizontal {
+            width += gap + child.width;
+            height = height.max(child.height);
+        } else {
+            width = width.max(child.width);
+            height += gap + child.height;
+        }
+        if width > STATIC_WIDTH || height > STATIC_HEIGHT {
+            return Err(FrameError::StaticLayoutLimit);
+        }
+        children.push(child);
+    }
+    Ok(StaticPlan { width, height, caption: None, horizontal, children })
+}
+
+fn emit_static(node: &StaticPlan<'_>, mut x: u32, mut y: u32, out: &mut String) {
+    if let Some(text) = node.caption {
+        write!(out, r#"<text x="{x}" y="{}">"#, y + 18).unwrap();
+        escape(text, out);
+        out.push_str("</text>\n");
+        return;
+    }
+    let flow = if node.horizontal { "horizontal" } else { "vertical" };
+    writeln!(out, r#"<g data-flow="{flow}">"#).unwrap();
+    for child in &node.children {
+        emit_static(child, x, y, out);
+        if node.horizontal {
+            x += child.width + STATIC_GAP;
+        } else {
+            y += child.height + STATIC_GAP;
+        }
+    }
+    out.push_str("</g>\n");
+}
+
+/// Render inert text in a bounded, estimated host geometry. No Android style,
+/// actual font measurement, action attributes or protocol frame is produced.
+pub fn render_static_layout(root: &StaticLayout<'_>) -> Result<String, FrameError> {
+    let mut nodes = STATIC_MAX_NODES;
+    let mut text = MAX_TEXT_BYTES;
+    let plan = plan_static(root, 0, &mut nodes, &mut text)?;
+    if plan.width > STATIC_WIDTH || plan.height > STATIC_HEIGHT {
+        return Err(FrameError::StaticLayoutLimit);
+    }
+    let mut out = String::from(concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="640" viewBox="0 0 360 640">"#,
+        "\n", r#"<g font-family="monospace" font-size="14" fill="black">"#, "\n"
+    ));
+    emit_static(&plan, 20, 24, &mut out);
+    out.push_str("</g>\n</svg>\n");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_nested_layout_preview_is_bounded_noninteractive_and_escaped() {
+        let preview = StaticLayout::Column(vec![
+            StaticLayout::Caption("Heading & <caption>"),
+            StaticLayout::Row(vec![StaticLayout::Caption("A"), StaticLayout::Caption("B")]),
+        ]);
+        let svg = render_static_layout(&preview).unwrap();
+        assert!(svg.contains("Heading &amp; &lt;caption&gt;"));
+        assert!(svg.contains(r#"<text x="20" y="78">A</text>"#));
+        assert!(svg.contains(r#"<text x="51" y="78">B</text>"#));
+        assert!(!svg.contains("data-action"));
+        assert!(!svg.contains("data-kind"));
+        let wide = "w".repeat(30);
+        for rejected in [
+            StaticLayout::Row(vec![StaticLayout::Caption(&wide), StaticLayout::Caption(&wide)]),
+            StaticLayout::Column(Vec::new()),
+            StaticLayout::Column((0..18).map(|_| StaticLayout::Caption("x")).collect()),
+            StaticLayout::Column(vec![StaticLayout::Row(vec![StaticLayout::Column(vec![
+                StaticLayout::Caption("too deep"),
+            ])])]),
+        ] {
+            assert_eq!(render_static_layout(&rejected), Err(FrameError::StaticLayoutLimit));
+        }
+    }
 
     #[test]
     fn portable_linear_scene_order_escape_and_optional_action() {

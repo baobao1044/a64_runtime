@@ -54,7 +54,7 @@ const MAX_INTENT_KEY_BYTES: usize = 128;
 const MAX_BUNDLE_ENTRIES: usize = 16;
 const MAX_BUNDLE_KEY_BYTES: usize = 128;
 const MAX_OBJECTS: usize = 64;
-const MAX_RESOURCE_LAYOUT_CHILDREN: usize = 16;
+const MAX_RESOURCE_LAYOUT_DESCENDANTS: usize = 16;
 const MAX_DEPTH: usize = 24;
 const MAX_FUEL: u64 = 4096;
 
@@ -1524,6 +1524,75 @@ struct LinearLayout {
     children: Vec<usize>,
 }
 
+/// Plan the complete authenticated XML graph before touching a TextScene.
+struct XmlViewPlan<'p> {
+    program: &'p PortableProgram,
+    activity: usize,
+    start: usize,
+    limit: usize,
+    ids: BTreeSet<u32>,
+    views: Vec<TextView>,
+}
+
+impl XmlViewPlan<'_> {
+    fn stage(
+        &mut self, node: &crate::axml_layout::InflatedNode, parent: Option<usize>, depth: usize,
+    ) -> Result<usize> {
+        if self.views.len() >= self.limit {
+            return Err(PortableError::Text(PortableTextError::ViewLimit));
+        }
+        let dimensions = (node.layout_width.as_deref(), node.layout_height.as_deref());
+        let wrap = dimensions == (Some("wrap_content"), Some("wrap_content"));
+        let orientation = match node.tag.as_str() {
+            "LinearLayout" => {
+                // One bounded nested group level, with no implicit orientation
+                // or styling semantics. The caller separately checks the root.
+                if depth > 1 || (parent.is_some() && !wrap)
+                    || node.text.is_some() || node.children.is_empty()
+                {
+                    return Err(Runtime("unsupported nested portable XML LinearLayout"));
+                }
+                Some(match node.orientation.as_deref() {
+                    Some("vertical") => LayoutOrientation::Vertical,
+                    Some("horizontal") => LayoutOrientation::Horizontal,
+                    _ => return Err(Runtime("unsupported nested portable XML orientation")),
+                })
+            }
+            "TextView" | "Button" if wrap && node.children.is_empty() && node.orientation.is_none() => None,
+            "TextView" | "Button" => return Err(Runtime("unsupported portable XML layout leaf")),
+            _ => return Err(Runtime("unsupported portable XML widget")),
+        };
+        if let Some(id) = node.id && (id == 0 || !self.ids.insert(id)) {
+            return Err(Runtime("invalid or duplicate XML View ID"));
+        }
+        if let Some(text) = &node.text {
+            validate_text(text)?;
+        }
+        let descriptor = match node.tag.as_str() {
+            "LinearLayout" => LINEAR_LAYOUT,
+            "TextView" => TEXT_VIEW,
+            _ => BUTTON,
+        };
+        let type_id = self.program.unit.types.iter().position(|ty| ty == descriptor)
+            .map(|n| n as u16).ok_or(Runtime("missing modeled XML widget type"))?;
+        let local_id = self.views.len();
+        let id = self.start.checked_add(local_id)
+            .ok_or(PortableError::Text(PortableTextError::ViewLimit))?;
+        self.views.push(TextView {
+            type_id, resource_id: node.id, context: Some(self.activity), parent,
+            text: node.text.clone(), ..TextView::default()
+        });
+        if let Some(orientation) = orientation {
+            let mut children = Vec::new();
+            for child in &node.children {
+                children.push(self.stage(child, Some(id), depth + 1)?);
+            }
+            self.views[local_id].layout = Some(LinearLayout { orientation, children });
+        }
+        Ok(id)
+    }
+}
+
 #[derive(Clone)]
 struct TextScene<'a> {
     resources: Option<&'a [u8]>,
@@ -1544,18 +1613,31 @@ impl<'a> TextScene<'a> {
 
     fn lookup_view(&self, activity: usize, resource_id: u32) -> Result<Value> {
         let root = self.attached.ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
-        let root_view = self.views.get(root).filter(|v| v.context == Some(activity) && v.parent.is_none())
-            .ok_or(Runtime("invalid current View root"))?;
-        let mut result = if root_view.resource_id == Some(resource_id) { Some(root) } else { None };
-        let mut seen = BTreeSet::from([root]);
-        if let Some(layout) = &root_view.layout {
-            for &id in &layout.children {
-                let view = self.views.get(id).filter(|v| v.context == Some(activity)
-                    && v.parent == Some(root) && v.layout.is_none() && seen.insert(id))
-                    .ok_or(Runtime("invalid attached View tree"))?;
-                if view.resource_id == Some(resource_id) && result.replace(id).is_some() {
-                    return Err(Runtime("duplicate attached View ID"));
+        let mut pending = vec![(root, None)];
+        let mut seen = BTreeSet::new();
+        let mut resource_ids = BTreeSet::new();
+        let mut result = None;
+        while let Some((id, parent)) = pending.pop() {
+            let view = self.views.get(id).filter(|v| v.context == Some(activity)
+                && v.parent == parent && seen.insert(id))
+                .ok_or(Runtime(if parent.is_none() {
+                    "invalid current View root"
+                } else {
+                    "invalid attached View tree"
+                }))?;
+            if let Some(resource) = view.resource_id {
+                if resource == 0 || !resource_ids.insert(resource) {
+                    return Err(Runtime("invalid or duplicate attached View ID"));
                 }
+                if resource == resource_id {
+                    result = Some(id);
+                }
+            }
+            if let Some(layout) = &view.layout {
+                if layout.children.len() > self.views.len().saturating_sub(seen.len() + pending.len()) {
+                    return Err(Runtime("invalid attached View tree"));
+                }
+                pending.extend(layout.children.iter().rev().map(|&child| (child, Some(id))));
             }
         }
         Ok(result.map_or(Value::Null, Value::TextView))
@@ -2523,45 +2605,16 @@ impl PortableProgram {
         {
             return Err(Runtime("unsupported portable XML layout root"));
         }
-        if root.children.len() > MAX_RESOURCE_LAYOUT_CHILDREN || root.children.len() + 1 > budget {
-            return Err(PortableError::Text(PortableTextError::ViewLimit));
-        }
-        let sdk_type = |descriptor| self.unit.types.iter().position(|ty| ty == descriptor)
-            .map(|n| n as u16).ok_or(Runtime("missing modeled XML widget type"));
-        let mut ids = BTreeSet::new();
-        let mut build_view = |node: &crate::axml_layout::InflatedNode, ty, parent| {
-            if let Some(id) = node.id && (id == 0 || !ids.insert(id)) {
-                return Err(Runtime("invalid or duplicate XML View ID"));
-            }
-            if let Some(text) = &node.text {
-                validate_text(text)?;
-            }
-            Ok(TextView {
-                type_id: sdk_type(ty)?, resource_id: node.id, context: Some(activity),
-                parent, text: node.text.clone(), ..TextView::default()
-            })
+        let mut plan = XmlViewPlan {
+            program: self,
+            activity,
+            start,
+            limit: budget.min(MAX_RESOURCE_LAYOUT_DESCENDANTS + 1),
+            ids: BTreeSet::new(),
+            views: Vec::new(),
         };
-        let mut first = build_view(root, LINEAR_LAYOUT, None)?;
-        first.layout = Some(LinearLayout {
-            orientation: LayoutOrientation::Vertical,
-            children: (start + 1..=start + root.children.len()).collect(),
-        });
-        let mut views = vec![first];
-        for child in &root.children {
-            if !child.children.is_empty() || child.orientation.is_some()
-                || (child.layout_width.as_deref(), child.layout_height.as_deref())
-                    != (Some("wrap_content"), Some("wrap_content"))
-            {
-                return Err(Runtime("unsupported portable XML layout leaf"));
-            }
-            let ty = match child.tag.as_str() {
-                "TextView" => TEXT_VIEW,
-                "Button" => BUTTON,
-                _ => return Err(Runtime("unsupported portable XML widget")),
-            };
-            views.push(build_view(child, ty, Some(start))?);
-        }
-        Ok(views)
+        plan.stage(root, None, 0)?;
+        Ok(plan.views)
     }
 
     fn invoke_text(
@@ -5416,7 +5469,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the exact official-build frozen owned Daymark artifact (Python pin preflight)"]
-    fn original_daymark_nested_layout_metadata_and_atomic_attach_refusal() {
+    fn original_daymark_nested_layout_atomic_attach_and_static_preview() {
         let bytes = std::fs::read(std::env::var_os("A64_WAVE59_APK").unwrap()).unwrap();
         #[cfg(windows)]
         {
@@ -5465,36 +5518,122 @@ mod tests {
             .collect::<BTreeSet<_>>().len(), 7);
         println!("DAYMARK_STRICT_AXML: vertical[Daymark, horizontal[Early, Late], No time picked, Clear choice]; seven generated ARSC identities");
 
+        let status_id = compiled_id("ID_STATUS");
+        let early_id = compiled_id("ID_EARLY_SLOT");
+        let late_id = compiled_id("ID_LATE_SLOT");
+        let (unit, _) = portable_xml_activity_unit(layout, status_id);
+        let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let planned = vm.plan_layout_views(&tree, 0, 0, MAX_OBJECTS).unwrap();
+        let top = planned[0].layout.as_ref().unwrap();
+        assert_eq!(top.orientation, LayoutOrientation::Vertical);
+        assert_eq!(top.children.len(), 4);
+        let group = top.children[1];
+        let row = planned[group].layout.as_ref().unwrap();
+        assert_eq!(row.orientation, LayoutOrientation::Horizontal);
+        assert_eq!(row.children.len(), 2);
+        assert_eq!(planned[row.children[0]].resource_id, Some(early_id));
+        assert_eq!(planned[row.children[1]].resource_id, Some(late_id));
+        assert!(row.children.iter().all(|&id| planned[id].parent == Some(group)));
+        assert_eq!(planned.len(), 7);
+
+        let mut duplicate = tree.clone();
+        duplicate.children[1].children[1].id = Some(early_id);
+        assert!(matches!(vm.plan_layout_views(&duplicate, 0, 0, MAX_OBJECTS),
+            Err(Runtime("invalid or duplicate XML View ID"))));
+        assert!(matches!(vm.plan_layout_views(&tree, 0, 0, 6),
+            Err(PortableError::Text(PortableTextError::ViewLimit))));
+        let mut depth = tree.clone();
+        depth.children[1].children.push(tree.children[1].clone());
+        assert!(matches!(vm.plan_layout_views(&depth, 0, 0, MAX_OBJECTS),
+            Err(Runtime("unsupported nested portable XML LinearLayout"))));
+        println!("DAYMARK_PLAN: ordered vertical/horizontal model, actual sibling IDs, depth and object budget controls");
+
         #[cfg(windows)]
         {
-            // Controlled owned VM, not the compiled Daymark Activity. Feed the
-            // actual original authenticated XML via the existing attachment path.
-            let status_id = compiled_id("ID_STATUS");
-            let (unit, _) = portable_xml_activity_unit(layout, status_id);
-            let vm = link_owned_callback_with_literal_sibling(unit).unwrap();
+            use crate::text_frame::{StaticLayout, render_static_layout};
+            fn preview_node<'scene>(scene: &'scene TextScene<'_>, id: usize) -> StaticLayout<'scene> {
+                let view = &scene.views[id];
+                let Some(layout) = &view.layout else {
+                    return StaticLayout::Caption(view.text.as_deref().unwrap());
+                };
+                let children = layout.children.iter().map(|&child| preview_node(scene, child)).collect();
+                match layout.orientation {
+                    LayoutOrientation::Vertical => StaticLayout::Column(children),
+                    LayoutOrientation::Horizontal => StaticLayout::Row(children),
+                }
+            }
+
+            // Use the extant owned controlled Activity to actually attach the
+            // original authenticated XML; this is not Daymark's DEX executing.
             let entry = vm.identify_activity(TAP_SCREEN).unwrap();
-            let attach = vm.unit.methods.iter().position(|reference| reference.name == "setContentView"
-                && reference.param_kind == PortableParamKind::Ints).unwrap() as u16;
-            for _ in 0..2 {
+            let method = |name: &str| vm.unit.methods.iter().position(|m| m.name == name
+                && m.param_kind == PortableParamKind::Ints).unwrap() as u16;
+            let attach = method("setContentView");
+            let lookup = method("findViewById");
+            let site = Site { method: entry.on_create, pc: 8, opcode: 0x6e };
+            let fresh_run = || {
                 let mut run = Execution::new(128, &vm.static_initializers);
                 let receiver = run.new_object(entry.class).unwrap();
                 let activity = receiver.reference().unwrap();
                 run.objects[activity].status = Status::Ready;
                 run.lifecycle = Some(activity);
                 run.text = Some(TextScene { archive: Some(&bytes), ..TextScene::new(Some(table), true) });
-                let args = [receiver, Value::Int(layout as i32)];
-                let site = Site { method: entry.on_create, pc: 8, opcode: 0x6e };
-                for _ in 0..2 {
-                    assert_eq!(vm.invoke_text(site, TextCall::AttachResource, attach, &args, &mut run),
-                        Err(Runtime("unsupported portable XML layout leaf")));
-                    let scene = run.text.as_ref().unwrap();
-                    assert!(scene.attached.is_none() && scene.views.is_empty());
-                    assert!(run.trace.is_empty());
-                    assert_eq!(scene.lookup_view(activity, status_id),
-                        Err(PortableError::Text(PortableTextError::MissingAttachment)));
+                (run, receiver, activity)
+            };
+            let permitted = VerifiedActivityDestinations::for_test(&[]);
+            assert!(matches!(vm.start_verified_layout_input_activity(
+                TAP_SCREEN, Some(table), 128, &permitted, &bytes),
+                Err(Input(PortableInputError::FrameRejected))));
+
+            let mut first_svg = None;
+            for _ in 0..2 {
+                let (mut run, receiver, activity) = fresh_run();
+                let detached = TextView {
+                    resource_id: Some(layout), context: Some(activity), ..TextView::default()
+                };
+                run.text.as_mut().unwrap().views.push(detached);
+                assert_eq!(vm.invoke_text(site, TextCall::AttachResource, attach,
+                    &[receiver, Value::Int(layout as i32)], &mut run), Ok(None));
+                let mut bound = BTreeSet::new();
+                for name in ["ID_MAIN_COLUMN", "ID_HEADING", "ID_SLOT_ROW", "ID_EARLY_SLOT",
+                             "ID_LATE_SLOT", "ID_STATUS", "ID_CLEAR_CHOICE"] {
+                    let args = [receiver, Value::Int(compiled_id(name) as i32)];
+                    let got = vm.invoke_text(site, TextCall::FindView, lookup, &args, &mut run).unwrap();
+                    let Some(Value::TextView(index)) = got else { panic!("missing compiled ID") };
+                    assert!(index > 0 && bound.insert(index));
+                    assert_eq!(vm.invoke_text(site, TextCall::FindView, lookup, &args, &mut run), Ok(got));
                 }
+                let scene = run.text.as_ref().unwrap();
+                assert_eq!(scene.attached, Some(1));
+                assert_eq!(scene.views.len(), 8);
+                assert_eq!(scene.lookup_view(activity, layout), Ok(Value::Null));
+                assert!(scene.lookup_view(activity + 1, early_id).is_err());
+                assert!(matches!(vm.input_layout(&run, activity, 1, 1),
+                    Err(Input(PortableInputError::FrameRejected))));
+                let svg = render_static_layout(&preview_node(scene, scene.attached.unwrap())).unwrap();
+                if let Some(before) = &first_svg {
+                    assert_eq!(before, &svg);
+                } else {
+                    first_svg = Some(svg);
+                }
+                assert_eq!(vm.invoke_text(site, TextCall::AttachResource, attach,
+                    &[receiver, Value::Int(layout as i32)], &mut run),
+                    Err(Runtime("XML layout requires an unattached Activity")));
+                assert_eq!(run.text.as_ref().unwrap().views.len(), 8);
             }
-            println!("DAYMARK_WINDOWS_ATTACH_REFUSED: repeated real nested XML attach rejects without committing any View, attachment, lookup or trace");
+
+            let (mut limited, receiver, _) = fresh_run();
+            limited.text.as_mut().unwrap().views.resize_with(MAX_OBJECTS - 6, TextView::default);
+            let before = limited.text.as_ref().unwrap().clone();
+            assert_eq!(vm.invoke_text(site, TextCall::AttachResource, attach,
+                &[receiver, Value::Int(layout as i32)], &mut limited),
+                Err(PortableError::Text(PortableTextError::ViewLimit)));
+            assert!(limited.text.as_ref().unwrap().same_structure(&before));
+            assert!(limited.trace.is_empty());
+            let output = std::env::var_os("A64_WAVE60_SVG").unwrap();
+            std::fs::write(output, first_svg.unwrap()).unwrap();
+            println!("DAYMARK_WINDOWS_ATTACH: seven stable distinct View references in each controlled scene; rollback left the old scene unchanged");
+            println!("DAYMARK_WINDOWS_INTERACTIVE_CLOSED: no frame or input handle for nested layout; separate inert host SVG emitted");
         }
     }
 
