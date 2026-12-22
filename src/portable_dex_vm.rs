@@ -25,6 +25,7 @@ const TEXT_VIEW: &str = "Landroid/widget/TextView;";
 const BUTTON: &str = "Landroid/widget/Button;";
 const CLICK_LISTENER: &str = "Landroid/view/View$OnClickListener;";
 use crate::portable_dex_worker::VerifiedActivityDestinations;
+use crate::text_frame::{StaticLayout, StaticRect, static_layout_rects};
 
 const INPUT_FRAME_TITLE: &str = "Portable Activity";
 static NEXT_INPUT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -984,6 +985,94 @@ impl PortableProgram {
         Ok(Some(AttachedInputLayout { root, rows, bindings }))
     }
 
+    /// Explicit typed host component. The caller is the existing exact-byte
+    /// verified package loader, not the legacy portable input worker.
+    pub(crate) fn start_verified_nested_input<'a>(
+        &'a self, class: &str, resources: Option<&'a [u8]>, fuel: u64, archive: &'a [u8],
+    ) -> Result<PortableNestedInputSession<'a>> {
+        let entry = self.identify_activity(class)?;
+        let mut run = Execution::new(fuel, &self.static_initializers);
+        // Nested navigation is not modeled. This session starts with no
+        // verified destination registry and exposes no Back or input wire.
+        run.text = Some(TextScene { archive: Some(archive), ..TextScene::new(resources, true) });
+        let activity = self.cold_activity(entry, None, &mut run)?.reference()?;
+        let session = NEXT_INPUT_SESSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Input(PortableInputError::SessionLimit))?;
+        let layout = self.nested_layout(&run, activity, session, 1)?;
+        let start_trace = std::mem::take(&mut run.trace);
+        Ok(PortableNestedInputSession { program: self, run: Some(run), activity, session, layout, start_trace })
+    }
+
+    fn nested_layout(
+        &self, run: &Execution<'_>, activity: usize, session: u64, generation: u64,
+    ) -> Result<NestedInputLayout> {
+        let scene = run.text.as_ref().filter(|s| s.allow_input).ok_or(Input(PortableInputError::Closed))?;
+        let attached = scene.attached_order(activity)?;
+        let root = attached[0];
+        let layout = scene.views[root].layout.as_ref().ok_or(Input(PortableInputError::FrameRejected))?;
+        if attached.len() > MAX_RESOURCE_LAYOUT_DESCENDANTS + 1
+            || layout.orientation != LayoutOrientation::Vertical
+            || !layout.children.iter().any(|&id| scene.views[id].layout.is_some())
+        {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+        let mut bindings = Vec::new();
+        let tree = self.nested_geometry_tree(run, scene, root, 0, &mut bindings)?;
+        let rects = static_layout_rects(&tree).map_err(|_| Input(PortableInputError::FrameRejected))?;
+        if bindings.len() != rects.len() {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+        let mut leaves = Vec::with_capacity(bindings.len());
+        for (&(id, kind, callback), rect) in bindings.iter().zip(rects) {
+            let view = &scene.views[id];
+            let kind = if self.ty(kind) == BUTTON { NestedLeafKind::Button } else { NestedLeafKind::Label };
+            leaves.push(NestedLeaf {
+                resource_id: view.resource_id, kind, rect,
+                text: view.text.as_ref().ok_or(PortableError::Text(PortableTextError::MissingText))?.clone(),
+                action: callback.map(|_| PortableViewHandle { session, generation, view: id }),
+            });
+        }
+        Ok(NestedInputLayout { root, bindings, frame: PortableNestedFrame { generation, leaves } })
+    }
+
+    fn nested_geometry_tree<'scene>(
+        &self, run: &Execution<'_>, scene: &'scene TextScene<'_>, id: usize, depth: usize,
+        bindings: &mut Vec<LayoutBinding>,
+    ) -> Result<StaticLayout<'scene>> {
+        let view = &scene.views[id]; // caller validated every reachable edge
+        let ty = self.ty(view.type_id);
+        if let Some(group) = &view.layout {
+            if ty != LINEAR_LAYOUT || depth > 1 || group.children.is_empty()
+                || view.listener.is_some() || view.text.is_some()
+            {
+                return Err(Input(PortableInputError::FrameRejected));
+            }
+            let children = group.children.iter().map(|&child| {
+                self.nested_geometry_tree(run, scene, child, depth + 1, bindings)
+            }).collect::<Result<Vec<_>>>()?;
+            return Ok(match group.orientation {
+                LayoutOrientation::Vertical => StaticLayout::Column(children),
+                LayoutOrientation::Horizontal => StaticLayout::Row(children),
+            });
+        }
+        if depth > 2 || !matches!(ty, TEXT_VIEW | BUTTON) {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+        let callback = if let Some(listener) = view.listener {
+            let target = run.object(listener)?;
+            if ty != BUTTON || target.status != Status::Ready {
+                return Err(Input(PortableInputError::InvalidListener));
+            }
+            Some((listener, self.listener_method(target.class)?))
+        } else {
+            None
+        };
+        let text = view.text.as_deref().ok_or(PortableError::Text(PortableTextError::MissingText))?;
+        bindings.push((id, view.type_id, callback));
+        Ok(StaticLayout::Caption(text))
+    }
+
     fn input_view<'b>(
         &self,
         run: &'b Execution<'_>,
@@ -1365,6 +1454,22 @@ impl Execution<'_> {
             trace: Vec::new(),
         }
     }
+    fn input_candidate(&self, activity: usize, fuel: u64) -> Self {
+        let mut candidate = self.clone();
+        candidate.limit = fuel.min(MAX_FUEL);
+        candidate.left = candidate.limit;
+        candidate.trace.clear();
+        candidate.click_activity = Some(activity);
+        // No guest register survives callbacks, and framework strings cannot
+        // enter fields. Retain view text, not old scratch handles.
+        candidate.strings.clear();
+        candidate.object_arrays.clear();
+        candidate.boxed_ints.clear();
+        candidate.bundles.clear();
+        candidate.resource_text_sets = 0;
+        candidate
+    }
+
     fn text_activity(&self) -> Option<usize> {
         self.lifecycle.or(self.click_activity)
     }
@@ -1611,12 +1716,12 @@ impl<'a> TextScene<'a> {
             })
     }
 
-    fn lookup_view(&self, activity: usize, resource_id: u32) -> Result<Value> {
+    fn attached_order(&self, activity: usize) -> Result<Vec<usize>> {
         let root = self.attached.ok_or(PortableError::Text(PortableTextError::MissingAttachment))?;
         let mut pending = vec![(root, None)];
         let mut seen = BTreeSet::new();
         let mut resource_ids = BTreeSet::new();
-        let mut result = None;
+        let mut order = Vec::new();
         while let Some((id, parent)) = pending.pop() {
             let view = self.views.get(id).filter(|v| v.context == Some(activity)
                 && v.parent == parent && seen.insert(id))
@@ -1625,14 +1730,12 @@ impl<'a> TextScene<'a> {
                 } else {
                     "invalid attached View tree"
                 }))?;
-            if let Some(resource) = view.resource_id {
-                if resource == 0 || !resource_ids.insert(resource) {
-                    return Err(Runtime("invalid or duplicate attached View ID"));
-                }
-                if resource == resource_id {
-                    result = Some(id);
-                }
+            if let Some(resource) = view.resource_id
+                && (resource == 0 || !resource_ids.insert(resource))
+            {
+                return Err(Runtime("invalid or duplicate attached View ID"));
             }
+            order.push(id);
             if let Some(layout) = &view.layout {
                 if layout.children.len() > self.views.len().saturating_sub(seen.len() + pending.len()) {
                     return Err(Runtime("invalid attached View tree"));
@@ -1640,7 +1743,13 @@ impl<'a> TextScene<'a> {
                 pending.extend(layout.children.iter().rev().map(|&child| (child, Some(id))));
             }
         }
-        Ok(result.map_or(Value::Null, Value::TextView))
+        Ok(order)
+    }
+
+    fn lookup_view(&self, activity: usize, resource_id: u32) -> Result<Value> {
+        Ok(self.attached_order(activity)?.into_iter()
+            .find(|&id| self.views[id].resource_id == Some(resource_id))
+            .map_or(Value::Null, Value::TextView))
     }
 
     fn new(resources: Option<&'a [u8]>, allow_input: bool) -> Self {
@@ -1739,18 +1848,7 @@ impl<'a> PortableInputSession<'a> {
             }
             (id, listener, self.program.listener_method(target.class)?)
         };
-        let mut candidate = self.run.clone();
-        candidate.limit = fuel.min(MAX_FUEL);
-        candidate.left = candidate.limit;
-        candidate.trace.clear();
-        candidate.click_activity = Some(self.activity);
-        // No guest register survives callbacks, and framework strings cannot
-        // enter fields. Retain view text, not old scratch handles.
-        candidate.strings.clear();
-        candidate.object_arrays.clear();
-        candidate.boxed_ints.clear();
-        candidate.bundles.clear();
-        candidate.resource_text_sets = 0;
+        let mut candidate = self.run.input_candidate(self.activity, fuel);
         self.program.execute(
             callback,
             &[Value::Ref(listener), Value::TextView(id)],
@@ -1891,6 +1989,105 @@ impl<'a> PortableInputSession<'a> {
         self.run.text = None;
         self.run.verified_destinations = None;
         self.run.pending_forward = None;
+    }
+}
+
+/// Typed leaves for the explicit in-memory host component, never a wire frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedLeafKind {
+    Label,
+    Button,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedLeaf {
+    pub resource_id: Option<u32>,
+    pub kind: NestedLeafKind,
+    pub rect: StaticRect,
+    pub text: String,
+    /// Present only for an exact linked, initialized attached Button listener.
+    pub action: Option<PortableViewHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableNestedFrame {
+    pub generation: u64,
+    pub leaves: Vec<NestedLeaf>,
+}
+
+struct NestedInputLayout {
+    root: usize,
+    bindings: Vec<LayoutBinding>,
+    frame: PortableNestedFrame,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortableNestedEvent {
+    pub steps: u64,
+    pub trace: Vec<DispatchTrace>,
+}
+
+/// One verified nested scene. No text/SVG action decoding, navigation or wire
+/// integration. Every successful click revokes the preceding generation.
+pub struct PortableNestedInputSession<'a> {
+    program: &'a PortableProgram,
+    run: Option<Execution<'a>>,
+    activity: usize,
+    session: u64,
+    layout: NestedInputLayout,
+    start_trace: Vec<DispatchTrace>,
+}
+
+impl PortableNestedInputSession<'_> {
+    pub fn frame(&self) -> Option<&PortableNestedFrame> {
+        self.run.as_ref().map(|_| &self.layout.frame)
+    }
+
+    pub fn start_trace(&self) -> &[DispatchTrace] {
+        &self.start_trace
+    }
+
+    pub fn click(&mut self, handle: PortableViewHandle, fuel: u64) -> Result<PortableNestedEvent> {
+        let run = self.run.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        if handle.session != self.session || handle.generation != self.layout.frame.generation {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let index = self.layout.frame.leaves.iter().position(|leaf| leaf.action == Some(handle))
+            .ok_or(Input(PortableInputError::InvalidHandle))?;
+        let (id, ty, binding) = self.layout.bindings[index];
+        let (listener, callback) = binding.ok_or(Input(PortableInputError::NoListener))?;
+        let old_scene = run.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        let live = old_scene.views.get(id).ok_or(Input(PortableInputError::InvalidHandle))?;
+        let target = run.object(listener)?;
+        if live.type_id != ty || self.program.ty(ty) != BUTTON || live.context != Some(self.activity)
+            || live.listener != Some(listener) || target.status != Status::Ready
+            || self.program.listener_method(target.class)? != callback
+        {
+            return Err(Input(PortableInputError::InvalidListener));
+        }
+        let next = handle.generation.checked_add(1).ok_or(Input(PortableInputError::SessionLimit))?;
+        let mut candidate = run.input_candidate(self.activity, fuel);
+        self.program.execute(callback, &[Value::Ref(listener), Value::TextView(id)], &mut candidate, 1)?;
+        candidate.click_activity = None;
+        if candidate.pending_forward.is_some() {
+            return Err(Input(PortableInputError::FrameRejected));
+        }
+        let updated = self.program.nested_layout(&candidate, self.activity, self.session, next)?;
+        let new_scene = candidate.text.as_ref().ok_or(Input(PortableInputError::Closed))?;
+        if updated.root != self.layout.root || updated.bindings != self.layout.bindings
+            || !old_scene.same_structure(new_scene)
+        {
+            return Err(Input(PortableInputError::InvalidHandle));
+        }
+        let steps = candidate.limit - candidate.left;
+        let trace = std::mem::take(&mut candidate.trace);
+        self.run = Some(candidate);
+        self.layout = updated;
+        Ok(PortableNestedEvent { steps, trace })
+    }
+
+    pub fn close(&mut self) {
+        self.run = None;
     }
 }
 
@@ -5635,6 +5832,242 @@ mod tests {
             println!("DAYMARK_WINDOWS_ATTACH: seven stable distinct View references in each controlled scene; rollback left the old scene unchanged");
             println!("DAYMARK_WINDOWS_INTERACTIVE_CLOSED: no frame or input handle for nested layout; separate inert host SVG emitted");
         }
+    }
+
+    fn controlled_nested_listener_unit(
+        layout: u32, status: u32, buttons: [u32; 3], results: [u32; 3],
+    ) -> PortableDexUnit {
+        let (mut unit, [attach, lookup, _]) = portable_xml_activity_unit(layout, status);
+        let set_resource = portable_text_resource_method(&mut unit);
+        let ty = |name: &str| unit.types.iter().position(|t| t == name).unwrap() as u16;
+        let (activity, text, button, int, activity_base) = (ty(TAP_SCREEN), ty(TEXT_VIEW), ty(BUTTON), ty("I"), ty(ACTIVITY));
+        let iface = unit.classes.iter().find(|c| c.type_id == activity).unwrap().interface.unwrap();
+        let root = unit.types.iter().position(|ty| ty == ROOT).unwrap_or_else(|| {
+            unit.types.push(ROOT.into());
+            unit.types.len() - 1
+        }) as u16;
+        let root_ctor = unit.methods.iter().position(|m| m.owner == root && m.name == "<init>")
+            .unwrap_or_else(|| {
+                unit.methods.push(dex::PortableMethodRef {
+                    owner: root, name: "<init>".into(), params: 0, returns: PortableReturn::Void,
+                    param_kind: PortableParamKind::Ints, bundle_param: false,
+                });
+                unit.methods.len() - 1
+            }) as u16;
+        let super_on_create = unit.methods.iter().position(|m| m.owner == activity_base
+            && m.name == "onCreate").unwrap() as u16;
+        let listen = unit.methods.iter().position(|m| m.name == "setOnClickListener").unwrap() as u16;
+        let mut add_field = |owner, name: &str, type_id| {
+            let id = unit.fields.len() as u16;
+            unit.fields.push(dex::PortableFieldRef { owner, name: name.into(), type_id });
+            dex::PortableField { id, flags: 0, initial_int: None }
+        };
+        let choice_field = add_field(activity, "nestedChoice", int);
+        let status_field = add_field(activity, "nestedStatus", text);
+        let screen = unit.classes.iter_mut().find(|c| c.type_id == activity).unwrap();
+        screen.fields.extend([choice_field.clone(), status_field.clone()]);
+        let mut on_create = vec![
+            0x206f, super_on_create, 0x0043, // actual Activity.onCreate(Bundle)
+            0x0014, layout as u16, (layout >> 16) as u16, 0x206e, attach, 0x0003,
+            0x0014, status as u16, (status >> 16) as u16, 0x206e, lookup, 0x0003,
+            0x000c, 0x001f, text, 0x305b, status_field.id, // own status field gets live TextView
+        ];
+        for ((name, decision), (view, resource)) in [
+            ("Lcom/example/portablebutton/TapScreen$EarlyChoice;", 1u16),
+            ("Lcom/example/portablebutton/TapScreen$LateChoice;", 2),
+            ("Lcom/example/portablebutton/TapScreen$ClearChoice;", 0),
+        ].into_iter().zip(buttons.into_iter().zip(results)) {
+            let owner = unit.types.len() as u16;
+            unit.types.push(name.into());
+            let captured = add_field(owner, "screen", activity);
+            let source = add_field(owner, "sourceButton", button);
+            let ctor = unit.methods.len() as u16;
+            let callback = ctor + 1;
+            unit.methods.extend([
+                dex::PortableMethodRef {
+                    owner, name: "<init>".into(), params: 0, returns: PortableReturn::Void,
+                    param_kind: PortableParamKind::Ints, bundle_param: false,
+                },
+                dex::PortableMethodRef {
+                    owner, name: "onClick".into(), params: 1, returns: PortableReturn::Void,
+                    param_kind: PortableParamKind::View, bundle_param: false,
+                },
+            ]);
+            unit.classes.push(dex::PortableClass {
+                type_id: owner, super_type: root, interface: Some(iface), flags: FINAL,
+                fields: vec![captured.clone(), source.clone()],
+                members: vec![
+                    PortableMethod {
+                        id: ctor, flags: 0x10000, kind: PortableMethodKind::Constructor, outgoing: 1,
+                        body: dex::LifecycleMethod {
+                            registers: 1, incoming: 1, code: vec![0x1070, root_ctor, 0, 0x000e],
+                        },
+                    },
+                    PortableMethod {
+                        id: callback, flags: PUBLIC, kind: PortableMethodKind::Virtual, outgoing: 2,
+                        body: dex::LifecycleMethod {
+                            registers: 6, incoming: 2,
+                            code: vec![
+                                0x4054, source.id, 0x5033, 15, // wrong real clicked View: return without a write
+                                0x4154, captured.id, 0x0212 | (decision << 12),
+                                0x1259, choice_field.id, // set guest Activity decision
+                                0x1054, status_field.id,
+                                0x0214, resource as u16, (resource >> 16) as u16,
+                                0x206e, set_resource, 0x0020, // update the actual status TextView through ARSC
+                                0x000e, // late fuel cutoff checks writes already staged before this return
+                            ],
+                        },
+                    },
+                ],
+            });
+            on_create.extend([
+                0x0014, view as u16, (view >> 16) as u16,
+                0x206e, lookup, 0x0003, 0x000c, 0x001f, button,
+                0x0122, owner, 0x1070, ctor, 1, // construct exact owned listener object
+                0x135b, captured.id, 0x105b, source.id,
+                0x206e, listen, 0x0010, // guest itself registers the listener on the found Button
+            ]);
+        }
+        on_create.push(0x000e);
+        let method = patch(&mut unit, 7);
+        method.body.registers = 5;
+        method.body.code = on_create;
+        method.outgoing = 2;
+        unit
+    }
+
+    #[test]
+    fn controlled_nested_guest_links_three_distinct_listener_definitions() {
+        // Link the authored code and types only. No resource lookup, signature
+        // admission or callback execution is inferred from this portable test.
+        let unit = controlled_nested_listener_unit(1, 2, [3, 4, 5], [6, 7, 8]);
+        let program = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let callbacks: BTreeSet<_> = program.unit.classes.iter()
+            .filter(|c| ["$EarlyChoice;", "$LateChoice;", "$ClearChoice;"].iter()
+                .any(|name| program.ty(c.type_id).ends_with(name)))
+            .map(|c| program.listener_method(c.type_id).unwrap()).collect();
+        assert_eq!(callbacks.len(), 3);
+        assert!(callbacks.iter().all(|&id| program.member(id).is_some()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "supply the original frozen signed Daymark data and verified AAPT2-generated resource IDs"]
+    fn original_signed_daymark_data_drives_real_nested_owned_guest_callbacks() {
+        const PIN: &str = "a704dcbb8d060a23ff6eb26ff6f61ff74ada8c1ae22595a28ad252228f82f8fc";
+        let expected: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&PIN[2*i..2*i+2], 16).unwrap());
+        let bytes = std::fs::read(std::env::var_os("A64_WAVE62_APK").unwrap()).unwrap();
+        assert_eq!(bytes.len(), 12317);
+        crate::verified_splits::inspect_verified_set(&[&bytes]).unwrap();
+        assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), expected);
+        // The public entry must not let the independently verified resource
+        // archive stand in for a successfully linked Daymark program.
+        let err = crate::portable_dex_worker::VerifiedNestedActivity::prepare(&bytes, &expected).err().unwrap();
+        assert_eq!(err, r#"portable text link: Dex(DexError("unsupported portable class flags"))"#);
+        let table = crate::apk::read_resource_table(&bytes).unwrap();
+        let id = |name: &str| u32::from_str_radix(
+            &std::env::var(format!("A64_WAVE62_{name}")).unwrap(), 16,
+        ).unwrap();
+        let buttons = [id("ID_EARLY_SLOT"), id("ID_LATE_SLOT"), id("ID_CLEAR_CHOICE")];
+        let results = [id("STRING_EARLY_RESULT"), id("STRING_LATE_RESULT"), id("STRING_UNPICKED")];
+        let status = id("ID_STATUS");
+        let heading = id("ID_HEADING");
+        let layout = id("LAYOUT_DAYMARK");
+        let unit = controlled_nested_listener_unit(layout, status, buttons, results);
+        let program = link_owned_callback_with_literal_sibling(unit).unwrap();
+        let allowed = VerifiedActivityDestinations::for_test(&[]);
+        assert!(matches!(program.start_verified_layout_input_activity(TAP_SCREEN, Some(table), 256, &allowed, &bytes),
+            Err(Input(PortableInputError::FrameRejected))));
+
+        let start = || program.start_verified_nested_input(TAP_SCREEN, Some(table), 256, &bytes).unwrap();
+        let mut a = start();
+        let mut b = start();
+        assert_eq!(a.start_trace().iter().filter(|t| t.selected.method == "setOnClickListener").count(), 3);
+        let generation = |s: &PortableNestedInputSession<'_>| s.frame().unwrap().generation;
+        let leaf = |s: &PortableNestedInputSession<'_>, target: u32|
+            s.frame().unwrap().leaves.iter().find(|v| v.resource_id == Some(target)).unwrap().clone();
+        let action = |s: &PortableNestedInputSession<'_>, target| leaf(s, target).action.unwrap();
+        let decision_id = program.unit.fields.iter().position(|f| f.name == "nestedChoice").unwrap() as u16;
+        let decision = |s: &PortableNestedInputSession<'_>| s.run.as_ref().unwrap().objects[s.activity]
+            .fields.get(&decision_id).copied().unwrap_or(Value::Zero).int().unwrap();
+        let status_and_choice = |s: &PortableNestedInputSession<'_>| (leaf(s, status).text, decision(s));
+        assert_eq!(status_and_choice(&a), ("No time picked".into(), 0));
+        assert_eq!(status_and_choice(&b), status_and_choice(&a));
+        assert_eq!(a.frame().unwrap().leaves.len(), 5);
+        assert_eq!(a.frame().unwrap().leaves.iter().filter(|v| v.action.is_some()).count(), 3);
+        let early = leaf(&a, buttons[0]);
+        let late = leaf(&a, buttons[1]);
+        assert_eq!((early.rect.x, early.rect.y, late.rect.x, late.rect.y), (20, 60, 87, 60));
+        assert!(early.rect.x + early.rect.width < late.rect.x);
+        assert_eq!(leaf(&a, heading).kind, NestedLeafKind::Label);
+        assert!(leaf(&a, heading).action.is_none() && leaf(&a, status).action.is_none());
+        assert_eq!(early.kind, NestedLeafKind::Button);
+        let real_early = early.action.unwrap();
+        assert_ne!(real_early, late.action.unwrap());
+        assert_ne!(real_early, action(&a, buttons[2]));
+        assert_ne!(late.action.unwrap(), action(&a, buttons[2]));
+        let binding_targets: BTreeSet<_> = a.layout.bindings.iter().filter_map(|(_, _, binding)| *binding).collect();
+        assert_eq!(binding_targets.len(), 3);
+        assert_eq!(binding_targets.iter().map(|p| p.0).collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(binding_targets.iter().map(|p| p.1).collect::<BTreeSet<_>>().len(), 3);
+
+        let unchanged = a.frame().unwrap().clone();
+        let not_a_button = a.run.as_ref().unwrap().text.as_ref().unwrap().lookup_view(a.activity, heading).unwrap();
+        let Value::TextView(label_view) = not_a_button else { panic!("missing live label"); };
+        assert_eq!(a.click(PortableViewHandle { view: label_view, ..real_early }, 128),
+            Err(Input(PortableInputError::InvalidHandle)));
+        assert_eq!(a.click(action(&b, buttons[0]), 128), Err(Input(PortableInputError::InvalidHandle)));
+        assert_eq!(a.frame(), Some(&unchanged));
+
+        let mut results_seen = Vec::new();
+        let mut on_click_callers = Vec::new();
+        let mut invoke = |s: &mut PortableNestedInputSession<'_>, index: usize, caption: &str, expected: i32| {
+            let handle = action(s, buttons[index]);
+            let before_generation = generation(s);
+            let event = s.click(handle, 128).unwrap();
+            let caller = event.trace.iter().find(|trace| trace.selected.method == "setText").unwrap();
+            assert_eq!(caller.caller.method, "onClick");
+            on_click_callers.push(caller.caller.class.clone());
+            assert_eq!(status_and_choice(s), (caption.to_owned(), expected));
+            results_seen.push(caption.to_owned());
+            assert_eq!(generation(s), before_generation + 1);
+            assert_ne!(action(s, buttons[index]), handle);
+            assert_eq!(s.click(handle, 128), Err(Input(PortableInputError::InvalidHandle)));
+            event.steps
+        };
+        let full_steps = invoke(&mut a, 0, "Early slot picked", 1);
+        assert_eq!(a.click(real_early, 128), Err(Input(PortableInputError::InvalidHandle)));
+        assert_eq!(status_and_choice(&b), ("No time picked".into(), 0));
+
+        let staged_late = action(&a, buttons[1]);
+        let before_fuel = a.frame().unwrap().clone();
+        let failed = a.click(staged_late, full_steps - 1);
+        assert!(matches!(failed, Err(PortableError::Fuel { pc: 17, .. })));
+        assert_eq!(a.frame(), Some(&before_fuel));
+        assert_eq!(status_and_choice(&a), ("Early slot picked".into(), 1));
+        assert_eq!(action(&a, buttons[1]), staged_late);
+        invoke(&mut a, 1, "Late slot picked", 2);
+        invoke(&mut a, 2, "No time picked", 0);
+        invoke(&mut a, 0, "Early slot picked", 1);
+        assert_eq!(on_click_callers.iter().collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(status_and_choice(&b), ("No time picked".into(), 0));
+        let b_late = action(&b, buttons[1]);
+        b.click(b_late, 128).unwrap();
+        assert_eq!(status_and_choice(&b), ("Late slot picked".into(), 2));
+        assert_eq!(status_and_choice(&a), ("Early slot picked".into(), 1));
+        let current = action(&a, buttons[0]);
+        a.close();
+        assert!(a.frame().is_none() && a.click(current, 128) == Err(Input(PortableInputError::Closed)));
+        let mut cold = start();
+        assert_eq!(status_and_choice(&cold), ("No time picked".into(), 0));
+        assert_eq!(generation(&cold), 1);
+        assert_eq!(cold.click(current, 128), Err(Input(PortableInputError::InvalidHandle)));
+        assert_eq!(status_and_choice(&b), ("Late slot picked".into(), 2));
+        assert_eq!(crate::apk_v2_digest::sha256(&bytes).unwrap(), expected);
+        println!("WAVE62_CALLBACK_TEXT: {}", results_seen.join(" | "));
+        println!("WAVE62_TYPED_BOUNDS: Early=(20,60) Late=(87,60), three unique live actions");
+        println!("WAVE62_TRANSACTION: late fuel refusal at return pc=17; field, text, frame and generation preserved; stale/foreign/cold/close checked");
+        println!("WAVE62_WITHOUT_WIRE: public Daymark linker refusal and default nested-frame failure unchanged");
     }
 
     const CAPTURED_LISTENER: &str = "Lcom/example/portablebutton/TapScreen$Counter;";

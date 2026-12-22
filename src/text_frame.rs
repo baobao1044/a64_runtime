@@ -288,7 +288,50 @@ fn plan_static<'a>(
     Ok(StaticPlan { width, height, caption: None, horizontal, children })
 }
 
-fn emit_static(node: &StaticPlan<'_>, mut x: u32, mut y: u32, out: &mut String) {
+const STATIC_ORIGIN: (u32, u32) = (20, 24);
+
+fn placed_children<'a, 'caption>(
+    node: &'a StaticPlan<'caption>, x: u32, y: u32,
+) -> impl Iterator<Item = (&'a StaticPlan<'caption>, u32, u32)> {
+    node.children.iter().scan((x, y), move |(x, y), child| {
+        let placed = (child, *x, *y);
+        if node.horizontal {
+            *x += child.width + STATIC_GAP;
+        } else {
+            *y += child.height + STATIC_GAP;
+        }
+        Some(placed)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn collect_static_rects(node: &StaticPlan<'_>, x: u32, y: u32, out: &mut Vec<StaticRect>) {
+    if node.caption.is_some() {
+        out.push(StaticRect { x, y, width: node.width, height: node.height });
+        return;
+    }
+    for (child, left, top) in placed_children(node, x, y) {
+        collect_static_rects(child, left, top, out);
+    }
+}
+
+/// Host layout in leaf preorder, directly from the typed tree, never an SVG
+/// round trip. Coordinates use the same estimated bounds as the inert preview.
+pub(crate) fn static_layout_rects(root: &StaticLayout<'_>) -> Result<Vec<StaticRect>, FrameError> {
+    let plan = bounded_static_plan(root)?;
+    let mut rects = Vec::new();
+    collect_static_rects(&plan, STATIC_ORIGIN.0, STATIC_ORIGIN.1, &mut rects);
+    Ok(rects)
+}
+
+fn emit_static(node: &StaticPlan<'_>, x: u32, y: u32, out: &mut String) {
     if let Some(text) = node.caption {
         write!(out, r#"<text x="{x}" y="{}">"#, y + 18).unwrap();
         escape(text, out);
@@ -297,31 +340,31 @@ fn emit_static(node: &StaticPlan<'_>, mut x: u32, mut y: u32, out: &mut String) 
     }
     let flow = if node.horizontal { "horizontal" } else { "vertical" };
     writeln!(out, r#"<g data-flow="{flow}">"#).unwrap();
-    for child in &node.children {
-        emit_static(child, x, y, out);
-        if node.horizontal {
-            x += child.width + STATIC_GAP;
-        } else {
-            y += child.height + STATIC_GAP;
-        }
+    for (child, left, top) in placed_children(node, x, y) {
+        emit_static(child, left, top, out);
     }
     out.push_str("</g>\n");
 }
 
-/// Render inert text in a bounded, estimated host geometry. No Android style,
-/// actual font measurement, action attributes or protocol frame is produced.
-pub fn render_static_layout(root: &StaticLayout<'_>) -> Result<String, FrameError> {
+fn bounded_static_plan<'a>(root: &StaticLayout<'a>) -> Result<StaticPlan<'a>, FrameError> {
     let mut nodes = STATIC_MAX_NODES;
     let mut text = MAX_TEXT_BYTES;
     let plan = plan_static(root, 0, &mut nodes, &mut text)?;
     if plan.width > STATIC_WIDTH || plan.height > STATIC_HEIGHT {
         return Err(FrameError::StaticLayoutLimit);
     }
+    Ok(plan)
+}
+
+/// Render inert text in bounded, estimated host geometry. No Android style,
+/// actual font measurement, action attributes or protocol frame is produced.
+pub fn render_static_layout(root: &StaticLayout<'_>) -> Result<String, FrameError> {
+    let plan = bounded_static_plan(root)?;
     let mut out = String::from(concat!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="640" viewBox="0 0 360 640">"#,
         "\n", r#"<g font-family="monospace" font-size="14" fill="black">"#, "\n"
     ));
-    emit_static(&plan, 20, 24, &mut out);
+    emit_static(&plan, STATIC_ORIGIN.0, STATIC_ORIGIN.1, &mut out);
     out.push_str("</g>\n</svg>\n");
     Ok(out)
 }
@@ -337,6 +380,9 @@ mod tests {
             StaticLayout::Row(vec![StaticLayout::Caption("A"), StaticLayout::Caption("B")]),
         ]);
         let svg = render_static_layout(&preview).unwrap();
+        let rect = static_layout_rects(&preview).unwrap();
+        assert_eq!((rect[1].x, rect[1].y, rect[2].x, rect[2].y), (20, 60, 51, 60));
+        assert_eq!(rect[1].width, 21);
         assert!(svg.contains("Heading &amp; &lt;caption&gt;"));
         assert!(svg.contains(r#"<text x="20" y="78">A</text>"#));
         assert!(svg.contains(r#"<text x="51" y="78">B</text>"#));

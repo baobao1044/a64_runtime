@@ -4,7 +4,7 @@ use crate::{
     apk, apk_v2_digest,
     classpath::DexSet,
     manifest,
-    portable_dex_vm::{DispatchKind, MethodName, PortableProgram, PortableRun},
+    portable_dex_vm::{DispatchKind, MethodName, PortableError, PortableNestedInputSession, PortableProgram, PortableRun},
     verified_splits,
 };
 
@@ -127,6 +127,28 @@ pub fn render_manifest_text(
         steps: run.steps,
         svg,
     })
+}
+
+/// Opt-in, in-memory-only host component for the same exact owned APK.
+/// The existing signature, byte pin, manifest and linked launcher checks
+/// remain in force. Callers cannot supply a separate guest program or table.
+pub struct VerifiedNestedActivity<'archive> {
+    archive: &'archive [u8],
+    prepared: VerifiedActivity<'archive>,
+}
+
+impl<'archive> VerifiedNestedActivity<'archive> {
+    pub fn prepare(owned_apk: &'archive [u8], expected_sha256: &[u8; 32]) -> Result<Self, String> {
+        let prepared = prepare_verified_activity(owned_apk, expected_sha256)?;
+        Ok(Self { archive: owned_apk, prepared })
+    }
+
+    /// Start an independent nested scene without activating a wire protocol.
+    pub fn start(&self, boot_fuel: u64) -> Result<PortableNestedInputSession<'_>, PortableError> {
+        self.prepared.program.start_verified_nested_input(
+            &self.prepared.class, self.prepared.resources, boot_fuel, self.archive,
+        )
+    }
 }
 
 /// Candidate direct Activity descriptors from the already verified and byte-pinned
