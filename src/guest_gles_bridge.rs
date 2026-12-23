@@ -1745,17 +1745,25 @@ impl InputEventQueue {
         out
     }
 
+    /// Dispatch the next queued event, applying a resize before returning it.
+    ///
+    /// [`GlesError::WindowLocked`] leaves the resize queued and unprocessed.
+    /// Unlock and post the buffer, then retry without enqueuing the resize again.
+    /// Other resize errors consume the event as usual.
     pub fn dispatch_next_to_window(
         &mut self,
         window: &mut ANativeWindow,
     ) -> Result<Option<InputEvent>, GlesError> {
-        let Some(ev) = self.poll() else {
-            return Ok(None);
+        let Some(InputEvent::Resize { width, height, .. }) = self.peek().copied() else {
+            return Ok(self.poll());
         };
-        if let InputEvent::Resize { width, height, .. } = ev {
-            window.resize(width, height)?;
+        match window.resize(width, height) {
+            Err(GlesError::WindowLocked) => Err(GlesError::WindowLocked),
+            resized => {
+                let event = self.poll();
+                resized.map(|_| event)
+            }
         }
-        Ok(Some(ev))
     }
 
     pub fn len(&self) -> usize {
@@ -13162,6 +13170,107 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    const QUEUED_RESIZE: InputEvent = InputEvent::Resize {
+        width: 5,
+        height: 3,
+        timestamp_ns: 10,
+    };
+    const QUEUED_MOVE: InputEvent = InputEvent::Touch {
+        action: TouchAction::Move,
+        pointer_id: 0,
+        x: 2.0,
+        y: 1.0,
+        timestamp_ns: 11,
+    };
+
+    #[test]
+    fn resize_waits_for_post_then_delivers_the_next_frame_at_the_new_size() {
+        const OLD: [u8; 4] = [17, 34, 51, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+
+        let mut window = ANativeWindow::new(4, 4, SurfaceFormat::Rgba8888).unwrap();
+        let mut gl = GuestGlesContext::new();
+        gl.attach_native_window(&window).unwrap();
+        let (buffer, pixels) = window.lock().unwrap();
+        assert_eq!((buffer.width, buffer.height, buffer.stride), (4, 4, 4));
+        assert_eq!(buffer.format, SurfaceFormat::Rgba8888);
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&OLD);
+        }
+        let mut queue = InputEventQueue::new(2).unwrap();
+        queue.push(QUEUED_RESIZE).unwrap();
+        queue.push(QUEUED_MOVE).unwrap();
+
+        let blocked = queue.dispatch_next_to_window(&mut window);
+        let blocked_queue = (queue.peek().copied(), queue.len(), queue.processed_count());
+        let blocked_window = (
+            window.width(),
+            window.height(),
+            window.generation(),
+            window.resize_count(),
+            window.present_count(),
+        );
+        assert_eq!(window.unlock_and_post().unwrap(), 1);
+        let old_frame = window.last_frame().unwrap();
+        assert_eq!(old_frame, OLD.repeat(16));
+
+        let first = queue.dispatch_next_to_window(&mut window).unwrap();
+        let second = queue.dispatch_next_to_window(&mut window).unwrap();
+        let retired = (queue.len(), queue.processed_count(), queue.dropped_count());
+        let invalidated = window.last_frame().is_none();
+        let (w, h) = (window.width(), window.height());
+        let dirty = gl.sync_native_window(&window).unwrap();
+        gl.clear_color(0.0, 0.0, 1.0, 1.0);
+        gl.clear_mask(true, false).unwrap();
+        // One right-edge pixel makes the expected byte offset depend on the row width.
+        gl.scissor(w - 1, 1, 1, 1).unwrap();
+        gl.set_scissor_test(true);
+        gl.clear_color(1.0, 0.0, 0.0, 1.0);
+        gl.clear_mask(true, false).unwrap();
+        let presented = gl.swap_buffers(&mut window).unwrap();
+        let next = window.last_frame().unwrap();
+
+        assert_eq!(blocked, Err(GlesError::WindowLocked));
+        assert_eq!(blocked_queue, (Some(QUEUED_RESIZE), 2, 0));
+        assert_eq!(blocked_window, (4, 4, 1, 0, 0));
+        assert_eq!((first, second), (Some(QUEUED_RESIZE), Some(QUEUED_MOVE)));
+        assert_eq!(retired, (0, 2, 0));
+        assert_eq!((w, h), (5, 3));
+        assert_eq!((window.generation(), window.resize_count()), (2, 1));
+        assert!(invalidated && dirty);
+        assert_eq!(gl.surface_dimensions(), Some((5, 3)));
+        assert_eq!(presented, 2);
+        let mut expected = BLUE.repeat(15);
+        expected[36..40].copy_from_slice(&RED);
+        assert_eq!(next, expected);
+    }
+
+    #[test]
+    fn destroyed_surface_consumes_resize_and_existing_drop_counter_is_unchanged() {
+        let mut window = ANativeWindow::new(4, 4, SurfaceFormat::Rgba8888).unwrap();
+        assert_eq!(window.release().unwrap(), 0);
+        let mut queue = InputEventQueue::new(2).unwrap();
+        queue.push(QUEUED_RESIZE).unwrap();
+        queue.push(QUEUED_MOVE).unwrap();
+        assert_eq!(queue.push(QUEUED_MOVE), Err(GlesError::InputQueueFull));
+        assert_eq!(queue.dropped_count(), 1);
+        assert_eq!(
+            queue.dispatch_next_to_window(&mut window),
+            Err(GlesError::InvalidWindowState("destroyed"))
+        );
+        assert_eq!(queue.peek(), Some(&QUEUED_MOVE));
+        assert_eq!(queue.processed_count(), 1);
+        assert_eq!(queue.dispatch_next_to_window(&mut window), Ok(Some(QUEUED_MOVE)));
+        assert_eq!(queue.dispatch_next_to_window(&mut window), Ok(None));
+        assert_eq!((queue.processed_count(), queue.dropped_count()), (2, 1));
+        assert_eq!(
+            (window.width(), window.height(), window.resize_count()),
+            (4, 4, 0)
+        );
+        assert_eq!(window.present_count(), 0);
+    }
 
     #[test]
     fn clear_draw_solid_textured_and_guest_readback() {
