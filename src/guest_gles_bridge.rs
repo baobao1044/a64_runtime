@@ -7659,7 +7659,19 @@ impl GuestGlesContext {
                 width,
                 height,
             } => {
-                self.read_pixels_rgba8(mem, *dst_addr, *width, *height)?;
+                // Only the modeled software command selects the READ binding.
+                // ANGLE retains the existing direct capture path and validation.
+                if self.angle.is_some() {
+                    self.read_pixels_rgba8(mem, *dst_addr, *width, *height)?;
+                } else {
+                    self.read_pixels_rgba8_from_binding(
+                        self.bound_read_framebuffer,
+                        mem,
+                        *dst_addr,
+                        *width,
+                        *height,
+                    )?;
+                }
                 Ok(GlesCommandResult::Unit)
             }
             GlesCommand::BindBufferBase {
@@ -8660,11 +8672,22 @@ impl GuestGlesContext {
         width: u32,
         height: u32,
     ) -> Result<(), GlesError> {
-        let (target_w, target_h) = self.active_target_dimensions()?;
+        self.read_pixels_rgba8_from_binding(self.bound_framebuffer, mem, dst_addr, width, height)
+    }
+
+    fn read_pixels_rgba8_from_binding(
+        &self,
+        framebuffer: Option<u32>,
+        mem: &mut GuestMemory,
+        dst_addr: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GlesError> {
+        let (target_w, target_h) = self.framebuffer_dims(framebuffer)?;
         if width != target_w || height != target_h {
             return Err(GlesError::InvalidDimensions { width, height });
         }
-        if let Some(fbo_id) = self.bound_framebuffer {
+        if let Some(fbo_id) = framebuffer {
             let fbo = self
                 .framebuffers
                 .get(&fbo_id)
@@ -8680,7 +8703,7 @@ impl GuestGlesContext {
             mem.write(dst_addr, &gpu_pixels)?;
             return Ok(());
         }
-        if let Some(fbo_id) = self.bound_framebuffer {
+        if let Some(fbo_id) = framebuffer {
             let fbo = self
                 .framebuffers
                 .get(&fbo_id)
@@ -13206,6 +13229,114 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    const READBACK_TEST_ADDR: u64 = 0x3_0000;
+    const READBACK_TEST_SENTINEL: [u8; 64] = [0xa5; 64];
+
+    fn create_split_readback_targets(
+        draw: (u32, u32),
+        read: (u32, u32),
+        source: &[u8],
+    ) -> (GuestGlesContext, GuestMemory, u32) {
+        let mut gl = GuestGlesContext::new();
+        assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+        gl.create_surface(draw.0, draw.1).unwrap();
+        gl.clear_color(0.0, 0.0, 1.0, 1.0);
+        gl.clear().unwrap();
+
+        let mut mem = GuestMemory::new();
+        mem.map(0x1_0000, source.len(), Perms::READ, source).unwrap();
+        mem.map(
+            READBACK_TEST_ADDR,
+            READBACK_TEST_SENTINEL.len(),
+            Perms::READ_WRITE,
+            &READBACK_TEST_SENTINEL,
+        ).unwrap();
+        let texture = gl.upload_texture_rgba8(&mem, 0x1_0000, read.0, read.1).unwrap();
+        let fbo = gl.create_framebuffer().unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.framebuffer_texture_2d(Some(texture)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo)).unwrap();
+        (gl, mem, fbo)
+    }
+
+    #[test]
+    fn software_typed_read_pixels_uses_read_binding_when_sizes_match() {
+        // Distinct texels distinguish the offscreen target and preserve its row order.
+        let source = [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            255, 255, 0, 255, 12, 34, 56, 128,
+        ];
+        let default = [0, 0, 255, 255].repeat(4);
+        let (mut gl, mut mem, fbo) = create_split_readback_targets((2, 2), (2, 2), &source);
+        for (draw, read, host_pixels, typed_pixels) in [
+            (None, Some(fbo), default.as_slice(), source.as_slice()),
+            (Some(fbo), None, source.as_slice(), default.as_slice()),
+            (Some(fbo), Some(fbo), source.as_slice(), source.as_slice()),
+            (None, None, default.as_slice(), default.as_slice()),
+        ] {
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, draw).unwrap();
+            gl.bind_framebuffer_target(FramebufferTarget::Read, read).unwrap();
+            let mut out = [0; 16];
+            gl.read_pixels_rgba8(&mut mem, READBACK_TEST_ADDR, 2, 2).unwrap();
+            mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
+            assert_eq!(out, host_pixels);
+
+            let result = gl.dispatch_command(
+                &mut mem,
+                &GlesCommand::ReadPixelsRgba8 { dst_addr: READBACK_TEST_ADDR, width: 2, height: 2 },
+            );
+            assert!(matches!(result, Ok(GlesCommandResult::Unit)));
+            mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
+            assert_eq!(out, typed_pixels);
+            assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (draw, read));
+        }
+    }
+
+    #[test]
+    fn software_typed_read_pixels_validates_read_dimensions_before_writing() {
+        let source = [
+            1, 2, 3, 255, 11, 12, 13, 255,
+            21, 22, 23, 255, 31, 32, 33, 255,
+            41, 42, 43, 255, 51, 52, 53, 128,
+        ];
+        let (mut gl, mut mem, fbo) = create_split_readback_targets((4, 2), (2, 3), &source);
+        let dst = READBACK_TEST_ADDR + 4;
+        let mut out = [0; 64];
+        let mut read = |gl: &mut GuestGlesContext, width, height| {
+            mem.write(READBACK_TEST_ADDR, &READBACK_TEST_SENTINEL).unwrap();
+            let result = gl.dispatch_command(
+                &mut mem,
+                &GlesCommand::ReadPixelsRgba8 { dst_addr: dst, width, height },
+            );
+            mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
+            (result, out)
+        };
+        let (rejected, raw) = read(&mut gl, 4, 2);
+        assert!(
+            matches!(rejected, Err(GlesError::InvalidDimensions { width: 4, height: 2 }))
+                && raw == READBACK_TEST_SENTINEL,
+            "request using DRAW dimensions returned {rejected:?}, guard unchanged: {}",
+            raw == READBACK_TEST_SENTINEL,
+        );
+        let (accepted, raw) = read(&mut gl, 2, 3);
+        assert!(matches!(accepted, Ok(GlesCommandResult::Unit)));
+        let mut expected = READBACK_TEST_SENTINEL;
+        expected[4..4 + source.len()].copy_from_slice(&source);
+        assert_eq!(raw, expected);
+        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(fbo)));
+
+        let incomplete = gl.create_framebuffer().unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(incomplete)).unwrap();
+        let (rejected, raw) = read(&mut gl, 2, 3);
+        assert!(matches!(
+            rejected,
+            Err(GlesError::FramebufferIncomplete(FramebufferStatus::IncompleteMissingAttachment))
+        ));
+        assert_eq!(raw, READBACK_TEST_SENTINEL);
+        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(incomplete)));
+    }
 
     fn read_blit_pixels(
         gl: &GuestGlesContext,
