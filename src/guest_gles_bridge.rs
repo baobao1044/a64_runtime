@@ -3606,6 +3606,14 @@ impl GuestGlesContext {
         )?;
         tmp.map(0x3_0000, rgba.len(), crate::guest_mem::Perms::READ, rgba)?;
 
+        // Own just the software quad's slots for this draw. In particular, its
+        // pointers must not inherit an instancing divisor from the caller.
+        let software_attribs = self.angle.is_none().then(|| {
+            [0, 1].map(|slot| {
+                (self.attribs[slot].take(), self.attrib_int_types[slot].take())
+            })
+        });
+
         let mut res = (|| -> Result<(), GlesError> {
             self.bind_framebuffer(None)?;
             self.viewport(0, 0, surf_w, surf_h)?;
@@ -3675,6 +3683,14 @@ impl GuestGlesContext {
             let _ = self.delete_shader(fs_id);
             inner
         })();
+
+        // Restore after the temporary buffer deletion, which clears its slots.
+        if let Some(attribs) = software_attribs {
+            for (slot, (attrib, int_type)) in attribs.into_iter().enumerate() {
+                self.attribs[slot] = attrib;
+                self.attrib_int_types[slot] = int_type;
+            }
+        }
 
         // Restore caller state best-effort.
         let _ = self.bind_framebuffer(prev_fbo);
@@ -13170,6 +13186,103 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    fn read_square_software_pixels(gl: &GuestGlesContext, mem: &mut GuestMemory, side: u32) -> Vec<u8> {
+        let mut pixels = vec![0; (side * side * 4) as usize];
+        gl.read_pixels_rgba8(mem, 0x3_0000, side, side).unwrap();
+        mem.read(0x3_0000, &mut pixels).unwrap();
+        pixels
+    }
+
+    #[test]
+    fn software_rgba8_frame_preserves_subsequent_triangle_draw() {
+        const SIDE: u32 = 16;
+        let vs = b"#version 300 es\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position=vec4(pos,0.0,1.0); }\n";
+        let fs = b"#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nout vec4 o;\nvoid main(){ o=u_color; }\n";
+        let vertices: Vec<_> = [-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        // Bottom-up pixel centers exactly on the diagonal belong to the background.
+        let triangle = |background| {
+            (0..SIDE * SIDE)
+                .flat_map(|i| if i % SIDE + i / SIDE < SIDE - 1 { red } else { background })
+                .collect::<Vec<_>>()
+        };
+        let fully_green = green.repeat((SIDE * SIDE) as usize);
+        for overlay in [false, true] {
+            let mut mem = GuestMemory::new();
+            mem.map(0x1_0000, vs.len(), Perms::READ, vs).unwrap();
+            mem.map(0x1_1000, fs.len(), Perms::READ, fs).unwrap();
+            mem.map(0x2_0000, vertices.len(), Perms::READ, &vertices).unwrap();
+            mem.map(0x3_0000, fully_green.len(), Perms::READ_WRITE, &[]).unwrap();
+            let mut gl = GuestGlesContext::new();
+            assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+            gl.create_surface(SIDE, SIDE).unwrap();
+            let vertex = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len()).unwrap();
+            let fragment = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len()).unwrap();
+            let program = gl.create_program(vertex, fragment).unwrap();
+            gl.use_program(program).unwrap();
+            gl.set_uniform_4f("u_color", [1.0, 0.0, 0.0, 1.0]).unwrap();
+            let buffer = gl.upload_buffer(&mem, 0x2_0000, vertices.len(), 8).unwrap();
+            gl.bind_buffer(buffer).unwrap();
+            gl.vertex_attrib_pointer(0, 2, 8, 0).unwrap();
+            gl.enable_vertex_attrib_array(0, true).unwrap();
+            gl.clear_color(0.0, 0.0, 1.0, 1.0);
+            gl.clear().unwrap();
+            gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
+            assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), triangle(blue));
+
+            if overlay {
+                gl.render_rgba8_frame(&fully_green, SIDE, SIDE).unwrap();
+            } else {
+                gl.clear_color(0.0, 1.0, 0.0, 1.0);
+                gl.clear().unwrap();
+            }
+            assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), fully_green);
+            gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
+            let pixels = read_square_software_pixels(&gl, &mut mem, SIDE);
+            assert_eq!(&pixels[4 * (SIDE as usize + 1)..][..4], &red);
+            assert_eq!(&pixels[4 * (14 * SIDE as usize + 14)..][..4], &green);
+            assert_eq!(pixels, triangle(green));
+        }
+    }
+
+    #[test]
+    fn software_rgba8_frame_preserves_captured_layout_and_ignores_caller_divisors() {
+        const SIDE: u32 = 8;
+        let mut mem = GuestMemory::new();
+        let storage = [0u8; 48];
+        mem.map(0x2_0000, storage.len(), Perms::READ, &storage).unwrap();
+        mem.map(0x3_0000, (SIDE * SIDE * 4) as usize, Perms::READ_WRITE, &[]).unwrap();
+        let mut gl = GuestGlesContext::new();
+        gl.create_surface(SIDE, SIDE).unwrap();
+
+        let pos = gl.upload_buffer(&mem, 0x2_0000, storage.len(), 16).unwrap();
+        gl.bind_buffer(pos).unwrap();
+        gl.vertex_attrib_pointer(0, 3, 16, 4).unwrap();
+        gl.enable_vertex_attrib_array(0, true).unwrap();
+        gl.vertex_attrib_divisor(0, 2).unwrap();
+        let uv = gl.upload_buffer(&mem, 0x2_0000, storage.len(), 16).unwrap();
+        gl.bind_buffer(uv).unwrap();
+        gl.vertex_attrib_i_pointer(1, 2, IntAttribType::UnsignedInt, 16, 8).unwrap();
+        gl.vertex_attrib_divisor(1, 3).unwrap();
+        gl.vertex_attrib_pointer(7, 4, 16, 0).unwrap();
+        gl.enable_vertex_attrib_array(7, true).unwrap();
+        let before = (gl.attribs, gl.attrib_int_types, gl.bound_buffer);
+
+        // Unequal halves prove the helper reads varying UVs rather than a single instance value.
+        let green = [0, 255, 0, 255].repeat((SIDE * SIDE / 2) as usize);
+        let blue = [0, 0, 255, 255].repeat((SIDE * SIDE / 2) as usize);
+        let input = [green.as_slice(), blue.as_slice()].concat();
+        let bottom_up = [blue.as_slice(), green.as_slice()].concat();
+        gl.render_rgba8_frame(&input, SIDE, SIDE).unwrap();
+        assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), bottom_up);
+        assert_eq!((gl.attribs, gl.attrib_int_types, gl.bound_buffer), before);
+    }
 
     const QUEUED_RESIZE: InputEvent = InputEvent::Resize {
         width: 5,
