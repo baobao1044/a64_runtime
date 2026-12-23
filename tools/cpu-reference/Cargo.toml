@@ -25,3 +25,7 @@ path = "tests/stereo_lane_roundtrip.rs"
 [[test]]
 name = "signed_byte_threshold"
 path = "tests/signed_byte_threshold.rs"
+
+[[test]]
+name = "signed_pcm_widening"
+path = "tests/signed_pcm_widening.rs"

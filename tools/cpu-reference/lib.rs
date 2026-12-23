@@ -1,4 +1,4 @@
-//! Standalone library target for two fixed Linux x86-64 reference tests.
+//! Standalone library target for fixed Linux x86-64 reference tests.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("the standalone CPU-reference tests are supported on Linux x86-64 only");
