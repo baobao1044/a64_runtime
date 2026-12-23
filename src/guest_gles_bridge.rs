@@ -4100,9 +4100,19 @@ impl GuestGlesContext {
                 f32::from(src_px[off + 3]),
             ]
         };
-        for dy in dst_y0..dst_y1 {
+        // Clip destination writes, keeping source sampling relative to the original rectangle.
+        let (copy_x0, copy_y0, copy_x1, copy_y1) = match self.scissor.filter(|_| self.scissor_enabled) {
+            Some(scissor) => (
+                dst_x0.max(scissor.x),
+                dst_y0.max(scissor.y),
+                dst_x1.min(scissor.x + scissor.width),
+                dst_y1.min(scissor.y + scissor.height),
+            ),
+            None => (dst_x0, dst_y0, dst_x1, dst_y1),
+        };
+        for dy in copy_y0..copy_y1 {
             let sy_f = src_y0 as f32 + ((dy - dst_y0) as f32 + 0.5) / dst_rect_h * src_rect_h;
-            for dx in dst_x0..dst_x1 {
+            for dx in copy_x0..copy_x1 {
                 let sx_f = src_x0 as f32 + ((dx - dst_x0) as f32 + 0.5) / dst_rect_w * src_rect_w;
                 let dst_off = ((dy as usize) * (dst_surf.width as usize) + (dx as usize)) * 4;
                 match filter {
@@ -13196,6 +13206,115 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    fn read_blit_pixels(
+        gl: &GuestGlesContext,
+        mem: &mut GuestMemory,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        gl.read_pixels_rgba8(mem, 0x3_0000, width, height).unwrap();
+        mem.read(0x3_0000, &mut pixels).unwrap();
+        pixels
+    }
+
+    fn setup_blit_source(
+        source: &[u8],
+        width: u32,
+        height: u32,
+    ) -> (GuestGlesContext, GuestMemory, u32) {
+        let mut gl = GuestGlesContext::new();
+        assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+        gl.create_surface(7, 4).unwrap();
+        let mut mem = GuestMemory::new();
+        mem.map(0x1_0000, source.len(), Perms::READ, source).unwrap();
+        mem.map(0x3_0000, 7 * 4 * 4, Perms::READ_WRITE, &[]).unwrap();
+        let tex = gl.upload_texture_rgba8(&mem, 0x1_0000, width, height).unwrap();
+        let fbo = gl.create_framebuffer().unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.framebuffer_texture_2d(Some(tex)).unwrap();
+        assert_eq!(read_blit_pixels(&gl, &mut mem, width, height), source);
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo)).unwrap();
+        gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        (gl, mem, fbo)
+    }
+
+    #[test]
+    fn scaled_nearest_blit_honors_scissor_and_keeps_original_coordinates() {
+        let labels_to_rgba = |labels: &[u8]| {
+            labels
+                .iter()
+                .flat_map(|&label| {
+                    let v = if label == b'#' { 0 } else { label - b'A' + 1 };
+                    [v, v, v, 255]
+                })
+                .collect::<Vec<_>>()
+        };
+        let source = labels_to_rgba(b"ABCDEF");
+        let (mut gl, mut mem, fbo) = setup_blit_source(&source, 3, 2);
+        let black = [0, 0, 0, 255].repeat(28);
+        // Whole bottom-up destination, with # standing for an untouched pixel.
+        for ((x, y, width, height), enabled, expected) in [
+            ((2, 1, 2, 2), false, b"#AABBCC#AABBCC#DDEEFF#DDEEFF"),
+            ((2, 1, 2, 2), true, b"#########AB#####DE##########"),
+            ((0, 0, 1, 4), true, b"############################"),
+        ] {
+            gl.set_scissor_test(false);
+            gl.clear().unwrap();
+            assert_eq!(read_blit_pixels(&gl, &mut mem, 7, 4), black);
+            gl.scissor(x, y, width, height).unwrap();
+            gl.set_scissor_test(enabled);
+            let result = gl.dispatch_command(
+                &mut mem,
+                &GlesCommand::BlitFramebuffer {
+                    src_x0: 0,
+                    src_y0: 0,
+                    src_x1: 3,
+                    src_y1: 2,
+                    dst_x0: 1,
+                    dst_y0: 0,
+                    dst_x1: 7,
+                    dst_y1: 4,
+                    filter: TextureFilter::Nearest,
+                },
+            );
+            assert!(matches!(result, Ok(GlesCommandResult::Unit)));
+            assert_eq!(read_blit_pixels(&gl, &mut mem, 7, 4), labels_to_rgba(expected));
+        }
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        assert_eq!(read_blit_pixels(&gl, &mut mem, 3, 2), source);
+    }
+
+    #[test]
+    fn scaled_linear_blit_honors_scissor_without_remapping_source() {
+        let source = [
+            0, 0, 40, 80, 100, 0, 40, 160,
+            0, 120, 40, 80, 100, 120, 40, 160,
+        ];
+        let (mut gl, mut mem, fbo) = setup_blit_source(&source, 2, 2);
+        gl.clear().unwrap();
+        gl.scissor(2, 1, 2, 2).unwrap();
+        gl.set_scissor_test(true);
+        gl.blit_framebuffer(0, 0, 2, 2, 1, 0, 5, 4, TextureFilter::Linear).unwrap();
+
+        // The inner 2×2 centers reach 1/4 and 3/4 between source centers.
+        // These are the original 4×4 transform's weights, not a clipped re-map.
+        let mut expected = [0, 0, 0, 255].repeat(28);
+        for (x, y, pixel) in [
+            (2, 1, [25, 30, 40, 100]),
+            (3, 1, [75, 30, 40, 140]),
+            (2, 2, [25, 90, 40, 100]),
+            (3, 2, [75, 90, 40, 140]),
+        ] {
+            let offset = 4 * (y * 7 + x);
+            expected[offset..offset + 4].copy_from_slice(&pixel);
+        }
+        assert_eq!(read_blit_pixels(&gl, &mut mem, 7, 4), expected);
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        assert_eq!(read_blit_pixels(&gl, &mut mem, 2, 2), source);
+    }
 
     #[test]
     fn stroke_rect_and_ui_box_composite_each_outline_pixel_once() {
