@@ -35,6 +35,28 @@ class TailTest(unittest.TestCase):
         self.assertEqual(self.tail.poll(), Update("fresh\n", reset=True))
         self.assertEqual(self.path.read_bytes(), b"fresh\n")
 
+    def test_initial_tail_skips_only_the_split_crlf_separator(self):
+        # The bounded first window has room for the trailing LF but not its CR.
+        capacity = MAX_READ - CHECK_BYTES - 1
+        prefix = b"older\r\n" * CHECK_BYTES + b"last hidden line\r"
+        for blank in (b"", b"\r\n"):
+            with self.subTest(real_blank=bool(blank)):
+                row, ending = b"recent\r\n", b"last\r\n"
+                whole, short = divmod(capacity - 1 - len(blank) - len(ending), len(row))
+                suffix = blank + row * whole + b" " * short + ending
+                self.path.write_bytes(prefix + b"\n" + suffix)
+                tail = LogTail(self.path)
+                expected = suffix.decode("ascii").replace("\r\n", "\n")
+                self.assertEqual(tail.poll(), Update(expected, reset=True))
+
+                with self.path.open("ab") as fp:
+                    fp.write(b"appended\r")
+                self.assertEqual(tail.poll(), Update("appended"))
+                with self.path.open("ab") as fp:
+                    fp.write(b"\n\r\nnext\r\n")
+                self.assertEqual(tail.poll(), Update("\n\nnext\n"))
+                self.assertEqual(tail.poll(), Update())
+
     def test_large_append_has_per_tick_bound_and_catches_up(self):
         self.path.write_bytes(b"header\n")
         self.tail.poll()
