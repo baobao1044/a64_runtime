@@ -9019,7 +9019,9 @@ pub struct UiBox {
     pub text_rgba: [u8; 4],
 }
 
-/// Clear `rgba` to `clear_rgba` and render each clipped `UiBox` with 1px border and 5x7 label.
+/// Replace the complete pixels within `width × height` with `clear_rgba`, then render
+/// each clipped `UiBox` with a 1px border and 5x7 label. Bytes outside the frame or in
+/// an incomplete pixel are left unchanged.
 pub fn render_ui_boxes_rgba8(
     rgba: &mut [u8],
     width: u32,
@@ -9030,7 +9032,11 @@ pub fn render_ui_boxes_rgba8(
     if width == 0 || height == 0 {
         return;
     }
-    fill_rect_rgba8(rgba, width, height, 0, 0, width, height, clear_rgba);
+    // Clearing replaces pixels; box layers below still alpha-blend.
+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(usize::MAX);
+    for pixel in rgba.chunks_exact_mut(4).take(pixels) {
+        pixel.copy_from_slice(&clear_rgba);
+    }
     for b in boxes {
         if b.w <= 0 || b.h <= 0 {
             continue;
@@ -13186,6 +13192,72 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    #[test]
+    fn ui_boxes_clear_replaces_reused_and_fresh_pixels() {
+        const W: u32 = 4;
+        const H: u32 = 3;
+        const ACTIVE: usize = (W * H * 4) as usize;
+        let tail = [0xa5, 0x5a, 0xc3, 0x8d, 0x11];
+        let mut blank = [0; ACTIVE + 5];
+        blank[ACTIVE..].copy_from_slice(&tail);
+        let box_color = [190, 30, 40, 255];
+        let chip = UiBox {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+            bg_rgba: box_color,
+            border_rgba: box_color,
+            label: String::new(),
+            text_rgba: [255; 4],
+        };
+
+        let first_frames = [[12, 34, 56, 255], [61, 71, 81, 255]].map(|background| {
+            let mut frame = blank;
+            render_ui_boxes_rgba8(&mut frame, W, H, background, std::slice::from_ref(&chip));
+            assert_eq!(&frame[..4], &background);
+            assert_eq!(&frame[20..24], &box_color);
+            assert_eq!(&frame[ACTIVE..], &tail);
+            frame
+        });
+
+        for clear in [
+            [0, 0, 0, 0],
+            [10, 20, 30, 128],
+            [7, 11, 13, 0],
+            [240, 123, 5, 255],
+        ] {
+            let mut fresh = blank;
+            render_ui_boxes_rgba8(&mut fresh, W, H, clear, &[]);
+            assert!(fresh[..ACTIVE].chunks_exact(4).all(|pixel| pixel == &clear));
+            assert_eq!(&fresh[ACTIVE..], &tail);
+
+            for mut reused in first_frames {
+                for _ in 0..2 {
+                    render_ui_boxes_rgba8(&mut reused, W, H, clear, &[]);
+                    assert_eq!(reused, fresh, "clear {clear:?} kept previous-frame bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_boxes_clear_respects_short_storage_and_layer_blending() {
+        let mut short = [0xa5; 10];
+        let clear = [10, 20, 30, 128];
+        render_ui_boxes_rgba8(&mut short, 2, 2, clear, &[]);
+        assert_eq!(short, [10, 20, 30, 128, 10, 20, 30, 128, 0xa5, 0xa5]);
+        let before_zero_size = short;
+        for (width, height) in [(0, 2), (2, 0)] {
+            render_ui_boxes_rgba8(&mut short, width, height, [0; 4], &[]);
+            assert_eq!(short, before_zero_size);
+        }
+
+        let mut pixel = [255, 0, 0, 255];
+        fill_rect_rgba8(&mut pixel, 1, 1, 0, 0, 1, 1, [0, 255, 0, 128]);
+        assert_eq!(pixel, [127, 128, 0, 255]);
+    }
 
     fn read_square_software_pixels(gl: &GuestGlesContext, mem: &mut GuestMemory, side: u32) -> Vec<u8> {
         let mut pixels = vec![0; (side * side * 4) as usize];
