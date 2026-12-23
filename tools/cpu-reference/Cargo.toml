@@ -1,0 +1,27 @@
+[package]
+name = "a64_cpu_reference_checks"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[workspace]
+resolver = "3"
+
+[lib]
+name = "a64_cpu_reference_checks"
+path = "lib.rs"
+test = false
+doctest = false
+
+[[test]]
+name = "stereo_lane_roundtrip"
+path = "tests/stereo_lane_roundtrip.rs"
+
+[[test]]
+name = "signed_byte_threshold"
+path = "tests/signed_byte_threshold.rs"
