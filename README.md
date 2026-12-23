@@ -132,6 +132,13 @@ they are not part of this owned-fixture baseline.
 
 ---
 
+## Offline Checks (Linux x86-64)
+
+- [CPU reference checks](tools/cpu-reference/README.md): fixed AArch64 instruction cases.
+- [Software-renderer checks](tools/software-renderer/README.md): headless drawing, blits, and readback.
+
+Use a preinstalled Rust 1.100.1 toolchain. These checks need no APKs or full runtime build and do not test Windows, ANGLE, or Android devices.
+
 ## Documentation
 
 - [`docs/README.md`](docs/README.md) — Documentation index
