@@ -8864,6 +8864,7 @@ pub fn fill_rect_rgba8(
 }
 
 /// Draw a clipped rectangle outline in a top-down RGBA8 UI buffer (`y=0` at top).
+/// Composite the outline once per covered pixel, including corners.
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_rect_rgba8(
     buf: &mut [u8],
@@ -8879,29 +8880,32 @@ pub fn stroke_rect_rgba8(
     if w == 0 || h == 0 || thickness == 0 {
         return;
     }
-    let t = thickness.min(w).min(h);
-    fill_rect_rgba8(buf, width, height, x, y, w, t, rgba);
-    fill_rect_rgba8(
-        buf,
-        width,
-        height,
-        x,
-        y.saturating_add(h.saturating_sub(t) as i32),
-        w,
-        t,
-        rgba,
-    );
-    fill_rect_rgba8(buf, width, height, x, y, t, h, rgba);
-    fill_rect_rgba8(
-        buf,
-        width,
-        height,
-        x.saturating_add(w.saturating_sub(t) as i32),
-        y,
-        t,
-        h,
-        rgba,
-    );
+    let t = i64::from(thickness.min(w).min(h));
+    let left = i64::from(x);
+    let top = i64::from(y);
+    let right = left + i64::from(w);
+    let bottom = top + i64::from(h);
+    let x0 = left.max(0);
+    let y0 = top.max(0);
+    let x1 = right.min(i64::from(width));
+    let y1 = bottom.min(i64::from(height));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    // Side spans meet but do not overlap when the outline fills a row.
+    let left_end = (left + t).clamp(x0, x1);
+    let right_start = (right - t).clamp(left_end, x1);
+    for py in y0..y1 {
+        let (first_end, second_start) = if py < top + t || py >= bottom - t {
+            (x1, x1)
+        } else {
+            (left_end, right_start)
+        };
+        for px in (x0..first_end).chain(second_start..x1) {
+            blend_pixel_rgba8(buf, width, px, py, rgba);
+        }
+    }
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -13192,6 +13196,105 @@ pub use angle_host::AngleBackend;
 mod tests {
     use super::*;
     use crate::guest_mem::{Access, Perms};
+
+    #[test]
+    fn stroke_rect_and_ui_box_composite_each_outline_pixel_once() {
+        let coverage = [
+            *b"......", *b".####.", *b".#..#.", *b".####.", *b"......",
+        ];
+        let background = [0, 0, 0, 255];
+        for alpha in [0, 255, 128] {
+            let border = [255, 255, 255, alpha];
+            let expected: Vec<_> = coverage
+                .iter()
+                .flatten()
+                .flat_map(|&cell| {
+                    if cell == b'#' {
+                        [alpha, alpha, alpha, 255]
+                    } else {
+                        background
+                    }
+                })
+                .collect();
+
+            let mut direct = background.repeat(30);
+            stroke_rect_rgba8(&mut direct, 6, 5, 1, 1, 4, 3, 1, border);
+            let mut boxed = vec![0; 120];
+            let view = UiBox {
+                x: 1,
+                y: 1,
+                w: 4,
+                h: 3,
+                bg_rgba: background,
+                border_rgba: border,
+                label: String::new(),
+                text_rgba: background,
+            };
+            render_ui_boxes_rgba8(&mut boxed, 6, 5, background, &[view]);
+            assert_eq!(direct, boxed, "outline differs across APIs, alpha={alpha}");
+            for (i, (actual, expected)) in direct
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(4))
+                .enumerate()
+            {
+                assert_eq!(actual, expected, "alpha={alpha}, pixel ({}, {})", i % 6, i / 6);
+            }
+        }
+    }
+
+    #[test]
+    fn stroke_rect_clips_and_covers_thick_and_single_pixel_outlines_once() {
+        let empty = [*b"......"; 5];
+        let cases = [
+            (
+                (2, 3, 1, 1, 1),
+                [*b"......", *b"......", *b"......", *b"..#...", *b"......"],
+            ),
+            (
+                (1, 1, 4, 3, 2),
+                [*b"......", *b".####.", *b".####.", *b".####.", *b"......"],
+            ),
+            (
+                (2, 0, 3, 5, 2),
+                [*b"..###.", *b"..###.", *b"..###.", *b"..###.", *b"..###."],
+            ),
+            (
+                (-1, -1, 4, 4, 1),
+                [*b"..#...", *b"..#...", *b"###...", *b"......", *b"......"],
+            ),
+            (
+                (-1, 3, 4, 4, 1),
+                [*b"......", *b"......", *b"......", *b"###...", *b"..#..."],
+            ),
+            ((-9, 0, 4, 3, 1), empty),
+            ((1, 1, 4, 3, 0), empty),
+        ];
+        // Over transparent black, the existing blend yields 128 for all four
+        // channels. Opaque coverage and untouched trailing bytes are controls.
+        let tail = [0xa5, 0x7b, 0x39];
+        for ((x, y, w, h, thickness), coverage) in cases {
+            for alpha in [255, 128] {
+                let mut actual = vec![0; 120];
+                actual.extend_from_slice(&tail);
+                stroke_rect_rgba8(
+                    &mut actual, 6, 5, x, y, w, h, thickness, [255, 255, 255, alpha],
+                );
+                for (i, (pixel, &cell)) in actual[..120]
+                    .chunks_exact(4)
+                    .zip(coverage.iter().flatten())
+                    .enumerate()
+                {
+                    let expected = if cell == b'#' { [alpha; 4] } else { [0; 4] };
+                    assert_eq!(
+                        pixel, expected,
+                        "rect=({x}, {y}, {w}, {h}), thickness={thickness}, alpha={alpha}, pixel=({}, {})",
+                        i % 6, i / 6
+                    );
+                }
+                assert_eq!(&actual[120..], &tail);
+            }
+        }
+    }
 
     #[test]
     fn ui_boxes_clear_replaces_reused_and_fresh_pixels() {
