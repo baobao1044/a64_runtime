@@ -7,6 +7,8 @@ Clean-room Rust (`edition = "2024"`, **0 external crates**) runtime experiment f
 >
 > **WIP note:** Working tree contains unverified **Wave 18** edits (`tests/stage2b_native_bionic.rs`, `src/guest_gles_bridge.rs`, `src/main.rs`, `tests/stage4_gles_angle.rs`, `src/guest_dbt.rs`, `tests/stage2b_dbt_isa.rs`) that were paused before running the Wave 18 release gate.
 
+**Wave 73 CI evidence.** On hosted Windows and Linux x64, the [Wave 73 run](https://github.com/baobao1044/a64_runtime/actions/runs/51029772911) passed the project's ARM64 math-to-pixel fixture, software GLES regression, and release-mode library tests. A [separate Windows run](https://github.com/baobao1044/a64_runtime/actions/runs/51033938468/job/157564782118) pinned [the same runtime revision](https://github.com/baobao1044/a64_runtime/commit/3b6b24817a955250041a21715e68508b8876d1dc) and verified overlapping Settings sessions and Vietnamese text in hidden Tk widgets. Neither run tested a visible Windows desktop, a personal PC, or an Android device.
+
 ---
 
 ## Core Capabilities
