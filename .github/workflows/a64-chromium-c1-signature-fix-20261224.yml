@@ -1,0 +1,417 @@
+name: Chromium C1 ContentShell static signature and manifest (version stream fix)
+
+on:
+  push:
+    branches:
+      - dot/chrome-c1-signature-fix-20261224
+    paths:
+      - .github/workflows/a64-chromium-c1-signature-fix-20261224.yml
+
+permissions: {}
+
+jobs:
+  content-shell-static:
+    if: ${{ github.repository == 'baobao1044/a64_runtime' && github.ref == 'refs/heads/dot/chrome-c1-signature-fix-20261224' && github.event_name == 'push' && github.run_attempt == '1' && github.event.before == '068765c1b2d32ceaf79745c6cf5cea16f4351a56' && github.event.forced == false && github.event.deleted == false }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Verify exact ContentShell input with preinstalled official tools
+        shell: python
+        run: |
+          import base64
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import stat
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+          import zipfile
+          import zlib
+          REF = "refs/heads/dot/chrome-c1-signature-fix-20261224"
+          SOURCE = "55021596d79ce69b12f9a5001f412ad14ba3fdb0"
+          GEN = "1798140033699255"
+          URL = "https://storage.googleapis.com/storage/v1/b/chromium-browser-snapshots/o/Android_Arm64%2F1782129%2Fchrome-android.zip?generation=1798140033699255&alt=media"
+          ARCHIVE_BYTES = 450437373
+          ARCHIVE_MD5 = "U3/MvtBuAncr1XK68/jW0g=="
+          ARCHIVE_SHA = "fb9e922536593bae7cc683942e8dae8fba9add22fa3040f8fb512890b5882040"
+          APK_SHA = "7a49eb88c469a8ca64da223f14bff97ff46befb217ef93299332d656b253a444"
+          MEMBER = "chrome-android/apks/ContentShell.apk"
+          OUTER = {
+              MEMBER: (265674259, 117588629, 0x977d9982),
+              "chrome-android/apks/ChromePublic.apk": (396891679, 170629717, 0xc9497b65),
+              "chrome-android/apks/SystemWebView.apk": (324103535, 162218403, 0xc81b5bd6),
+          }
+          DEX = {"classes.dex":11067128, "classes2.dex":9404572,
+                 "classes3.dex":9771844, "classes4.dex":5544956}
+          LIBS = {
+              "lib/arm64-v8a/libchrome_crashpad_handler.so":1782304,
+              "lib/arm64-v8a/libcontent_shell_content_view.so":201919128,
+              "lib/arm64-v8a/libtest_trace_processor.so":13305088,
+          }
+          ANDROID_URI = "http://schemas.android.com/apk/res/android"
+          PACKAGE = "org.chromium.content_shell_apk"
+          LAUNCH = PACKAGE + ".ContentShellActivity"
+          CHUNK = 1024 * 1024
+          class Stop(Exception):
+              pass
+          def require(ok, code):
+              if not ok:
+                  raise Stop(code)
+          def emit(kind, **data):
+              print(json.dumps({"gate":kind, **data}, ensure_ascii=True, sort_keys=True), flush=True)
+          def hashes(path):
+              sha = hashlib.sha256()
+              md5 = hashlib.md5(usedforsecurity=False)
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(CHUNK), b""):
+                      sha.update(block)
+                      md5.update(block)
+              return sha.hexdigest(), base64.b64encode(md5.digest()).decode("ascii")
+          def sha256_file(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+          def run_small(args, work, env, code, seconds=60, out_cap=2*1024*1024):
+              p = subprocess.Popen([str(a) for a in args], cwd=str(work), env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, shell=False)
+              overflow = threading.Event()
+              out, err = bytearray(), bytearray()
+              def read_pipe(pipe, buf, cap):
+                  try:
+                      with pipe:
+                          while True:
+                              block = pipe.read(8192)
+                              if not block:
+                                  return
+                              if len(buf) + len(block) > cap:
+                                  overflow.set()
+                                  return
+                              buf.extend(block)
+                  except Exception:
+                      overflow.set()
+              threads = [threading.Thread(target=read_pipe, args=(p.stdout,out,out_cap), daemon=True),
+                         threading.Thread(target=read_pipe, args=(p.stderr,err,128*1024), daemon=True)]
+              for t in threads:
+                  t.start()
+              deadline = time.monotonic() + seconds
+              timed_out = False
+              try:
+                  while p.poll() is None:
+                      if overflow.is_set() or time.monotonic() >= deadline:
+                          timed_out = time.monotonic() >= deadline
+                          p.kill()
+                          break
+                      overflow.wait(0.05)
+                  p.wait(timeout=5)
+                  for t in threads:
+                      t.join(timeout=5)
+                  require(not timed_out and not overflow.is_set()
+                          and all(not t.is_alive() for t in threads), code + "_BOUND")
+                  require(p.returncode == 0, code + "_EXIT")
+                  stdout = bytes(out).decode("utf-8", "strict").replace("\r\n", "\n")
+                  stderr = bytes(err).decode("utf-8", "strict").replace("\r\n", "\n")
+                  require(not any(c in stdout or c in stderr for c in ("\r","\x00")), code + "_TEXT_FORMAT")
+                  return stdout, stderr
+              finally:
+                  if p.poll() is None:
+                      p.kill()
+                      p.wait(timeout=5)
+          def regular_zip(info):
+              n = info.filename
+              safe = (info.orig_filename == n and n and not n.startswith("/")
+                      and "\\" not in n and "\x00" not in n
+                      and all(x not in ("", ".", "..") for x in n.rstrip("/").split("/")))
+              mode = (info.external_attr >> 16) & 0xffff
+              typ = stat.S_IFDIR if info.is_dir() else stat.S_IFREG
+              require(safe and not (info.flag_bits & (1|64)) and stat.S_IFMT(mode) in (0,typ),
+                      "ZIP_ENTRY_TYPE")
+              require((info.is_dir() and info.file_size == 0) or
+                      (not info.is_dir() and info.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED)),
+                      "ZIP_COMPRESSION")
+          def extract_one(archive, apk):
+              with zipfile.ZipFile(archive, "r") as z:
+                  infos = z.infolist()
+                  require(len(infos) == 3 and set(i.filename for i in infos) == set(OUTER),
+                          "OUTER_ALLOWLIST")
+                  for i in infos:
+                      regular_zip(i)
+                      require(not i.is_dir() and 0 < i.file_size <= 512*1024*1024
+                              and (i.file_size,i.compress_size,i.CRC) == OUTER[i.filename],
+                              "OUTER_METADATA")
+                  i = z.getinfo(MEMBER)
+                  h = hashlib.sha256()
+                  crc, count = 0, 0
+                  with z.open(i, "r") as src, apk.open("xb") as dst:
+                      while True:
+                          data = src.read(CHUNK)
+                          if not data:
+                              break
+                          count += len(data)
+                          require(count <= OUTER[MEMBER][0], "APK_CAP")
+                          dst.write(data)
+                          h.update(data)
+                          crc = zlib.crc32(data, crc)
+                  require(count == apk.stat().st_size == OUTER[MEMBER][0]
+                          and crc == OUTER[MEMBER][2] and h.hexdigest() == APK_SHA,
+                          "APK_INTEGRITY")
+          def inspect_inner(apk):
+              with zipfile.ZipFile(apk, "r") as z:
+                  infos = z.infolist()
+                  require(len(infos) == 1127 and len({i.filename for i in infos}) == len(infos),
+                          "APK_DIRECTORY_COUNT")
+                  require(sum(i.file_size for i in infos) == 266761242, "APK_DIRECTORY_BYTES")
+                  for i in infos:
+                      regular_zip(i)
+                  byname = {i.filename:i for i in infos}
+                  require(byname["AndroidManifest.xml"].file_size == 15292
+                          and byname["resources.arsc"].file_size == 1738592, "APK_RESOURCE_ENTRIES")
+                  dex = {i.filename:i.file_size for i in infos
+                         if re.fullmatch(r"classes(?:[0-9]+)?\.dex", i.filename)}
+                  libs = {i.filename:i.file_size for i in infos
+                          if re.fullmatch(r"lib/[^/]+/[^/]+\.so", i.filename)}
+                  require(dex == DEX and libs == LIBS, "APK_DEX_ELF_DIRECTORY")
+                  for name in sorted(LIBS):
+                      with z.open(name, "r") as f:
+                          b = f.read(64)
+                      require(len(b)==64 and b[:7] == b"\x7fELF\x02\x01\x01"
+                              and struct.unpack_from("<HHI", b,16) == (3,183,1),
+                              "APK_ELF_HEADER")
+                  emit("selected_inventory", entry_count=len(infos), dex_entries=len(dex),
+                       elf64_aarch64_header_count=len(libs), abi="arm64-v8a",
+                       manifest_entry_bytes=byname["AndroidManifest.xml"].file_size,
+                       resources_entry_bytes=byname["resources.arsc"].file_size, scope="ZIP and ELF headers")
+          def signature_summary(out, err):
+              require(not err.strip(), "SIGNATURE_STDERR")
+              lines = out.splitlines()
+              require(lines.count("Verifies") == 1, "SIGNATURE_RESULT_FORMAT")
+              schemes = {}
+              for line in lines:
+                  if line.startswith("Verified using v"):
+                      m = re.fullmatch(r"Verified using (v[1-4](?:\.[0-9]+)?) scheme \([^()\r\n]+\): (true|false)", line)
+                      require(m is not None and m[1] not in schemes
+                              and m[1] in {"v1","v2","v3","v3.1","v3.2","v4"},
+                              "SIGNATURE_SCHEME_FORMAT")
+                      schemes[m[1]] = m[2] == "true"
+              require("v2" in schemes and "v3" in schemes and
+                      any(schemes.get(k) is True for k in ("v2","v3","v3.1","v3.2")),
+                      "SIGNATURE_MODERN_SCHEME")
+              count = re.findall(r"^Number of signers: ([0-9]{1,2})$", out, re.M)
+              require(len(count) == 1 and 0 < int(count[0]) <= 16, "SIGNER_COUNT")
+              certs = {}
+              for line in lines:
+                  if line.startswith("Signer ") and "certificate SHA-256 digest:" in line:
+                      m = re.fullmatch(r"Signer #([0-9]{1,2}) certificate SHA-256 digest: ([0-9a-fA-F]{64})", line)
+                      require(m is not None and int(m[1]) not in certs, "SIGNER_DIGEST_FORMAT")
+                      certs[int(m[1])] = m[2].lower()
+              require(set(certs) == set(range(1,int(count[0])+1)), "SIGNER_DIGEST_COUNT")
+              return {"schemes":schemes, "signer_count":int(count[0]),
+                      "signer_certificate_sha256":[certs[k] for k in sorted(certs)],
+                                "official_v2_verifier_reported":schemes["v2"]}
+          def badging_summary(out):
+              pkg_lines = [l for l in out.splitlines() if l.startswith("package:")]
+              require(len(pkg_lines) == 1, "BADGING_PACKAGE_COUNT")
+              pairs = re.findall(r"([A-Za-z][A-Za-z0-9_]*)='([^'\r\n]*)'",pkg_lines[0])
+              fields = dict(pairs)
+              require(len(fields)==len(pairs) and fields.get("name")==PACKAGE, "BADGING_PACKAGE")
+              vc, vn = fields.get("versionCode",""), fields.get("versionName","")
+              version_code = int(vc) if re.fullmatch(r"[0-9]{1,18}",vc) else None
+              version_name = vn if re.fullmatch(r"[A-Za-z0-9._+-]{1,64}",vn) else None
+              def sdk(pattern):
+                  found = re.findall(pattern,out,re.M)
+                  return int(found[0]) if len(found)==1 else None
+              minimum = sdk(r"^(?:minSdkVersion|sdkVersion):'([0-9]{1,3})'$")
+              target = sdk(r"^targetSdkVersion:'([0-9]{1,3})'$")
+              launches = [l for l in out.splitlines() if l.startswith("launchable-activity:")]
+              names = [re.match(r"^launchable-activity: name='([^'\r\n]+)'",l) for l in launches]
+              launch = (any(m[1]==LAUNCH for m in names) if all(names) else None)
+              return {"package":PACKAGE, "version_code":version_code, "version_name":version_name,
+                      "min_sdk":minimum, "target_sdk":target,
+                      "expected_launchable_activity_reported":launch}
+          def xmltree_summary(out):
+              records = []
+              unknown = {"printed_namespace_records":None, "printed_android_uri_attribute_records":None,
+                         "direct_activity_elements":None, "direct_service_elements":None,
+                         "direct_service_explicit_isolated_true":None, "record_format_known":False}
+              for line in out.splitlines():
+                  if not line.strip():
+                      continue
+                  n=re.fullmatch(r"( *)N: ([^\s=]*)=(\S+) \(line=([0-9]+)\)",line)
+                  e=re.fullmatch(r"( *)E: (\S+) \(line=([0-9]+)\)",line)
+                  a=re.fullmatch(r"( *)A: ([^\s=()]+)(?:\((0x[0-9A-Fa-f]{8})\))?=(.*)",line)
+                  if n:
+                      records.append(("N",len(n[1]),n[3],None,None))
+                  elif e:
+                      records.append(("E",len(e[1]),e[2],None,None))
+                  elif a:
+                      records.append(("A",len(a[1]),a[2],a[3],a[4]))
+                  else:
+                      return unknown
+              if not records or not any(r[0]=="E" and r[2]=="manifest" for r in records):
+                  return unknown
+              ns=sum(r[0]=="N" for r in records)
+              uri=sum(r[0]=="A" and r[2].startswith(ANDROID_URI+":") for r in records)
+              result={**unknown,"printed_namespace_records":ns,
+                      "printed_android_uri_attribute_records":uri,"record_format_known":True}
+              if ns:
+                  return result
+              stack=[]
+              root_seen=False
+              apps=activities=services=isolated=0
+              for kind,depth,name,rid,value in records:
+                  if kind=="E":
+                      while stack and stack[-1][0]>=depth:
+                          stack.pop()
+                      if not stack:
+                          if root_seen or depth!=0 or name!="manifest":
+                              return result
+                          root_seen=True
+                      elif depth!=stack[-1][0]+2:
+                          return result
+                      if name=="application" and len(stack)==1:
+                          apps+=1
+                      direct=len(stack)==2 and stack[-1][1]=="application"
+                      activities+=int(direct and name=="activity")
+                      service=direct and name=="service"
+                      services+=int(service)
+                      stack.append([depth,name,service,False])
+                  elif kind=="A":
+                      if not stack or depth!=stack[-1][0]+1:
+                          return result
+                      if stack[-1][2] and name==ANDROID_URI+":isolatedProcess":
+                          if stack[-1][3] or rid!="0x010103a9" or value not in ('true','false','true (Raw: "true")','false (Raw: "false")'):
+                              return result
+                          stack[-1][3]=True
+                          isolated+=int(value.startswith("true"))
+                  else:
+                      return result
+              if root_seen and apps==1:
+                  result.update(direct_activity_elements=activities,direct_service_elements=services,
+                                direct_service_explicit_isolated_true=isolated)
+              return result
+          def main():
+              require(os.name=="nt" and os.getenv("RUNNER_OS")=="Windows"
+                      and os.getenv("RUNNER_ARCH")=="X64" and sys.version_info[:2]==(3,12),
+                      "RUNNER_PREFLIGHT")
+              require(os.getenv("GITHUB_REPOSITORY")=="baobao1044/a64_runtime"
+                      and os.getenv("GITHUB_REF")==REF and os.getenv("GITHUB_EVENT_NAME")=="push"
+                      and os.getenv("GITHUB_RUN_ATTEMPT")=="1", "RUN_CONTEXT")
+              require(re.fullmatch(r"[0-9a-f]{40}",os.getenv("GITHUB_SHA","")) is not None,"RUN_SHA")
+              image=os.getenv("ImageVersion","")
+              require(re.fullmatch(r"[0-9]{8}\.[0-9]+\.[0-9]+",image) is not None,"RUNNER_IMAGE")
+              sdk=pathlib.Path(r"C:\Android\android-sdk")
+              require(sdk.is_dir() and all(os.getenv(k) and pathlib.Path(os.environ[k]).resolve()==sdk.resolve()
+                                          for k in ("ANDROID_HOME","ANDROID_SDK_ROOT")),
+                      "PREINSTALLED_SDK")
+              bt=sdk/"build-tools"/"37.0.0"
+              props=bt/"source.properties"
+              jar=bt/"lib"/"apksigner.jar"
+              bat=bt/"apksigner.bat"
+              aapt=bt/"aapt2.exe"
+              require(all(p.is_file() for p in (props,jar,bat,aapt)) and props.stat().st_size<=65536,
+                      "PREINSTALLED_BUILD_TOOLS")
+              proptext=props.read_text(encoding="utf-8")
+              revisions=re.findall(r"^Pkg\.Revision[ \t]*=[ \t]*([^\r\n]+)$",proptext,re.M)
+              require(len(revisions)==1 and revisions[0].strip()=="37.0.0","BUILD_TOOLS_REVISION")
+              require((bt/"NOTICE.txt").is_file(),"BUILD_TOOLS_NOTICE")
+              require(os.getenv("JAVA_HOME_21_X64") and os.getenv("SystemRoot") and os.getenv("RUNNER_TEMP"),
+                      "PREINSTALLED_PATHS")
+              jdk=pathlib.Path(os.environ["JAVA_HOME_21_X64"])
+              system=pathlib.Path(os.environ["SystemRoot"])
+              java=jdk/"bin"/"java.exe"
+              curl=system/"System32"/"curl.exe"
+              require(jdk.is_absolute() and system.is_absolute() and java.is_file() and curl.is_file(),
+                      "PREINSTALLED_JAVA_CURL")
+              require(not any(os.getenv(k) for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY",
+                          "http_proxy","https_proxy","all_proxy")),"PROXY_CONFIG_PRESENT")
+              with tempfile.TemporaryDirectory(prefix="a64-c1-static-",dir=os.environ["RUNNER_TEMP"]) as tmp:
+                  work=pathlib.Path(tmp)
+                  require(shutil.disk_usage(work).free>=2*1024**3,"SCRATCH_FREE_SPACE")
+                  env={k:os.environ[k] for k in ("SystemRoot","WINDIR","SYSTEMDRIVE",
+                       "USERPROFILE","LOCALAPPDATA","PROGRAMDATA") if os.getenv(k)}
+                  env.update({"JAVA_HOME":str(jdk),"ANDROID_HOME":str(sdk),"ANDROID_SDK_ROOT":str(sdk),
+                              "TEMP":str(work),"TMP":str(work),
+                              "PATH":str(java.parent)+os.pathsep+str(system/"System32")})
+                  j_out,j_err=run_small([java,"-version"],work,env,"JAVA_VERSION",out_cap=65536)
+                  jv=re.findall(r'(?:openjdk|java) version "(21(?:\.[0-9]+){1,3}(?:\+[0-9]+)?)"',j_out+"\n"+j_err)
+                  require(len(jv)==1,"JAVA21_REQUIRED")
+                  s_out,s_err=run_small([java,"-jar",jar,"version"],work,env,"APKSIGNER_VERSION",out_cap=65536)
+                  require(not s_err.strip() and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}",s_out.strip()),
+                          "APKSIGNER_VERSION_FORMAT")
+                  a_out,a_err=run_small([aapt,"version"],work,env,"AAPT2_VERSION",out_cap=65536)
+                  av=a_err.strip()
+                  require(not a_out.strip() and re.fullmatch(r"Android Asset Packaging Tool \(aapt\) [A-Za-z0-9 ._+-]{1,100}",av),
+                          "AAPT2_VERSION_FORMAT")
+                  c_out,c_err=run_small([curl,"--disable","--version"],work,env,"CURL_VERSION",out_cap=65536)
+                  cv=re.match(r"^curl ([0-9]+)\.([0-9]+)\.([0-9]+)\b",c_out)
+                  require(not c_err.strip() and cv is not None and tuple(map(int,cv.groups()))>=(8,4,0),
+                          "CURL_BYTE_CAP_SUPPORT")
+                  emit("preflight", image=image, commit=os.environ["GITHUB_SHA"],
+                       build_tools="37.0.0", java_version=jv[0], python_version=".".join(map(str,sys.version_info[:3])),
+                       apksigner_version=s_out.strip(), aapt2_version=av, curl_version=".".join(cv.groups()),
+                           sdk_notice_present=True)
+                  archive=work/"archive.zip"
+                  apk=work/"ContentShell.apk"
+                  require(not archive.exists() and not apk.exists(),"FRESH_DESTINATION")
+                  # Sole official media GET. No redirects, retry, SDK install, or token.
+                  dl_out,dl_err=run_small([curl,"--disable","--proto","=https","--max-redirs","0",
+                        "--retry","0","--connect-timeout","30","--max-time","900","--max-filesize",str(ARCHIVE_BYTES),
+                        "--fail","--silent","--show-error","--output",archive,"--write-out","%{http_code}",URL],
+                        work,env,"ARCHIVE_DOWNLOAD",seconds=910,out_cap=65536)
+                  require(dl_out=="200" and not dl_err.strip() and archive.stat().st_size==ARCHIVE_BYTES,
+                          "ARCHIVE_HTTP_SIZE")
+                  require(hashes(archive)==(ARCHIVE_SHA,ARCHIVE_MD5),"ARCHIVE_HASH")
+                  emit("archive", snapshot=1782129, source_commit=SOURCE,generation=GEN,
+                       bytes=ARCHIVE_BYTES, md5_base64=ARCHIVE_MD5, sha256=ARCHIVE_SHA,
+                       gcs_crc32c="UNVERIFIED_NO_APPROVED_TOOL")
+                  extract_one(archive,apk)
+                  emit("selected_apk", bytes=OUTER[MEMBER][0],sha256=APK_SHA,
+                       streamed_outer_member_crc32="977d9982",other_member_data_opened=False)
+                  inspect_inner(apk)
+                  sigout,sigerr=run_small([java,"-jar",jar,"verify","--verbose","--print-certs","-Werr",apk],
+                                         work,env,"APK_VERIFY",seconds=120)
+                  sig=signature_summary(sigout,sigerr)
+                  emit("signature",**sig)
+                  badout,baderr=run_small([aapt,"dump","badging",apk],work,env,"BADGING")
+                  require(not baderr.strip(),"BADGING_STDERR")
+                  bad=badging_summary(badout)
+                  emit("badging",**bad)
+                  xmlout,xmlerr=run_small([aapt,"dump","xmltree",apk,"--file","AndroidManifest.xml"],
+                                         work,env,"XMLTREE")
+                  require(not xmlerr.strip(),"XMLTREE_STDERR")
+                  tree=xmltree_summary(xmlout)
+                  emit("xmltree",**tree,scope="printed DOM records only; not raw AXML chunks",
+                       process_isolation_tested=False)
+                  permout,permerr=run_small([aapt,"dump","permissions",apk],work,env,"PERMISSIONS")
+                  require(not permerr.strip(),"PERMISSIONS_STDERR")
+                  perm_records=[l for l in permout.splitlines() if l.startswith("uses-permission")]
+                  perm_package_lines=[l for l in permout.splitlines() if l.startswith("package:")]
+                  perm_count=(len(perm_records) if perm_package_lines==["package: "+PACKAGE]
+                              and all(re.match(r"^uses-permission(?:-sdk-[0-9]+)?: name='[^'\r\n]+'",l)
+                                      for l in perm_records) else None)
+                  emit("permissions",printed_uses_permission_records=perm_count)
+                  require(archive.stat().st_size==ARCHIVE_BYTES and hashes(archive)==(ARCHIVE_SHA,ARCHIVE_MD5)
+                          and apk.stat().st_size==OUTER[MEMBER][0] and sha256_file(apk)==APK_SHA,
+                          "POST_TOOL_INPUT_HASH")
+                  emit("post_tool_hashes",archive_sha256=ARCHIVE_SHA,apk_sha256=APK_SHA)
+                  require(tree["record_format_known"] and all(v is not None for v in (*bad.values(), *tree.values(), perm_count)),
+                          "MANIFEST_FIELD_FORMAT_PARTIAL")
+              emit("result", status="PASS_HOSTED_WINDOWS_STATIC_ONLY",
+                   actual_android=False, owner_pc=False, runtime_executed=False,
+                   apk_installed=False, google_chrome=False, artifacts_uploaded=False,
+                   raw_tool_output_published=False, a64_admission=False,
+                   scope="unchanged ContentShell, static tools only")
+          try:
+              main()
+          except Stop as exc:
+              emit("result",status="STOP",code=str(exc))
+              sys.exit(1)
+          except BaseException:
+              emit("result",status="STOP",code="UNEXPECTED_OR_TOOL_IO_FAILURE")
+              sys.exit(1)
