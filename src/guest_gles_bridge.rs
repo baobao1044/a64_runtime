@@ -3569,6 +3569,13 @@ impl GuestGlesContext {
             return Err(GlesError::InvalidDimensions { width, height });
         }
         let (surf_w, surf_h) = self.surface_dimensions().ok_or(GlesError::NoSurface)?;
+        // The software overlay only draws; leave the caller's independent READ binding
+        // untouched. Keep the existing combined binding path for ANGLE.
+        let framebuffer_target = if self.angle.is_none() {
+            FramebufferTarget::Draw
+        } else {
+            FramebufferTarget::Both
+        };
         let prev_fbo = self.bound_framebuffer;
         let prev_prog = self.bound_program;
         let prev_vbo = self.bound_buffer;
@@ -3615,7 +3622,7 @@ impl GuestGlesContext {
         });
 
         let mut res = (|| -> Result<(), GlesError> {
-            self.bind_framebuffer(None)?;
+            self.bind_framebuffer_target(framebuffer_target, None)?;
             self.viewport(0, 0, surf_w, surf_h)?;
             self.set_depth_test(false);
             self.set_blend_enabled(false);
@@ -3693,7 +3700,7 @@ impl GuestGlesContext {
         }
 
         // Restore caller state best-effort.
-        let _ = self.bind_framebuffer(prev_fbo);
+        let _ = self.bind_framebuffer_target(framebuffer_target, prev_fbo);
         if let Some(vp) = prev_vp {
             let _ = self.viewport(vp.x, vp.y, vp.width, vp.height);
         }
@@ -13707,6 +13714,92 @@ mod tests {
         gl.render_rgba8_frame(&input, SIDE, SIDE).unwrap();
         assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), bottom_up);
         assert_eq!((gl.attribs, gl.attrib_int_types, gl.bound_buffer), before);
+    }
+
+    #[test]
+    fn software_rgba8_frame_preserves_split_read_and_draw_bindings() {
+        const SIDE: u32 = 4;
+        const ADDR: u64 = 0x3_0000;
+        let red = [255, 0, 0, 255].repeat(16);
+        let green = [0, 255, 0, 255].repeat(16);
+        let cyan = [0, 255, 255, 255].repeat(16);
+        let blue = [0, 0, 255, 255].repeat(8);
+        let yellow = [255, 255, 0, 255].repeat(8);
+        let overlay = [blue.as_slice(), yellow.as_slice()].concat();
+        let bottom_up = [yellow.as_slice(), blue.as_slice()].concat();
+        let before = [cyan.as_slice(), red.as_slice(), green.as_slice()];
+        let after = [bottom_up.as_slice(), red.as_slice(), green.as_slice()];
+
+        // Observe each binding through its documented read path, with guards around the write.
+        let read = |gl: &mut GuestGlesContext, mem: &mut GuestMemory, typed: bool| {
+            let mut out = [0xa5; 72];
+            mem.write(ADDR, &out).unwrap();
+            if typed {
+                assert!(matches!(
+                    gl.dispatch_command(
+                        mem,
+                        &GlesCommand::ReadPixelsRgba8 {
+                            dst_addr: ADDR + 4,
+                            width: SIDE,
+                            height: SIDE,
+                        },
+                    ),
+                    Ok(GlesCommandResult::Unit)
+                ));
+            } else {
+                gl.read_pixels_rgba8(mem, ADDR + 4, SIDE, SIDE).unwrap();
+            }
+            mem.read(ADDR, &mut out).unwrap();
+            assert_eq!(&out[..4], &[0xa5; 4]);
+            assert_eq!(&out[68..], &[0xa5; 4]);
+            out[4..68].to_vec()
+        };
+
+        let mut wrong_read = Vec::new();
+        for draw in 0..3 {
+            for src in 0..3 {
+                let mut gl = GuestGlesContext::new();
+                assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+                gl.create_surface(SIDE, SIDE).unwrap();
+                gl.clear_color(0.0, 1.0, 1.0, 1.0);
+                gl.clear().unwrap();
+                let mut mem = GuestMemory::new();
+                mem.map(0x1_0000, 64, Perms::READ, &red).unwrap();
+                mem.map(0x1_1000, 64, Perms::READ, &green).unwrap();
+                mem.map(ADDR, 72, Perms::READ_WRITE, &[]).unwrap();
+                let mut targets = [None; 3];
+                for (index, addr) in [(1, 0x1_0000), (2, 0x1_1000)] {
+                    let texture = gl.upload_texture_rgba8(&mem, addr, SIDE, SIDE).unwrap();
+                    let fbo = gl.create_framebuffer().unwrap();
+                    gl.bind_framebuffer(Some(fbo)).unwrap();
+                    gl.framebuffer_texture_2d(Some(texture)).unwrap();
+                    targets[index] = Some(fbo);
+                }
+                gl.bind_framebuffer_target(FramebufferTarget::Draw, targets[draw]).unwrap();
+                gl.bind_framebuffer_target(FramebufferTarget::Read, targets[src]).unwrap();
+                assert_eq!(read(&mut gl, &mut mem, false), before[draw]);
+                assert_eq!(read(&mut gl, &mut mem, true), before[src]);
+
+                gl.render_rgba8_frame(&overlay, SIDE, SIDE).unwrap();
+                assert_eq!(gl.bound_framebuffer, targets[draw]);
+                assert_eq!(read(&mut gl, &mut mem, false), after[draw]);
+                let actual = read(&mut gl, &mut mem, true);
+                if gl.bound_read_framebuffer != targets[src] || actual != after[src] {
+                    wrong_read.push(format!(
+                        "DRAW {draw}, READ {src}: first RGBA {:?}, expected {:?}",
+                        &actual[..4], &after[src][..4]
+                    ));
+                }
+                // Only the default surface may change. Verify the whole default and both FBO
+                // color attachments after each of the nine binding combinations.
+                for (index, &target) in targets.iter().enumerate() {
+                    gl.bind_framebuffer_target(FramebufferTarget::Read, target).unwrap();
+                    assert_eq!(read(&mut gl, &mut mem, true), after[index]);
+                }
+                assert_eq!(gl.bound_framebuffer, targets[draw]);
+            }
+        }
+        assert!(wrong_read.is_empty(), "read binding lost after overlay: {wrong_read:#?}");
     }
 
     const QUEUED_RESIZE: InputEvent = InputEvent::Resize {
