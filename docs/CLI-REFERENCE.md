@@ -32,6 +32,12 @@ user locales and does not implement the `Locale` API, locale overloads,
 constructors, setters, currency or number formatting. Other
 `DecimalFormatSymbols` calls remain unsupported.
 
+`String.valueOf(char)` supports one normalized BMP UTF-16 code unit
+representable as a Unicode scalar in the probe's UTF-8 strings (including
+U+0000 and U+FFFF). Isolated surrogate units U+D800–U+DFFF, values outside
+U+0000–U+FFFF, or invalid invocation/argument types stop the probe. This is
+not general Java UTF-16 string support; no surrogate replacement is performed.
+
 ## Verified Split & Fixture-Specific Commands
 
 Checked directly against `src/main.rs`:

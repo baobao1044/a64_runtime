@@ -8868,6 +8868,27 @@ impl<'a> Vm<'a> {
             self.stop_at(caller_class, caller_method, caller_pc, "call depth limit");
             return Ok(CallOutcome::Stopped);
         }
+        if (sig.class.as_str(), sig.name.as_str(), sig.proto.as_str())
+            == ("Ljava/lang/String;", "valueOf", "(C)Ljava/lang/String;")
+        {
+            // Rust String cannot hold isolated UTF-16 surrogates. Only accept
+            // a normalized Java char code unit that is one Unicode scalar.
+            if matches!(op, 0x71 | 0x77)
+                && let [Value::Int(unit)] = args
+                && (0..=0xffff).contains(unit)
+                && let Some(ch) = char::from_u32(*unit as u32)
+            {
+                self.record_call(format!("hook String.valueOf(C) U+{unit:04X}"));
+                return Ok(CallOutcome::Returned(Some(Value::Str(ch.to_string()))));
+            }
+            self.stop_at(
+                caller_class,
+                caller_method,
+                caller_pc,
+                "String.valueOf(C) requires one normalized scalar BMP char and static invocation",
+            );
+            return Ok(CallOutcome::Stopped);
+        }
         if sig.class == DECIMAL_SYMBOLS_CLASS {
             return self.call_decimal_format_symbols(caller_class, caller_method, caller_pc, op, sig, args);
         }
@@ -12134,6 +12155,122 @@ mod tests {
         assert!(vm.stop.is_none(), "unexpected DEX stop: {:?}", vm.stop);
         assert!(matches!(outcome, CallOutcome::Returned(Some(Value::Int(11_820)))));
         assert!(vm.steps > 0);
+    }
+
+    // Probe String.valueOf(C) uses a representable UTF-16 code unit, not the
+    // existing numeric/coercing valueOf(I) dispatch.
+    #[test]
+    fn string_value_of_char_accepts_only_normalized_scalar_units() {
+        let new_vm = || Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let sig = MethodSig {
+            class: "Ljava/lang/String;".into(),
+            name: "valueOf".into(),
+            proto: "(C)Ljava/lang/String;".into(),
+        };
+        let mut vm = new_vm();
+        for op in [0x71, 0x77] {
+            for (unit, expected) in [
+                (0x002e, "."),
+                (0x002c, ","),
+                (0x00e9, "\u{00e9}"),
+                (0x4e2d, "\u{4e2d}"),
+                (0, "\0"),
+                (0xd7ff, "\u{d7ff}"),
+                (0xe000, "\u{e000}"),
+                (0xffff, "\u{ffff}"),
+            ] {
+                let outcome = vm
+                    .invoke("LTest;", "run()V", 7, op, &sig, &[Value::Int(unit)], 0)
+                    .unwrap();
+                assert!(
+                    matches!(outcome, CallOutcome::Returned(Some(Value::Str(ref s)))
+                        if s == expected && s.encode_utf16().eq([unit as u16])),
+                    "expected unit U+{unit:04X}, got stop {:?}", vm.stop,
+                );
+            }
+        }
+        assert!(vm.stop.is_none());
+        let int_sig = MethodSig {
+            proto: "(I)Ljava/lang/String;".into(),
+            ..sig.clone()
+        };
+        assert!(matches!(
+            vm.invoke("LTest;", "run()V", 7, 0x71, &int_sig, &[Value::Int(46)], 0).unwrap(),
+            CallOutcome::Returned(Some(Value::Str(s))) if s == "46"
+        ));
+        assert!(vm.stop.is_none());
+
+        for (op, args) in [
+            (0x6e, vec![Value::Int(46)]),
+            (0x74, vec![Value::Int(46)]),
+            (0x70, vec![Value::Int(46)]),
+            (0x71, vec![]),
+            (0x77, vec![Value::Int(46), Value::Int(44)]),
+            (0x71, vec![Value::Null]),
+            (0x71, vec![Value::Wide(46)]),
+            (0x71, vec![Value::Str(".".into())]),
+            (0x71, vec![Value::Class("Ljava/lang/String;".into())]),
+            (0x71, vec![Value::Int(-1)]),
+            (0x71, vec![Value::Int(0x1_0000)]),
+            (0x71, vec![Value::Int(i32::MAX)]),
+            (0x71, vec![Value::Int(0xd800)]),
+            (0x77, vec![Value::Int(0xdfff)]),
+        ] {
+            let mut vm = new_vm();
+            assert!(matches!(
+                vm.invoke("LTest;", "run()V", 7, op, &sig, &args, 0).unwrap(),
+                CallOutcome::Stopped
+            ));
+            let stop = vm.stop.expect("unsupported call must record a stop");
+            assert_eq!(stop.pc, 7);
+            assert_eq!(stop.class, "LTest;");
+            assert_eq!(stop.method, "run()V");
+            assert!(stop.reason.contains("String.valueOf(C)"), "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn string_value_of_char_through_dalvik_insns() {
+        for (invoke, unit, expected) in [
+            (0x1071, 0x002eu16, "."),
+            (0x0177, 0x002c, ","),
+            (0x1071, 0x0000, "\0"),
+            (0x0177, 0x4e2d, "\u{4e2d}"),
+            (0x1071, 0xd7ff, "\u{d7ff}"),
+            (0x0177, 0xe000, "\u{e000}"),
+            (0x1071, 0xffff, "\u{ffff}"),
+        ] {
+            let mut b = DexBuilder::new();
+            let class = "LTestCharString;";
+            let string = "Ljava/lang/String;";
+            let run = b.method_id(class, "run", string, &[]);
+            let value_of = b.method_id(string, "valueOf", string, &["C"]);
+            for (mid, shorty) in [(run, "L"), (value_of, "LC")] {
+                let pid = usize::from(b.methods[usize::from(mid)].1);
+                let sid = b.str_id(shorty);
+                b.protos[pid].0 = sid;
+            }
+            let code = [
+                0x0014, unit, 0x0000, // const v0, unit
+                0x008e, // int-to-char v0, v0
+                invoke, value_of, 0x0000, // invoke-static{,/range} {v0}
+                0x010c, // move-result-object v1
+                0x0111, // return-object v1
+            ];
+            let dex = b.build(&[DexClassSpec {
+                desc: class,
+                super_desc: "Ljava/lang/Object;",
+                direct_methods: vec![DexMethodSpec { mid: run, registers: 2, ins: 0, insns: &code }],
+                virtual_methods: vec![],
+            }]);
+            let images = [DexImage::parse(1, &dex).unwrap()];
+            let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+            let sig = MethodSig { class: class.into(), name: "run".into(), proto: "()Ljava/lang/String;".into() };
+            let outcome = vm.invoke(class, "<entry>", 0, 0x71, &sig, &[], 0).unwrap();
+            assert!(vm.stop.is_none(), "unexpected DEX stop: {:?}", vm.stop);
+            assert!(matches!(outcome, CallOutcome::Returned(Some(Value::Str(s))) if s == expected));
+            assert_eq!(vm.steps, 5);
+        }
     }
 
     #[test]
