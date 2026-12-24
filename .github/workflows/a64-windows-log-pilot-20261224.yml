@@ -46,7 +46,7 @@ jobs:
             Invoke-WebRequest -Uri $uri -MaximumRedirection 0 -OutFile (Join-Path $source $name)
           }
           Assert-SourceHashes
-          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           & $python -B -c 'import os, platform, struct, sys; assert os.name == "nt" and sys.platform == "win32" and platform.python_implementation() == "CPython" and platform.machine().upper() in ("AMD64", "X86_64") and struct.calcsize("P") == 8 and sys.version_info[:2] >= (3, 10); print("Native CPython:", sys.version.split()[0], platform.machine(), platform.win32_ver())'
           if ($LASTEXITCODE -ne 0) { throw 'Native Python prerequisite failed' }
           Push-Location $root
