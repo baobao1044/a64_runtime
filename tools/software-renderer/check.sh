@@ -58,7 +58,10 @@ set -- \
     guest_gles_bridge::tests::scaled_linear_blit_honors_scissor_without_remapping_source \
     guest_gles_bridge::tests::software_typed_read_pixels_uses_read_binding_when_sizes_match \
     guest_gles_bridge::tests::software_typed_read_pixels_validates_read_dimensions_before_writing \
-    pipeline_sequence::scissored_two_pass_renderbuffer_readback
+    pipeline_sequence::scissored_two_pass_renderbuffer_readback \
+    guest_gles_bridge::tests::legacy_textured_draw_applies_stencil_fail_op_and_rejects_pixels \
+    guest_gles_bridge::tests::legacy_textured_draw_applies_stencil_pass_op_only_when_enabled \
+    guest_gles_bridge::tests::software_rgba8_frame_preserves_split_read_and_draw_bindings
 
 for qualified do
     matches=$(grep -F -x -c "$qualified: test" "$work/tests.txt" || :)
