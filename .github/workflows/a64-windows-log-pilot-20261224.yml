@@ -1,0 +1,59 @@
+name: A64 one-shot hosted Windows log pilot
+
+on:
+  push:
+    branches:
+      - dot/a64-windows-log-pilot-20261224
+    paths:
+      - .github/workflows/a64-windows-log-pilot-20261224.yml
+
+permissions: {}
+
+jobs:
+  native-windows-log:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    if: github.repository == 'baobao1044/a64_runtime' && github.ref_name == 'dot/a64-windows-log-pilot-20261224'
+    steps:
+      - name: Verify exact published source and run seven headless tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidate = 'e2e753b5d70d9dbc28e07041ceab5a9840acf59b'
+          $root = Join-Path $env:RUNNER_TEMP ('a64 log pilot ' + [guid]::NewGuid().ToString('N'))
+          $source = Join-Path $root 'runtime_frontend'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          New-Item -ItemType Directory -Path $source | Out-Null
+          $env:TMPDIR = $root
+          $env:TEMP = $root
+          $env:TMP = $root
+          $expected = [ordered]@{
+            'live_log.py' = '5ed525ea763acf5192ba9364424e68c54ab8c371179f8be37f9fbdc51ea2583d'
+            'test_live_log.py' = '604670f4c2b0afea447fe741c9d1ed02645a4695086eaf20c7c235fa63a16f59'
+          }
+          function Assert-SourceHashes {
+            foreach ($name in $expected.Keys) {
+              $digest = (Get-FileHash -LiteralPath (Join-Path $source $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($digest -cne $expected[$name]) { throw "Source digest mismatch: $name" }
+              Write-Host "$name sha256=$digest"
+            }
+          }
+          Write-Host "Candidate SHA: $candidate"
+          Write-Host "CI workflow SHA: $env:GITHUB_SHA"
+          Write-Host "Runner OS: $env:RUNNER_OS; architecture: $env:RUNNER_ARCH; image: $env:ImageOS $env:ImageVersion"
+          foreach ($name in $expected.Keys) {
+            $uri = "https://raw.githubusercontent.com/baobao1044/a64_runtime/$candidate/runtime_frontend/$name"
+            Invoke-WebRequest -Uri $uri -MaximumRedirection 0 -OutFile (Join-Path $source $name)
+          }
+          Assert-SourceHashes
+          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+          & $python -B -c 'import os, platform, struct, sys; assert os.name == "nt" and sys.platform == "win32" and platform.python_implementation() == "CPython" and platform.machine().upper() in ("AMD64", "X86_64") and struct.calcsize("P") == 8 and sys.version_info[:2] >= (3, 10); print("Native CPython:", sys.version.split()[0], platform.machine(), platform.win32_ver())'
+          if ($LASTEXITCODE -ne 0) { throw 'Native Python prerequisite failed' }
+          Push-Location $root
+          try {
+            & $python -B runtime_frontend/test_live_log.py -v
+            if ($LASTEXITCODE -ne 0) { throw "Headless log tests failed: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+            Assert-SourceHashes
+          }
