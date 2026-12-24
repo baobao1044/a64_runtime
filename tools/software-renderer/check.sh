@@ -61,7 +61,10 @@ set -- \
     pipeline_sequence::scissored_two_pass_renderbuffer_readback \
     guest_gles_bridge::tests::legacy_textured_draw_applies_stencil_fail_op_and_rejects_pixels \
     guest_gles_bridge::tests::legacy_textured_draw_applies_stencil_pass_op_only_when_enabled \
-    guest_gles_bridge::tests::software_rgba8_frame_preserves_split_read_and_draw_bindings
+    guest_gles_bridge::tests::software_rgba8_frame_preserves_split_read_and_draw_bindings \
+    guest_gles_bridge::tests::software_draw_buffers_are_per_framebuffer_for_clear_and_draw \
+    guest_gles_bridge::tests::software_overlay_restores_default_draw_buffer_selection \
+    guest_gles_bridge::tests::software_draw_buffers_preserve_default_and_fresh_fbo_state_on_delete
 
 for qualified do
     matches=$(grep -F -x -c "$qualified: test" "$work/tests.txt" || :)

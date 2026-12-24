@@ -2103,6 +2103,7 @@ struct Renderbuffer {
 
 #[derive(Debug, Clone)]
 struct Framebuffer {
+    software_draw_color_enabled: bool,
     color_attachment: Option<u32>,
     color_rbo: Option<u32>,
     depth_tex: Option<u32>,
@@ -2793,6 +2794,7 @@ pub struct GuestGlesContext {
     bound_copy_write_buffer: Option<u32>,
     uniform_buffer_bindings: [Option<BufferBinding>; MAX_UNIFORM_BUFFER_BINDINGS],
     draw_buffers: Vec<u32>,
+    software_default_draw_color_enabled: bool,
     read_buffer: u32,
     last_error: u32,
     active_texture_unit: u32,
@@ -2887,6 +2889,7 @@ impl GuestGlesContext {
             bound_copy_write_buffer: None,
             uniform_buffer_bindings: [None; MAX_UNIFORM_BUFFER_BINDINGS],
             draw_buffers: vec![GL_COLOR_ATTACHMENT0],
+            software_default_draw_color_enabled: true,
             read_buffer: GL_BACK,
             last_error: GL_NO_ERROR,
             active_texture_unit: 0,
@@ -3571,7 +3574,8 @@ impl GuestGlesContext {
         let (surf_w, surf_h) = self.surface_dimensions().ok_or(GlesError::NoSurface)?;
         // The software overlay only draws; leave the caller's independent READ binding
         // untouched. Keep the existing combined binding path for ANGLE.
-        let framebuffer_target = if self.angle.is_none() {
+        let software_overlay = self.angle.is_none();
+        let framebuffer_target = if software_overlay {
             FramebufferTarget::Draw
         } else {
             FramebufferTarget::Both
@@ -3590,6 +3594,7 @@ impl GuestGlesContext {
         let prev_stencil = self.stencil_test;
         let prev_mask = self.color_mask;
         let prev_db = self.draw_buffers.clone();
+        let prev_default_draw_color = self.software_default_draw_color_enabled;
 
         let vs = b"#version 300 es\nlayout(location=0) in vec2 a_pos;\nlayout(location=1) in vec2 a_uv;\nout vec2 v_uv;\nvoid main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
         let fs = b"#version 300 es\nprecision mediump float;\nuniform sampler2D u_tex;\nin vec2 v_uv;\nout vec4 o_col;\nvoid main() { o_col = texture(u_tex, v_uv); }\n";
@@ -3630,7 +3635,11 @@ impl GuestGlesContext {
             self.set_cull_face_enabled(false);
             self.set_stencil_test(false);
             self.set_color_mask(true, true, true, true);
-            if prev_db.as_slice() == [GL_NONE] {
+            if software_overlay {
+                // This helper draws to the default surface even when its caller disabled color.
+                // Override only that surface's selector; don't alter the caller's FBO selector.
+                self.software_default_draw_color_enabled = true;
+            } else if prev_db.as_slice() == [GL_NONE] {
                 self.draw_buffers(&[GL_BACK])?;
             }
             let vs_id = self.compile_shader(&tmp, ShaderKind::Vertex, 0x1_0000, vs.len())?;
@@ -3699,7 +3708,10 @@ impl GuestGlesContext {
             }
         }
 
-        // Restore caller state best-effort.
+        // Restore caller state best-effort. Restore the default selector before rebinding DRAW.
+        if software_overlay {
+            self.software_default_draw_color_enabled = prev_default_draw_color;
+        }
         let _ = self.bind_framebuffer_target(framebuffer_target, prev_fbo);
         if let Some(vp) = prev_vp {
             let _ = self.viewport(vp.x, vp.y, vp.width, vp.height);
@@ -3710,7 +3722,7 @@ impl GuestGlesContext {
         self.set_cull_face_enabled(prev_cull);
         self.set_stencil_test(prev_stencil);
         self.set_color_mask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
-        if prev_db.as_slice() == [GL_NONE] {
+        if !software_overlay && prev_db.as_slice() == [GL_NONE] {
             let _ = self.draw_buffers(&prev_db);
         }
         let _ = self.set_active_texture(0);
@@ -3901,6 +3913,7 @@ impl GuestGlesContext {
         self.framebuffers.insert(
             id,
             Framebuffer {
+                software_draw_color_enabled: true,
                 color_attachment: None,
                 color_rbo: None,
                 depth_tex: None,
@@ -6128,8 +6141,28 @@ impl GuestGlesContext {
         if let Some(angle) = self.angle.as_mut() {
             angle.draw_buffers(bufs)?;
         }
+        // In the one-color-buffer software subset, NONE disables the currently selected
+        // DRAW target's output; BACK and COLOR_ATTACHMENT0 enable their respective targets.
+        // Keep the same legacy vector for the native path.
+        if let Some(id) = self.bound_framebuffer {
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.software_draw_color_enabled = target != GL_NONE;
+            }
+        } else {
+            self.software_default_draw_color_enabled = target != GL_NONE;
+        }
         self.draw_buffers = bufs.to_vec();
         Ok(())
+    }
+
+    fn draw_color_enabled(&self) -> bool {
+        if self.angle.is_some() {
+            self.draw_buffers.as_slice() != [GL_NONE]
+        } else if let Some(id) = self.bound_framebuffer {
+            self.framebuffers.get(&id).is_some_and(|fbo| fbo.software_draw_color_enabled)
+        } else {
+            self.software_default_draw_color_enabled
+        }
     }
 
     pub fn clear_buffer_fv(
@@ -6191,7 +6224,7 @@ impl GuestGlesContext {
             }
         };
         if buffer == GL_COLOR {
-            if !surf.pixels.is_empty() && self.draw_buffers.as_slice() != [GL_NONE] {
+            if !surf.pixels.is_empty() && self.draw_color_enabled() {
                 let pixel = [
                     quantize_unorm8(values[0]),
                     quantize_unorm8(values[1]),
@@ -7186,10 +7219,11 @@ impl GuestGlesContext {
             quantize_unorm8(self.clear_rgba[2]),
             quantize_unorm8(self.clear_rgba[3]),
         ];
+        let draw_color = color && !surf.pixels.is_empty() && self.draw_color_enabled();
         for py in region.y..region.y + region.height {
             for px in region.x..region.x + region.width {
                 let idx = (py as usize) * (surf.width as usize) + (px as usize);
-                if color && !surf.pixels.is_empty() && self.draw_buffers.as_slice() != [GL_NONE] {
+                if draw_color {
                     let s_off = idx * 4;
                     for c in 0..4 {
                         if self.color_mask[c] {
@@ -7978,7 +8012,7 @@ impl GuestGlesContext {
             stencil_sfail: self.stencil_sfail,
             stencil_dpfail: self.stencil_dpfail,
             stencil_dppass: self.stencil_dppass,
-            color_mask: if self.draw_buffers.as_slice() == [GL_NONE] {
+            color_mask: if !self.draw_color_enabled() {
                 [false; 4]
             } else {
                 self.color_mask
@@ -13800,6 +13834,256 @@ mod tests {
             }
         }
         assert!(wrong_read.is_empty(), "read binding lost after overlay: {wrong_read:#?}");
+    }
+
+    const DRAW_BUFFER_RED: [u8; 4] = [255, 0, 0, 255];
+    const DRAW_BUFFER_GREEN: [u8; 4] = [0, 255, 0, 255];
+    const DRAW_BUFFER_BLUE: [u8; 4] = [0, 0, 255, 255];
+    const DRAW_BUFFER_YELLOW: [u8; 4] = [255, 255, 0, 255];
+    const DRAW_BUFFER_CYAN: [u8; 4] = [0, 255, 255, 255];
+    const DRAW_BUFFER_MAGENTA: [u8; 4] = [255, 0, 255, 255];
+    const DRAW_BUFFER_WHITE: [u8; 4] = [255; 4];
+    const DRAW_BUFFER_ADDR: u64 = 0x3_0000;
+
+    fn draw_buffer_pixels(
+        gl: &mut GuestGlesContext,
+        mem: &mut GuestMemory,
+        typed: bool,
+    ) -> Vec<u8> {
+        let mut out = [0xa5; 24];
+        mem.write(DRAW_BUFFER_ADDR, &out).unwrap();
+        if typed {
+            assert!(matches!(
+                gl.dispatch_command(
+                    mem,
+                    &GlesCommand::ReadPixelsRgba8 {
+                        dst_addr: DRAW_BUFFER_ADDR + 4,
+                        width: 2,
+                        height: 2,
+                    },
+                ),
+                Ok(GlesCommandResult::Unit)
+            ));
+        } else {
+            gl.read_pixels_rgba8(mem, DRAW_BUFFER_ADDR + 4, 2, 2).unwrap();
+        }
+        mem.read(DRAW_BUFFER_ADDR, &mut out).unwrap();
+        assert_eq!(&out[..4], &[0xa5; 4]);
+        assert_eq!(&out[20..], &[0xa5; 4]);
+        assert_eq!(gl.get_error(), GL_NO_ERROR);
+        out[4..20].to_vec()
+    }
+
+    fn draw_buffer_fixture_fbo(gl: &mut GuestGlesContext, mem: &GuestMemory) -> u32 {
+        let texture = gl.upload_texture_rgba8(mem, 0x1_0000, 2, 2).unwrap();
+        let fbo = gl.create_framebuffer().unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.framebuffer_texture_2d(Some(texture)).unwrap();
+        assert_eq!(gl.check_framebuffer_status().unwrap(), FramebufferStatus::Complete);
+        fbo
+    }
+
+    fn draw_buffer_clear(gl: &mut GuestGlesContext, color: [u8; 4]) {
+        let [r, g, b, a] = color.map(|v| f32::from(v) / 255.0);
+        gl.clear_color(r, g, b, a);
+        gl.clear_mask(true, false).unwrap();
+    }
+
+    fn draw_buffer_scene() -> (GuestGlesContext, GuestMemory, u32, u32) {
+        let mut gl = GuestGlesContext::new();
+        assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+        gl.create_surface(2, 2).unwrap();
+        let mut mem = GuestMemory::new();
+        mem.map(0x1_0000, 16, Perms::READ, &[17, 34, 51, 255].repeat(4)).unwrap();
+        mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[]).unwrap();
+        // Explicitly enable every target so cross-target tests do not depend on default state.
+        gl.draw_buffers(&[GL_BACK]).unwrap();
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_BLUE);
+        let a = draw_buffer_fixture_fbo(&mut gl, &mem);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_RED);
+        let b = draw_buffer_fixture_fbo(&mut gl, &mem);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_GREEN);
+        (gl, mem, a, b)
+    }
+
+    #[test]
+    fn software_draw_buffers_are_per_framebuffer_for_clear_and_draw() {
+        let mut wrong = Vec::new();
+        for method in ["clear_mask", "ClearBufferFv", "DrawArrays"] {
+            let (mut gl, mut mem, a, b) = draw_buffer_scene();
+
+            if method == "DrawArrays" {
+                let vs = b"#version 300 es\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position=vec4(pos,0.0,1.0); }\n";
+                let fs = b"#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nout vec4 o;\nvoid main(){ o=u_color; }\n";
+                let verts: Vec<u8> = [
+                    -1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0,
+                    -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+                ].into_iter().flat_map(|v| v.to_le_bytes()).collect();
+                mem.map(0x1_1000, vs.len(), Perms::READ, vs).unwrap();
+                mem.map(0x1_2000, fs.len(), Perms::READ, fs).unwrap();
+                mem.map(0x1_3000, verts.len(), Perms::READ, &verts).unwrap();
+                let v = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_1000, vs.len()).unwrap();
+                let f = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_2000, fs.len()).unwrap();
+                let p = gl.create_program(v, f).unwrap();
+                gl.use_program(p).unwrap();
+                let vbo = gl.upload_buffer(&mem, 0x1_3000, verts.len(), 8).unwrap();
+                gl.bind_buffer(vbo).unwrap();
+                gl.vertex_attrib_pointer(0, 2, 8, 0).unwrap();
+                gl.enable_vertex_attrib_array(0, true).unwrap();
+            }
+            let write = |gl: &mut GuestGlesContext, mem: &mut GuestMemory, color: [u8; 4]| {
+                let rgba = color.map(|v| f32::from(v) / 255.0);
+                match method {
+                    "clear_mask" => draw_buffer_clear(gl, color),
+                    "ClearBufferFv" => {
+                        gl.dispatch_command(mem, &GlesCommand::ClearBufferFv {
+                            buffer: GL_COLOR, drawbuffer: 0, values: rgba.to_vec(),
+                        }).unwrap();
+                    }
+                    "DrawArrays" => {
+                        gl.set_uniform_4f("u_color", rgba).unwrap();
+                        gl.draw_arrays(DrawMode::Triangles, 0, 6).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(gl.get_error(), GL_NO_ERROR);
+            };
+            let mut compare = |stage: &str, observed: Vec<u8>, expected: [u8; 4]| {
+                if observed != expected.repeat(4) {
+                    wrong.push(format!("{method}, {stage}: {:?}, expected {:?}", observed, expected.repeat(4)));
+                }
+            };
+
+            gl.bind_framebuffer(Some(a)).unwrap();
+            gl.dispatch_command(&mut mem, &GlesCommand::DrawBuffers(vec![GL_NONE])).unwrap();
+            write(&mut gl, &mut mem, DRAW_BUFFER_YELLOW);
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+            write(&mut gl, &mut mem, DRAW_BUFFER_WHITE);
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+
+            // B and the default were already enabled. A selecting NONE must not disable them.
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b)).unwrap();
+            write(&mut gl, &mut mem, DRAW_BUFFER_MAGENTA);
+            compare("B preserved-enabled", draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_MAGENTA);
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+            write(&mut gl, &mut mem, DRAW_BUFFER_CYAN);
+            compare("default preserved-BACK", draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_CYAN);
+
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b)).unwrap();
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
+            write(&mut gl, &mut mem, DRAW_BUFFER_MAGENTA);
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_MAGENTA.repeat(4));
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(a)).unwrap();
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_RED.repeat(4));
+            write(&mut gl, &mut mem, DRAW_BUFFER_YELLOW);
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_YELLOW.repeat(4));
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+            write(&mut gl, &mut mem, DRAW_BUFFER_WHITE);
+            compare("A restored-NONE", draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_RED);
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_YELLOW.repeat(4));
+        }
+        assert!(wrong.is_empty(), "draw buffer state leaked: {wrong:#?}");
+    }
+
+    #[test]
+    fn software_overlay_restores_default_draw_buffer_selection() {
+        let overlay = [18, 52, 86, 255].repeat(4);
+        let mut wrong = Vec::new();
+        for default_enabled in [false, true] {
+            for fbo_enabled in [false, true] {
+                for draw_default in [false, true] {
+                    let (mut gl, mut mem, a, b) = draw_buffer_scene();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+                    gl.draw_buffers(&[if default_enabled { GL_BACK } else { GL_NONE }]).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+                    gl.draw_buffers(&[if fbo_enabled { GL_COLOR_ATTACHMENT0 } else { GL_NONE }]).unwrap();
+                    let draw = if draw_default { None } else { Some(a) };
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, draw).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+
+                    gl.render_rgba8_frame(&overlay, 2, 2).unwrap();
+                    assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (draw, Some(b)));
+                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+                    let context = (default_enabled, fbo_enabled, draw_default);
+                    if !draw_default {
+                        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+                    }
+
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), overlay, "{context:?}");
+                    draw_buffer_clear(&mut gl, DRAW_BUFFER_WHITE);
+                    let expected = if default_enabled { DRAW_BUFFER_WHITE.repeat(4) } else { overlay.clone() };
+                    let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
+                    if actual != expected {
+                        wrong.push(format!("{context:?} default selection: {actual:?}, expected {expected:?}"));
+                    }
+
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+                    draw_buffer_clear(&mut gl, DRAW_BUFFER_YELLOW);
+                    let expected = if fbo_enabled { DRAW_BUFFER_YELLOW } else { DRAW_BUFFER_RED }.repeat(4);
+                    let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
+                    if actual != expected {
+                        wrong.push(format!("{context:?} FBO selection: {actual:?}, expected {expected:?}"));
+                    }
+                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "overlay draw buffer selection leaked: {wrong:#?}");
+    }
+
+    #[test]
+    fn software_draw_buffers_preserve_default_and_fresh_fbo_state_on_delete() {
+        let (mut gl, mut mem, a, b) = draw_buffer_scene();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+        gl.draw_buffers(&[GL_NONE]).unwrap();
+        let fresh = draw_buffer_fixture_fbo(&mut gl, &mem);
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_MAGENTA);
+        let fresh_pixels = draw_buffer_pixels(&mut gl, &mut mem, false);
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+        gl.draw_buffers(&[GL_NONE]).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+        gl.delete_framebuffer(a).unwrap();
+        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(b)));
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_WHITE);
+        let default_after_delete = draw_buffer_pixels(&mut gl, &mut mem, false);
+        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+
+        // A disabled default must still be disabled after deleting an enabled DRAW FBO.
+        gl.draw_buffers(&[GL_NONE]).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fresh)).unwrap();
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
+        gl.delete_framebuffer(fresh).unwrap();
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_CYAN);
+        let default_after_second_delete = draw_buffer_pixels(&mut gl, &mut mem, false);
+        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+
+        // Deleting only the READ target does not change the default DRAW selector.
+        gl.draw_buffers(&[GL_NONE]).unwrap();
+        gl.delete_framebuffer(b).unwrap();
+        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, None));
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_YELLOW);
+        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), default_after_second_delete);
+
+        // Replacing pixel storage on the same context does not change its selector.
+        gl.create_surface(2, 2).unwrap();
+        draw_buffer_clear(&mut gl, DRAW_BUFFER_BLUE);
+        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), vec![0; 16]);
+        // A new context starts with default color output enabled.
+        let mut fresh_context = GuestGlesContext::new();
+        fresh_context.create_surface(2, 2).unwrap();
+        draw_buffer_clear(&mut fresh_context, DRAW_BUFFER_RED);
+        assert_eq!(draw_buffer_pixels(&mut fresh_context, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+
+        assert_eq!(
+            (fresh_pixels, default_after_delete, default_after_second_delete),
+            (DRAW_BUFFER_MAGENTA.repeat(4), DRAW_BUFFER_WHITE.repeat(4), DRAW_BUFFER_WHITE.repeat(4)),
+        );
     }
 
     const QUEUED_RESIZE: InputEvent = InputEvent::Resize {
