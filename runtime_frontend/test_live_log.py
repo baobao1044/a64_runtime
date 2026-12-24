@@ -89,6 +89,71 @@ class TailTest(unittest.TestCase):
                 self.assertEqual(tail.poll(), Update("after\n"))
                 self.assertEqual(tail.poll(), Update())
 
+    def test_bounded_reset_uses_first_complete_universal_newline(self):
+        capacity = MAX_READ - CHECK_BYTES - 1
+        # A valid UTF-8 code point straddles the start of the bounded window,
+        # inside an old record. The first complete separator follows its tail.
+        hidden = b"older\n" + b"h" * CHECK_BYTES + b"previous prefix \xf0\x9f"
+        dropped = b"\x98\x82 previous suffix"
+        cases = (
+            (b"\n", "one-β\n\nthree\n".encode(), "one-β\n\nthree\n", b"\nlast\n", "\nlast\n"),
+            (b"\r\n", "one-β\r\n\r\nthree\r\n".encode(), "one-β\n\nthree\n", b"\r\nlast\r\n", "\nlast\n"),
+            (b"\r", "one-β\r\rthree\nfour\r\n".encode(), "one-β\n\nthree\nfour\n", b"\nlast\n", "\nlast\n"),
+            (b"\r", "one-β\r\rthree\r".encode(), "one-β\n\nthree\n", b"\rlast-partial", "\nlast-partial"),
+        )
+        for shrink in (False, True):
+            for first_sep, begin, expected_begin, end, expected_end in cases:
+                with self.subTest(shrink=shrink, separator=first_sep, end=end):
+                    tail = LogTail(self.path)
+                    if shrink:
+                        self.path.write_bytes(b"old\n" * MAX_READ)
+                        self.assertTrue(tail.poll().reset)
+                    pad = capacity - len(dropped + first_sep + begin + end)
+                    self.assertGreater(pad, 0)
+                    raw = dropped + first_sep + begin + b"z" * pad + end
+                    self.assertEqual(len(raw), capacity)
+                    rewritten = hidden + raw
+                    rewritten.decode("utf-8")  # The file itself is valid UTF-8.
+                    self.path.write_bytes(rewritten)
+                    expected = expected_begin + "z" * pad + expected_end
+                    update = tail.poll()
+                    self.assertTrue(update.reset)
+                    self.assertFalse(update.pending or update.waiting)
+                    self.assertEqual(update.text[:30], expected[:30])
+                    self.assertEqual(update, Update(expected, reset=True))
+                    self.assertEqual(self.path.read_bytes(), rewritten)
+                    with self.path.open("ab") as fp:
+                        fp.write(b"appended\r")
+                    self.assertEqual(tail.poll(), Update("appended"))
+                    with self.path.open("ab") as fp:
+                        fp.write(b"\n\rnext\n")
+                    self.assertEqual(tail.poll(), Update("\n\nnext\n"))
+                    self.assertEqual(tail.poll(), Update())
+
+    def test_bounded_giant_line_keeps_utf8_suffix_and_pending_final_cr(self):
+        capacity = MAX_READ - CHECK_BYTES - 1
+        hidden = b"old prefix " + b"h" * CHECK_BYTES + b"\xf0\x9f"
+        for ending, appended in (
+            (b"", b"\nnext\n"),
+            (b"\r", b"\nnext\n"),
+            (b"\r", b"next\n"),
+        ):
+            with self.subTest(ending=ending, appended=appended):
+                # No confirmed separator inside the window. A final CR is
+                # intentionally still pending for the universal-newline decoder.
+                tail = LogTail(self.path)
+                suffix = "g" * (capacity - 2 - len(ending))
+                payload = hidden + b"\x98\x82" + suffix.encode() + ending
+                payload.decode("utf-8")
+                self.path.write_bytes(payload)
+                self.assertEqual(tail.poll(), Update(suffix, reset=True))
+                self.assertEqual(tail.poll(), Update())
+                with self.path.open("ab") as fp:
+                    fp.write(appended)
+                self.assertEqual(tail.poll(), Update("\nnext\n"))
+                self.assertEqual(tail.poll(), Update())
+                self.assertEqual(self.path.read_bytes(), payload + appended)
+
     def test_large_append_has_per_tick_bound_and_catches_up(self):
         self.path.write_bytes(b"header\n")
         self.tail.poll()

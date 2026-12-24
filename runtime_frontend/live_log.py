@@ -76,10 +76,18 @@ class LogTail:
                     # The bounded reset window starts inside one CRLF separator.
                     visible = raw[1:]
                 elif start and boundary not in (b"\n", b"\r"):
-                    _, sep, tail = raw.partition(b"\n")
-                    # If the latest lines include one giant line, still show
-                    # its suffix, without a partial UTF-8 code point up front.
-                    visible = tail if sep else raw.lstrip(bytes(range(0x80, 0xC0)))
+                    cr, lf = raw.find(b"\r"), raw.find(b"\n")
+                    # Match the universal-newline decoder: a CR with a following
+                    # byte is a separator, paired with LF when present.
+                    if 0 <= cr < len(raw) - 1 and (lf < 0 or cr < lf):
+                        end = cr + (2 if raw[cr + 1:cr + 2] == b"\n" else 1)
+                        visible = raw[end:]
+                    elif lf >= 0:
+                        visible = raw[lf + 1:]
+                    else:
+                        # With no confirmed separator (including an unresolved
+                        # final CR), show the giant line's UTF-8-safe suffix.
+                        visible = raw.lstrip(bytes(range(0x80, 0xC0)))
                 self._decoder = self._new_decoder()
                 self._head = head
                 self._seam = raw[-CHECK_BYTES:]
