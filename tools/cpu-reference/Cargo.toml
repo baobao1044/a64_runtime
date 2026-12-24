@@ -29,3 +29,7 @@ path = "tests/signed_byte_threshold.rs"
 [[test]]
 name = "signed_pcm_widening"
 path = "tests/signed_pcm_widening.rs"
+
+[[test]]
+name = "signed_quotient_remainder"
+path = "tests/signed_quotient_remainder.rs"
