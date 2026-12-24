@@ -17,7 +17,7 @@ The renderer's existing relative `#[path]` for tests resolves the real tracked
 `fixtures/arm_egl_tex_redefine/texture_test_view.rs`: a 264-byte Rust
 test-only accessor, not a binary fixture. Keep all three source paths intact.
 
-The runner verifies all 19 named tests exist before executing any of them.
+The runner verifies all 20 named tests exist before executing any of them.
 It uses exact names and rejects filtered or ignored tests, so renames cannot
 silently look green. It runs checks for queued resize, draw state after UI
 blits, outline compositing, UI clears, scissored blits, and typed readback
@@ -26,7 +26,9 @@ and pass operations in legacy textured draws, and preservation of READ/DRAW
 bindings and offscreen pixels across UI overlays. Three checks for the single
 color output cover per-framebuffer draw-buffer selection during clears and
 geometric draws, after software overlays, and across framebuffer deletion,
-creation and surface replacement. The two-pass integration test
+creation and surface replacement. Another check verifies that software color
+blits honor the destination's disabled draw buffer, with and without scissor,
+independently of the source's draw-buffer selection. The two-pass integration test
 checks a scissored texture blit into a renderbuffer, then an unscissored blit
 into the default surface. Typed readback checks the source and intermediate remain
 unchanged and the final 4×2 image matches its literal RGBA fixture, with

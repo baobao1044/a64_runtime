@@ -4105,6 +4105,12 @@ impl GuestGlesContext {
             )?;
         }
         let (mut dst_surf, fbo_pair) = self.take_active_target_surface()?;
+        // The sole software DRAW output may be disabled. Keep all preceding
+        // validation and the native blit intact, and restore the acquired target.
+        if self.angle.is_none() && !self.draw_color_enabled() {
+            self.restore_active_target_surface(dst_surf, fbo_pair);
+            return Ok(());
+        }
         let src_rect_w = (src_x1 - src_x0) as f32;
         let src_rect_h = (src_y1 - src_y0) as f32;
         let dst_rect_w = (dst_x1 - dst_x0) as f32;
@@ -13906,6 +13912,64 @@ mod tests {
         gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
         draw_buffer_clear(&mut gl, DRAW_BUFFER_GREEN);
         (gl, mem, a, b)
+    }
+
+    #[test]
+    fn software_color_blit_obeys_destination_draw_buffer_selection() {
+        let tex = [11, 22, 33, 0, 44, 55, 66, 85, 77, 88, 99, 170, 123, 134, 145, 255];
+        let blue = [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255];
+        let tex_into_blue_right = [0, 0, 255, 255, 44, 55, 66, 85, 0, 0, 255, 255, 123, 134, 145, 255];
+        let blue_into_tex_right = [11, 22, 33, 0, 0, 0, 255, 255, 77, 88, 99, 170, 0, 0, 255, 255];
+        let mut wrong = Vec::new();
+        for from_fbo in [true, false] {
+            for filter in [TextureFilter::Nearest, TextureFilter::Linear] {
+                for dst_on in [true, false] {
+                    for src_on in [true, false] {
+                        for scissored in [false, true] {
+                            let mut gl = GuestGlesContext::new();
+                            assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+                            gl.create_surface(2, 2).unwrap();
+                            let mut mem = GuestMemory::new();
+                            mem.map(0x1_0000, tex.len(), Perms::READ, &tex).unwrap();
+                            mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[]).unwrap();
+                            draw_buffer_clear(&mut gl, DRAW_BUFFER_BLUE);
+                            let fbo = draw_buffer_fixture_fbo(&mut gl, &mem);
+                            let (src, dst, src_pixels, dst_pixels, partial, src_enum, dst_enum) =
+                                if from_fbo {
+                                    (Some(fbo), None, tex, blue, tex_into_blue_right, GL_COLOR_ATTACHMENT0, GL_BACK)
+                                } else {
+                                    (None, Some(fbo), blue, tex, blue_into_tex_right, GL_BACK, GL_COLOR_ATTACHMENT0)
+                                };
+                            // The source object's draw selector must not affect READ.
+                            gl.bind_framebuffer_target(FramebufferTarget::Draw, src).unwrap();
+                            gl.draw_buffers(&[if src_on { src_enum } else { GL_NONE }]).unwrap();
+                            gl.bind_framebuffer_target(FramebufferTarget::Draw, dst).unwrap();
+                            gl.draw_buffers(&[if dst_on { dst_enum } else { GL_NONE }]).unwrap();
+                            gl.bind_framebuffer_target(FramebufferTarget::Read, src).unwrap();
+                            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), src_pixels);
+                            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), dst_pixels);
+                            gl.scissor(1, 0, 1, 2).unwrap();
+                            gl.set_scissor_test(scissored);
+                            gl.dispatch_command(&mut mem, &GlesCommand::BlitFramebuffer {
+                                src_x0: 0, src_y0: 0, src_x1: 2, src_y1: 2,
+                                dst_x0: 0, dst_y0: 0, dst_x1: 2, dst_y1: 2, filter,
+                            }).unwrap();
+                            // The helper checks full readback guards and sticky errors.
+                            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), src_pixels);
+                            assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (dst, src));
+                            let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
+                            let expected = if !dst_on { dst_pixels } else if scissored { partial } else { src_pixels };
+                            if actual != expected {
+                                wrong.push(format!(
+                                    "from FBO: {from_fbo}, filter: {filter:?}, source DRAW on: {src_on}, destination DRAW on: {dst_on}, scissor: {scissored}: {actual:?}, expected {expected:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "color blit selector mismatches: {wrong:#?}");
     }
 
     #[test]
