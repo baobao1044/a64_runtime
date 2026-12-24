@@ -254,3 +254,241 @@ fn real_guest_egl_software_asymmetric_readback_and_recreate() {
         guest.totals.trap_calls, guest.totals.native_entries, guest.totals.interpreter_steps,
     );
 }
+
+// C0 test-only variant of batch.S for the ninth AAPCS64 integer argument.
+// Record is 88 bytes: trap address, x0..x7, ninth arg, result.
+// Save x29/x30 and x19/x20 in the original 32-byte frame, then reserve
+// a separate aligned 16-byte outgoing stack slot. Each loop writes only the
+// ninth argument to [sp]; restore the outgoing slot and original frame before
+// returning to the bridge sentinel. The original 8-arg batch remains unchanged.
+const MAILBOX_BATCH9_PC: u64 = PC + 0x1000;
+const MAILBOX_IDLE: u64 = 0xd3ad_a11c_51a1_1bad;
+const MAILBOX_BATCH9_WORDS: [u32; 22] = [
+    0xa9be_7bfd, 0xa901_53f3, 0xd100_43ff, 0xaa00_03f3, 0xaa01_03f4,
+    0xf940_0270, 0xa940_8660, 0xa941_8e62, 0xa942_9664, 0xa943_9e66,
+    0xf940_2671, 0xf900_03f1, 0xd63f_0200, 0xf900_2a60, 0x9101_6273,
+    0xf100_0694, 0x54ff_fea1, 0x9100_43ff, 0xa941_53f3, 0xa8c2_7bfd,
+    0x5280_0000, 0xd65f_03c0,
+];
+
+fn mailbox_batch9(guest: &mut Guest, calls: &[(&str, &[u64])]) -> Vec<u64> {
+    assert!((1..=16).contains(&calls.len()));
+    let mut args = Vec::new();
+    for (name, values) in calls {
+        assert!(values.len() <= 9);
+        args.push(guest.imports[*name]);
+        args.extend((0..9).map(|i| values.get(i).copied().unwrap_or(0)));
+        args.push(MAILBOX_IDLE);
+    }
+    let bytes: Vec<_> = args.into_iter().flat_map(u64::to_le_bytes).collect();
+    guest.bridge.memory_mut().write(DATA, &bytes).unwrap();
+    let before = guest.bridge.dbt_test_steps;
+    let run = guest.bridge.call(MAILBOX_BATCH9_PC, &[DATA, calls.len() as u64], 256).unwrap();
+    let after = guest.bridge.dbt_test_steps;
+    let (retired, native, interpreted) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    // Five prologue words + 12 loop words and one trap per record + five epilogue words.
+    let expected = 10 + 13 * calls.len() as u64;
+    assert_eq!((run.x0, run.instructions, run.trap_calls, retired),
+               (0, expected, calls.len() as u64, expected), "{calls:?}");
+    if NATIVE {
+        assert!(native > 0 && interpreted == 0, "{native}/{interpreted}: {calls:?}");
+    } else {
+        assert_eq!((native, interpreted), (0, expected));
+    }
+    guest.totals.guest_instructions += retired;
+    guest.totals.trap_calls += run.trap_calls;
+    guest.totals.native_entries += native;
+    guest.totals.interpreter_steps += interpreted;
+    (0..calls.len()).map(|i| {
+        let result = guest.bridge.memory().read_u64(DATA + i as u64 * 88 + 80).unwrap();
+        assert_ne!(result, MAILBOX_IDLE);
+        result
+    }).collect()
+}
+
+const MAILBOX_FDS: u64 = DATA + 0x7a0;
+const MAILBOX_POLL: u64 = DATA + 0x7b0;
+const MAILBOX_TEX: u64 = DATA + 0x7c0;
+const MAILBOX_FBO: u64 = DATA + 0x7c4;
+const MAILBOX_TX: u64 = DATA + 0xc20;
+const MAILBOX_RX: u64 = DATA + 0xd20;
+const MAILBOX_FRAME_BYTES: usize = 16;
+const MAILBOX_GUARD_BYTES: usize = 2 * GUARD + MAILBOX_FRAME_BYTES;
+
+// Writes only the poll descriptor, never the receive/frame storage.
+fn mailbox_poll(guest: &mut Guest, fd: u64, expected: u16) {
+    let mut desc = [0u8; 8];
+    desc[..4].copy_from_slice(&(fd as u32).to_le_bytes());
+    desc[4..6].copy_from_slice(&1u16.to_le_bytes()); // POLLIN
+    desc[6..].copy_from_slice(&u16::MAX.to_le_bytes()); // trap must replace revents
+    guest.bridge.memory_mut().write(MAILBOX_POLL, &desc).unwrap();
+    assert_eq!(guest.batch(&[("poll", &[MAILBOX_POLL, 1, 0])]), [u64::from(expected != 0)]);
+    let mut actual = [0; 8];
+    guest.bridge.memory().read(MAILBOX_POLL, &mut actual).unwrap();
+    assert_eq!(actual[..6], desc[..6]);
+    assert_eq!(u16::from_le_bytes(actual[6..].try_into().unwrap()), expected);
+}
+
+fn mailbox_guarded_bytes(guest: &Guest, addr: u64, expected: &[u8; MAILBOX_FRAME_BYTES]) {
+    let mut actual = [0; MAILBOX_GUARD_BYTES];
+    guest.bridge.memory().read(addr - GUARD as u64, &mut actual).unwrap();
+    assert_eq!(&actual[..GUARD], &[FILL; GUARD]);
+    assert_eq!(&actual[GUARD..GUARD + MAILBOX_FRAME_BYTES], expected);
+    assert_eq!(&actual[GUARD + MAILBOX_FRAME_BYTES..], &[FILL; GUARD]);
+}
+
+fn mailbox_fbo_readback(guest: &mut Guest, expected: &[&str]) -> String {
+    guest.init_readback(READ_A);
+    assert_eq!(guest.batch(&[
+        ("glCheckFramebufferStatus", &[0x8d40]),
+        ("glReadPixels", &[0, 0, 2, 2, 0x1908, 0x1401, READ_A]),
+        ("glGetError", &[]),
+    ]), [0x8cd5, 0, 0]);
+    guest.readback(READ_A, expected)
+}
+
+#[test]
+fn software_guest_mailbox_texture_readback_requires_complete_payload() {
+    // Independent synthetic payloads in increasing guest y. White marker
+    // moves from the fourth pixel to the first; alpha-zero green is deliberate.
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 0];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let a: [u8; 16] = [RED, GREEN, BLUE, WHITE].concat().try_into().unwrap();
+    let b: [u8; 16] = [WHITE, BLUE, RED, GREEN].concat().try_into().unwrap();
+    let mut guest = Guest::new();
+    let code: Vec<_> = MAILBOX_BATCH9_WORDS.into_iter().flat_map(u32::to_le_bytes).collect();
+    guest.bridge.memory_mut().map(MAILBOX_BATCH9_PC, code.len(), Perms::READ_EXECUTE, &code).unwrap();
+    let fd_before = guest.bridge.vfs_open_fd_count();
+    let sockets_before = guest.bridge.sockets.len();
+    for addr in [MAILBOX_TX, MAILBOX_RX] {
+        guest.bridge.memory_mut().write(addr - GUARD as u64, &[FILL; MAILBOX_GUARD_BYTES]).unwrap();
+    }
+
+    // This is the bridge's modeled in-process AF_UNIX channel, not a host
+    // socket or actual renderer child. All I/O calls execute guest BLR.
+    assert_eq!(guest.batch(&[("socketpair", &[AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, MAILBOX_FDS])]), [0]);
+    let tx = u64::from(guest.bridge.memory().read_u32(MAILBOX_FDS).unwrap());
+    let rx = u64::from(guest.bridge.memory().read_u32(MAILBOX_FDS + 4).unwrap());
+    assert!(tx >= 3 && rx >= 3 && tx != rx);
+    assert_eq!(guest.bridge.vfs_open_fd_count(), fd_before + 2);
+    assert_eq!(guest.bridge.sockets.len(), sockets_before + 1);
+    mailbox_poll(&mut guest, rx, 0);
+    assert_eq!(mailbox_batch9(&mut guest, &[("read", &[rx, MAILBOX_RX, 16])]), [u64::MAX]);
+    assert_eq!(guest.bridge.errno().unwrap(), EAGAIN);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &[FILL; 16]);
+
+    // The host fixture supplies only the sender's owned bytes. The receiver
+    // allocation is never filled by host copying; the modeled read writes it.
+    guest.bridge.memory_mut().write(MAILBOX_TX, &a).unwrap();
+    assert_eq!(guest.batch(&[("write", &[tx, MAILBOX_TX, 16])]), [16]);
+    mailbox_poll(&mut guest, rx, 1);
+    assert_eq!(guest.batch(&[("read", &[rx, MAILBOX_RX, 16])]), [16]);
+    mailbox_poll(&mut guest, rx, 0);
+    mailbox_guarded_bytes(&guest, MAILBOX_TX, &a);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &a);
+
+    let dpy = guest.batch(&[("eglGetDisplay", &[0])])[0];
+    assert_ne!(dpy, 0);
+    assert_eq!(guest.batch(&[
+        ("eglInitialize", &[dpy, 0, 0]),
+        ("eglChooseConfig", &[dpy, 0, CFG_CELL, 1, CFG_CELL + 8]),
+    ]), [1, 1]);
+    let cfg = guest.bridge.memory().read_u64(CFG_CELL).unwrap();
+    assert_ne!(cfg, 0);
+    assert_eq!(guest.bridge.memory().read_u32(CFG_CELL + 8), Ok(1));
+    guest.attrs(ATTR_A, 2, 2);
+    let plane = guest.batch(&[
+        ("eglCreateContext", &[dpy, cfg, 0, 0]),
+        ("eglCreatePbufferSurface", &[dpy, cfg, ATTR_A]),
+    ]);
+    assert!(plane.iter().all(|&handle| handle != 0));
+    assert_eq!(guest.batch(&[("eglMakeCurrent", &[dpy, plane[1], plane[1], plane[0]])]), [1]);
+    assert_eq!(guest.bridge.gles().unwrap().backend_kind(), RenderBackendKind::Software);
+    assert!(guest.bridge.gles().unwrap().angle_info().is_none());
+    guest.query_dimensions(dpy, plane[1], 2, 2);
+
+    assert_eq!(guest.batch(&[("glGenTextures", &[1, MAILBOX_TEX])]), [0]);
+    let texture = u64::from(guest.bridge.memory().read_u32(MAILBOX_TEX).unwrap());
+    assert_ne!(texture, 0);
+    assert_eq!(guest.batch(&[("glBindTexture", &[0x0de1, texture])]), [0]);
+    // The ninth argument is the same address just written by modeled read.
+    // The first record checks prior error state; the second exercises stride,
+    // loop branch, and real ninth-stack-argument texture transfer.
+    assert_eq!(mailbox_batch9(&mut guest, &[
+        ("glGetError", &[]),
+        ("glTexImage2D", &[0x0de1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, MAILBOX_RX]),
+    ]), [0, 0]);
+    assert_eq!(guest.batch(&[
+        ("glGetError", &[]),
+        ("glGenFramebuffers", &[1, MAILBOX_FBO]),
+    ]), [0, 0]);
+    let fbo = u64::from(guest.bridge.memory().read_u32(MAILBOX_FBO).unwrap());
+    assert_ne!(fbo, 0);
+    assert_eq!(guest.batch(&[
+        ("glBindFramebuffer", &[0x8d40, fbo]),
+        ("glFramebufferTexture2D", &[0x8d40, 0x8ce0, 0x0de1, texture, 0]),
+    ]), [0, 0]);
+    let first = mailbox_fbo_readback(&mut guest, &["RG", "BW"]);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &a);
+
+    // After drain, readiness remains false and nonblocking read leaves the
+    // old receive/frame bytes unchanged. No upload on this host-gated step.
+    mailbox_poll(&mut guest, rx, 0);
+    assert_eq!(mailbox_batch9(&mut guest, &[("read", &[rx, MAILBOX_RX, 16])]), [u64::MAX]);
+    assert_eq!(guest.bridge.errno().unwrap(), EAGAIN);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &a);
+    let empty = mailbox_fbo_readback(&mut guest, &["RG", "BW"]);
+
+    // Split the second payload across a non-pixel-aligned 7 + 9 bytes. Host
+    // orchestration waits for all 16; this is not guest protocol logic.
+    guest.bridge.memory_mut().write(MAILBOX_TX, &b).unwrap();
+    assert_eq!(guest.batch(&[("write", &[tx, MAILBOX_TX, 7])]), [7]);
+    mailbox_poll(&mut guest, rx, 1);
+    assert_eq!(guest.batch(&[("read", &[rx, MAILBOX_RX, 16])]), [7]);
+    mailbox_poll(&mut guest, rx, 0);
+    let mut partial = a;
+    partial[..7].copy_from_slice(&b[..7]); // expected bytes only, never written to receiver
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &partial);
+    mailbox_guarded_bytes(&guest, MAILBOX_TX, &b);
+    let incomplete = mailbox_fbo_readback(&mut guest, &["RG", "BW"]);
+
+    assert_eq!(guest.batch(&[("write", &[tx, MAILBOX_TX + 7, 9])]), [9]);
+    mailbox_poll(&mut guest, rx, 1);
+    assert_eq!(guest.batch(&[("read", &[rx, MAILBOX_RX + 7, 9])]), [9]);
+    mailbox_poll(&mut guest, rx, 0);
+    mailbox_guarded_bytes(&guest, MAILBOX_TX, &b);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &b);
+    // Same guest texture and FBO; no buffer resynthesis or host drawing.
+    assert_eq!(mailbox_batch9(&mut guest, &[
+        ("glGetError", &[]),
+        ("glTexSubImage2D", &[0x0de1, 0, 0, 0, 2, 2, 0x1908, 0x1401, MAILBOX_RX]),
+    ]), [0, 0]);
+    let second = mailbox_fbo_readback(&mut guest, &["WB", "RG"]);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &b);
+
+    assert_eq!(guest.batch(&[("close", &[tx])]), [0]);
+    mailbox_poll(&mut guest, rx, 16); // POLLHUP, then EOF
+    assert_eq!(guest.batch(&[("read", &[rx, MAILBOX_RX, 16]), ("close", &[rx])]), [0, 0]);
+    mailbox_guarded_bytes(&guest, MAILBOX_RX, &b);
+    assert_eq!(guest.bridge.vfs_open_fd_count(), fd_before);
+    assert_eq!(guest.bridge.sockets.len(), sockets_before);
+    assert_eq!(guest.batch(&[
+        ("glBindFramebuffer", &[0x8d40, 0]),
+        ("glDeleteFramebuffers", &[1, MAILBOX_FBO]),
+        ("glDeleteTextures", &[1, MAILBOX_TEX]),
+        ("glGetError", &[]),
+        ("eglMakeCurrent", &[dpy, 0, 0, 0]),
+        ("eglDestroySurface", &[dpy, plane[1]]),
+        ("eglDestroyContext", &[dpy, plane[0]]),
+        ("eglTerminate", &[dpy]),
+    ]), [0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(guest.bridge.gles().unwrap().surface_dimensions(), None);
+
+    println!(
+        "C0_MAILBOX {{\"first\":\"{}\",\"empty\":\"{}\",\"partial\":\"{}\",\"second\":\"{}\",\"received\":[16,7,9],\"guest_instructions\":{},\"trap_calls\":{},\"native_entries\":{},\"interpreter_steps\":{},\"fd_cleanup\":true,\"guards\":true,\"host_orchestrated\":true}}",
+        first, empty, incomplete, second, guest.totals.guest_instructions,
+        guest.totals.trap_calls, guest.totals.native_entries, guest.totals.interpreter_steps,
+    );
+}
