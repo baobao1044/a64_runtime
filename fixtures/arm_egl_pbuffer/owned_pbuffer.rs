@@ -633,3 +633,214 @@ fn guest_jni_static_int_calls_execute_owned_raw_dex() {
         guest.totals.native_entries, guest.totals.interpreter_steps,
     );
 }
+
+// Owned AArch64 routine: x0=real JNIEnv, x1/x2/x3=owned class/method/signature
+// strings, x4/x5=stock glScissor/glClear import pointers. A 64-byte aligned
+// frame saves x19..x24 and x29/LR. The guest itself loads the read-only JNI
+// table and FindClass/GetStaticMethodID/CallStaticIntMethod/ExceptionCheck
+// slots, forwards only its own lookup results, and saves the actual jint in
+// x24. Null or pending-exception paths branch to index 50 before any GL call.
+// TBZ W24,#31 at index 40 selects x=0 if nonnegative, x=2 otherwise; y=0,
+// width=height=2. Actual pixel output follows from these guest GL calls.
+// The host observes X0 after completion; it does not pass it into GL.
+const DIRECT_JNI_GL_PC: u64 = PC + 0x2000;
+const DIRECT_JNI_CLEAR_PC: u64 = PC + 0x3000;
+const DIRECT_JNI_GL_WORDS: [u32; 56] = [
+    0xa9bc_7bfd, 0xa901_53f3, 0xa902_5bf5, 0xa903_63f7, 0xaa00_03f3,
+    0xaa02_03f4, 0xaa03_03f5, 0xaa04_03f6, 0xaa05_03f7, 0xf940_0269,
+    0xf940_192a, 0xd63f_0140, 0xb400_04c0, 0xaa00_03f8, 0xaa13_03e0,
+    0xaa18_03e1, 0xaa14_03e2, 0xaa15_03e3, 0xf940_0269, 0xf941_c52a,
+    0xd63f_0140, 0xb400_03a0, 0xaa00_03e2, 0xaa13_03e0, 0xaa18_03e1,
+    0xaa1f_03e3, 0xaa1f_03e4, 0xaa1f_03e5, 0xaa1f_03e6, 0xaa1f_03e7,
+    0xf940_0269, 0xf942_052a, 0xd63f_0140, 0xaa00_03f8, 0xaa13_03e0,
+    0xf940_0269, 0xf943_912a, 0xd63f_0140, 0xb500_0180, 0x5280_0000,
+    0x36f8_0058, 0x5280_0040, 0x5280_0001, 0x5280_0042, 0x5280_0043,
+    0xd63f_02c0, 0x5288_0000, 0xd63f_02e0, 0xaa18_03e0, 0x1400_0002,
+    0x5280_0000, 0xa943_63f7, 0xa942_5bf5, 0xa941_53f3, 0xa8c4_7bfd,
+    0xd65f_03c0,
+];
+// Tracked jni_env/version.S call shape, but directly loading ExceptionClear
+// at JNIEnv slot 17 (136 bytes). No host table lookup or pending-state edit.
+const DIRECT_JNI_CLEAR_WORDS: [u32; 8] = [
+    0xd100_43ff, 0xf900_03fe, 0xf940_0009, 0xf940_452a,
+    0xd63f_0140, 0xf940_03fe, 0x9100_43ff, 0xd65f_03c0,
+];
+
+fn direct_jni_guest_call(
+    guest: &mut Guest,
+    pc: u64,
+    args: &[u64],
+    expected_retired: u64,
+    expected_traps: u64,
+) -> (u64, u64, u64) {
+    let before = guest.bridge.dbt_test_steps;
+    let run = guest.bridge.call(pc, args, 128).unwrap();
+    let after = guest.bridge.dbt_test_steps;
+    let (retired, native, interpreted) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    assert_eq!((run.instructions, run.trap_calls, retired),
+               (expected_retired, expected_traps, expected_retired));
+    if NATIVE {
+        assert!(native > 0 && interpreted == 0, "{native}/{interpreted}");
+    } else {
+        assert_eq!((native, interpreted), (0, expected_retired));
+    }
+    guest.totals.guest_instructions += retired;
+    guest.totals.trap_calls += run.trap_calls;
+    guest.totals.native_entries += native;
+    guest.totals.interpreter_steps += interpreted;
+    (run.x0, run.instructions, run.trap_calls)
+}
+
+#[test]
+fn direct_guest_jni_raw_dex_result_selects_software_clear() {
+    use crate::dex::find_static_i32_method;
+    use crate::dex_scalar_cfg::ScalarProgram;
+    use std::{cell::RefCell, rc::Rc};
+
+    // Explicit test-only registration of two existing genuine D8 ()I bodies.
+    // This is not automatic JNI loading, APK admission, or host Java execution.
+    const DEX: &[u8] = include_bytes!("../dex_shared/classes.dex");
+    const CLASS: &str = "Lcom/example/dexshared/Branches;";
+    const JNI_CLASS: &str = "com/example/dexshared/Branches";
+    const CLASS_CELL: u64 = DATA + 0x600;
+    const SIG_CELL: u64 = DATA + 0x640;
+    const WRONG_SIG_CELL: u64 = DATA + 0x650;
+    const UP_CELL: u64 = DATA + 0x660;
+    const CONTROL_CELL: u64 = DATA + 0x680;
+    const NEGATIVE_X0: u64 = 0xffff_ffff_ffff_ffef;
+    let mut guest = Guest::new();
+    for (pc, words) in [
+        (DIRECT_JNI_GL_PC, DIRECT_JNI_GL_WORDS.as_slice()),
+        (DIRECT_JNI_CLEAR_PC, DIRECT_JNI_CLEAR_WORDS.as_slice()),
+    ] {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        guest.bridge.memory_mut().map(pc, bytes.len(), Perms::READ_EXECUTE, &bytes).unwrap();
+    }
+    let class = guest.bridge.register_class(JNI_CLASS);
+    let ledger = Rc::new(RefCell::new(Vec::new()));
+    let registered: Vec<_> = [("countUp", 35u64), ("control", 20u64)]
+        .into_iter()
+        .map(|(name, fuel)| {
+            let method = find_static_i32_method(DEX, CLASS, name).unwrap();
+            let program = ScalarProgram::build(method.registers, &method.code).unwrap();
+            let ledger = Rc::clone(&ledger);
+            guest.bridge.register_int_method(
+                JNI_CLASS, name, "()I", true,
+                Box::new(move |receiver, raw_args| {
+                    let args: [u64; 5] = raw_args.try_into().unwrap();
+                    let run = program.run(fuel).unwrap();
+                    ledger.borrow_mut().push((name, receiver, args, run.value, run.guest_steps));
+                    Ok(run.value)
+                }),
+            )
+        })
+        .collect();
+    // Registration handles are only checked here, never supplied to guest calls.
+    assert!(class != 0 && registered[0] != 0 && registered[1] != 0 && registered[0] != registered[1]);
+    for (address, bytes) in [
+        (CLASS_CELL, &b"com/example/dexshared/Branches\0"[..]),
+        (SIG_CELL, &b"()I\0"[..]),
+        (WRONG_SIG_CELL, &b"(I)I\0"[..]),
+        (UP_CELL, &b"countUp\0"[..]),
+        (CONTROL_CELL, &b"control\0"[..]),
+    ] {
+        guest.bridge.memory_mut().write(address, bytes).unwrap();
+    }
+
+    // One persistent owned software 5x3 pbuffer, blue baseline and a fixed
+    // red clear color. Static host setup never depends on a DEX/JNI result.
+    let dpy = guest.batch(&[("eglGetDisplay", &[0])])[0];
+    assert_ne!(dpy, 0);
+    assert_eq!(guest.batch(&[
+        ("eglInitialize", &[dpy, 0, 0]),
+        ("eglChooseConfig", &[dpy, 0, CFG_CELL, 1, CFG_CELL + 8]),
+    ]), [1, 1]);
+    let cfg = guest.bridge.memory().read_u64(CFG_CELL).unwrap();
+    assert_ne!(cfg, 0);
+    assert_eq!(guest.bridge.memory().read_u32(CFG_CELL + 8), Ok(1));
+    guest.attrs(ATTR_A, 5, 3);
+    let plane = guest.batch(&[
+        ("eglCreateContext", &[dpy, cfg, 0, 0]),
+        ("eglCreatePbufferSurface", &[dpy, cfg, ATTR_A]),
+    ]);
+    assert!(plane.iter().all(|&handle| handle != 0));
+    assert_eq!(guest.batch(&[("eglMakeCurrent", &[dpy, plane[1], plane[1], plane[0]])]), [1]);
+    assert_eq!(guest.bridge.gles().unwrap().backend_kind(), RenderBackendKind::Software);
+    assert!(guest.bridge.gles().unwrap().angle_info().is_none());
+    guest.query_dimensions(dpy, plane[1], 5, 3);
+    let blue = color([0, 0, 255, 255]);
+    let red = color([255, 0, 0, 255]);
+    assert_eq!(guest.batch(&[
+        ("glDisable", &[SCISSOR]),
+        ("glClearColor", &blue), ("glClear", &[COLOR]),
+        ("glClearColor", &red), ("glEnable", &[SCISSOR]),
+    ]), [0, 0, 0, 0, 0]);
+    let readback = |guest: &mut Guest, expected: &[&str]| {
+        guest.init_readback(READ_A);
+        assert_eq!(guest.batch(&[
+            ("glReadPixels", &[0, 0, 5, 3, 0x1908, 0x1401, READ_A]),
+            ("glGetError", &[]),
+        ]), [0, 0]);
+        guest.readback(READ_A, expected)
+    };
+    let initial = readback(&mut guest, &["BBBBB", "BBBBB", "BBBBB"]);
+
+    // Host seeds only the real JNIEnv pointer, owned strings and stock GL
+    // imports. It never reads a JNI slot or forwards a class/method handle or
+    // a DEX result. The guest performs those lookups and GL control itself.
+    let env = guest.bridge.jni_env_ptr();
+    let scissor = guest.imports["glScissor"];
+    let clear = guest.imports["glClear"];
+    let args = |method, sig| [env, CLASS_CELL, method, sig, scissor, clear];
+
+    let wrong = direct_jni_guest_call(
+        &mut guest, DIRECT_JNI_GL_PC, &args(CONTROL_CELL, WRONG_SIG_CELL), 30, 2,
+    );
+    assert_eq!(wrong.0, 0);
+    assert_eq!(guest.bridge.pending_exception(),
+               Some(("java/lang/NoSuchMethodError", "control(I)I")));
+    assert!(ledger.borrow().is_empty());
+    let refused = readback(&mut guest, &["BBBBB", "BBBBB", "BBBBB"]);
+    let cleared = direct_jni_guest_call(&mut guest, DIRECT_JNI_CLEAR_PC, &[env], 9, 1);
+    assert_eq!(cleared.0, 0);
+    assert_eq!(guest.bridge.pending_exception(), None);
+
+    let positive = direct_jni_guest_call(
+        &mut guest, DIRECT_JNI_GL_PC, &args(UP_CELL, SIG_CELL), 60, 6,
+    );
+    assert_eq!(positive.0, 42);
+    assert_eq!(guest.bridge.pending_exception(), None);
+    assert_eq!(&*ledger.borrow(), &[("countUp", class, [0; 5], 42, 35)]);
+    let first = readback(&mut guest, &["RRBBB", "RRBBB", "BBBBB"]);
+
+    let negative = direct_jni_guest_call(
+        &mut guest, DIRECT_JNI_GL_PC, &args(CONTROL_CELL, SIG_CELL), 61, 6,
+    );
+    assert_eq!(negative.0, NEGATIVE_X0);
+    assert_eq!(guest.bridge.pending_exception(), None);
+    assert_eq!(&*ledger.borrow(), &[
+        ("countUp", class, [0; 5], 42, 35),
+        ("control", class, [0; 5], -17, 20),
+    ]);
+    let second = readback(&mut guest, &["RRRRB", "RRRRB", "BBBBB"]);
+
+    assert_eq!(guest.batch(&[
+        ("glDisable", &[SCISSOR]),
+        ("eglMakeCurrent", &[dpy, 0, 0, 0]),
+        ("eglDestroySurface", &[dpy, plane[1]]),
+        ("eglDestroyContext", &[dpy, plane[0]]),
+        ("eglTerminate", &[dpy]),
+    ]), [0, 1, 1, 1, 1]);
+    assert_eq!(guest.bridge.gles().unwrap().surface_dimensions(), None);
+    println!(
+        concat!(
+            "C0_DIRECT_JNI_GL {{\"initial\":\"{}\",\"refused\":\"{}\",\"positive\":\"{}\",\"negative\":\"{}\",",
+            "\"x0\":[{},\"{:#018x}\"],\"dex_steps\":[35,20],\"arm_retired\":[{},{},{},{}],",
+            "\"arm_traps\":[{},{},{},{}],\"guest_instructions\":{},\"trap_calls\":{},\"native_entries\":{},",
+            "\"interpreter_steps\":{},\"callback_count\":{},\"pixel_guards\":true,\"guest_jni_table_and_sign\":true}}"
+        ),
+        initial, refused, first, second, positive.0, negative.0, wrong.1, cleared.1, positive.1, negative.1,
+        wrong.2, cleared.2, positive.2, negative.2, guest.totals.guest_instructions, guest.totals.trap_calls,
+        guest.totals.native_entries, guest.totals.interpreter_steps, ledger.borrow().len(),
+    );
+}
