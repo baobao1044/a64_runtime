@@ -24,6 +24,14 @@ Binary: `target\release\a64_runtime.exe` (built with `cargo build --offline --lo
 | `a64_runtime jni-smoke <file.apk>` | Isolated owned JNI fixture smoke |
 | `a64_runtime jni-env-smoke <file.apk>` | Isolated owned `JNIEnv` callback smoke |
 
+The generic DEX probe has a deliberately fixed modeled `Locale.ROOT`
+FORMAT default for `DecimalFormatSymbols.getInstance()` and its two
+character getters: decimal `.` (U+002E) and grouping `,` (U+002C). Each factory
+call returns a fresh typed guest object. The probe does not consult host or
+user locales and does not implement the `Locale` API, locale overloads,
+constructors, setters, currency or number formatting. Other
+`DecimalFormatSymbols` calls remain unsupported.
+
 ## Verified Split & Fixture-Specific Commands
 
 Checked directly against `src/main.rs`:

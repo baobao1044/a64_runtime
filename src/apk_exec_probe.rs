@@ -1309,6 +1309,20 @@ enum ClinitState {
     Initialized,
 }
 
+// The generic probe models only these two symbols from a fixed Locale.ROOT
+// FORMAT default. This is not a host/user locale or a general Locale provider.
+const DECIMAL_SYMBOLS_CLASS: &str = "Ljava/text/DecimalFormatSymbols;";
+
+#[derive(Clone, Copy)]
+struct DecimalSymbols {
+    decimal: u16,
+    grouping: u16,
+}
+
+impl DecimalSymbols {
+    const ROOT: Self = Self { decimal: b'.' as u16, grouping: b',' as u16 };
+}
+
 struct Vm<'a> {
     package: String,
     archive: &'a [u8],
@@ -1333,6 +1347,7 @@ struct Vm<'a> {
     blocking_queue_caps: HashMap<usize, usize>,
     regex_patterns: HashMap<usize, CompiledRegex>,
     regex_matchers: HashMap<usize, MatcherState>,
+    decimal_symbols: HashMap<usize, DecimalSymbols>,
     iterators: HashMap<usize, IterState>,
     boolean_true_obj: usize,
     boolean_false_obj: usize,
@@ -1499,6 +1514,7 @@ impl<'a> Vm<'a> {
             blocking_queue_caps: HashMap::new(),
             regex_patterns: HashMap::new(),
             regex_matchers: HashMap::new(),
+            decimal_symbols: HashMap::new(),
             iterators: HashMap::new(),
             boolean_true_obj,
             boolean_false_obj,
@@ -8792,6 +8808,52 @@ impl<'a> Vm<'a> {
         Ok(None)
     }
 
+    fn call_decimal_format_symbols(
+        &mut self,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        op: u8,
+        sig: &MethodSig,
+        args: &[Value],
+    ) -> Result<CallOutcome, ProbeError> {
+        let reason = match (sig.name.as_str(), sig.proto.as_str()) {
+            ("getInstance", "()Ljava/text/DecimalFormatSymbols;") => {
+                if matches!(op, 0x71 | 0x77) && args.is_empty() {
+                    let id = self.alloc(DECIMAL_SYMBOLS_CLASS)?;
+                    self.decimal_symbols.insert(id, DecimalSymbols::ROOT);
+                    self.record_call("hook DecimalFormatSymbols.getInstance() [modeled ROOT]".into());
+                    return Ok(CallOutcome::Returned(Some(Value::Obj(id))));
+                }
+                "invalid DecimalFormatSymbols factory invocation".to_owned()
+            }
+            ("getDecimalSeparator" | "getGroupingSeparator", "()C") => {
+                if !matches!(op, 0x6e | 0x74) || args.len() != 1 {
+                    "invalid DecimalFormatSymbols getter invocation".to_owned()
+                } else if args[0].is_null_ref() {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", &sig.name)?;
+                    return Ok(CallOutcome::Thrown(exc));
+                } else if let Value::Obj(id) = &args[0]
+                    && let Some(symbols) = self.decimal_symbols.get(id).copied()
+                    && self.heap.get(*id).is_some_and(|o| o.class == DECIMAL_SYMBOLS_CLASS)
+                {
+                    let symbol = if sig.name == "getDecimalSeparator" {
+                        symbols.decimal
+                    } else {
+                        symbols.grouping
+                    };
+                    self.record_call(format!("hook DecimalFormatSymbols.{}() -> U+{symbol:04X}", sig.name));
+                    return Ok(CallOutcome::Returned(Some(Value::Int(i32::from(symbol)))));
+                } else {
+                    "invalid DecimalFormatSymbols receiver".to_owned()
+                }
+            }
+            _ => format!("unsupported API {}->{}{}", sig.class, sig.name, sig.proto),
+        };
+        self.stop_at(caller_class, caller_method, caller_pc, reason);
+        Ok(CallOutcome::Stopped)
+    }
+
     fn invoke(
         &mut self,
         caller_class: &str,
@@ -8805,6 +8867,9 @@ impl<'a> Vm<'a> {
         if depth >= MAX_CALL_DEPTH {
             self.stop_at(caller_class, caller_method, caller_pc, "call depth limit");
             return Ok(CallOutcome::Stopped);
+        }
+        if sig.class == DECIMAL_SYMBOLS_CLASS {
+            return self.call_decimal_format_symbols(caller_class, caller_method, caller_pc, op, sig, args);
         }
         if let Some(outcome) =
             self.try_framework_hook(caller_class, caller_method, caller_pc, sig, args, depth)?
@@ -11929,6 +11994,146 @@ mod tests {
             CallOutcome::Thrown(exc) => panic!("threw unexpectedly: {exc:?}"),
             CallOutcome::Stopped => panic!("stopped unexpectedly"),
         }
+    }
+
+    // Test the private probe's exact dispatch contract without relying on any app.
+    fn invoke_decimal_symbols(
+        vm: &mut Vm<'_>,
+        op: u8,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> CallOutcome {
+        let sig = MethodSig {
+            class: "Ljava/text/DecimalFormatSymbols;".into(),
+            name: name.into(),
+            proto: proto.into(),
+        };
+        vm.invoke("LTest;", "run()I", 0, op, &sig, args, 0).unwrap()
+    }
+
+    fn decimal_symbols_factory(vm: &mut Vm<'_>, op: u8) -> Value {
+        match invoke_decimal_symbols(
+            vm, op, "getInstance", "()Ljava/text/DecimalFormatSymbols;", &[],
+        ) {
+            CallOutcome::Returned(Some(v @ Value::Obj(_))) => v,
+            _ => panic!("factory did not return a new symbols object: {:?}", vm.stop),
+        }
+    }
+
+    #[test]
+    fn decimal_format_symbols_root_factory_and_getters_are_bounded() {
+        let new_vm = || Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let mut vm = new_vm();
+        let a = decimal_symbols_factory(&mut vm, 0x71);
+        let b = decimal_symbols_factory(&mut vm, 0x77);
+        assert!(!a.same_ref(&b), "each factory call returns a fresh instance");
+        for value in [&a, &b] {
+            assert_eq!(
+                vm.value_class_desc(value).as_deref(), Some("Ljava/text/DecimalFormatSymbols;"),
+            );
+            for (name, op, expected) in [
+                ("getDecimalSeparator", 0x6e, 46),
+                ("getGroupingSeparator", 0x74, 44),
+            ] {
+                assert!(matches!(
+                    invoke_decimal_symbols(&mut vm, op, name, "()C", std::slice::from_ref(value)),
+                    CallOutcome::Returned(Some(Value::Int(n))) if n == expected
+                ));
+            }
+        }
+        assert!(vm.stop.is_none());
+
+        for null in [Value::Null, Value::Int(0)] {
+            let mut vm = new_vm();
+            let outcome = invoke_decimal_symbols(&mut vm, 0x6e, "getDecimalSeparator", "()C", &[null]);
+            let CallOutcome::Thrown(exc) = outcome else { panic!("expected null receiver NPE"); };
+            assert_eq!(vm.value_class_desc(&exc).as_deref(), Some("Ljava/lang/NullPointerException;"));
+            assert!(vm.stop.is_none());
+        }
+
+        for class in ["Ljava/lang/Object;", "Ljava/text/DecimalFormatSymbols;"] {
+            let mut vm = new_vm();
+            let receiver = Value::Obj(vm.alloc(class).unwrap());
+            assert!(matches!(
+                invoke_decimal_symbols(&mut vm, 0x6e, "getGroupingSeparator", "()C", &[receiver]),
+                CallOutcome::Stopped
+            ));
+            assert!(vm.stop.is_some(), "uninitialized or wrong receiver must not supply symbols");
+        }
+
+        let mut vm = new_vm();
+        assert!(matches!(
+            invoke_decimal_symbols(&mut vm, 0x6e, "getInstance", "()Ljava/text/DecimalFormatSymbols;", &[]),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.stop.is_some(), "factory is static only");
+        let mut vm = new_vm();
+        let value = decimal_symbols_factory(&mut vm, 0x71);
+        assert!(matches!(
+            invoke_decimal_symbols(&mut vm, 0x71, "getDecimalSeparator", "()C", &[value]),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.stop.is_some(), "getters require a virtual invocation");
+
+        let mut vm = new_vm();
+        assert!(matches!(
+            invoke_decimal_symbols(&mut vm, 0x71, "getInstance", "(Ljava/util/Locale;)Ljava/text/DecimalFormatSymbols;", &[Value::Null]),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.stop.is_some(), "locale overload is unsupported");
+        let mut vm = new_vm();
+        let value = decimal_symbols_factory(&mut vm, 0x71);
+        assert!(matches!(
+            invoke_decimal_symbols(&mut vm, 0x6e, "setDecimalSeparator", "(C)V", &[value, Value::Int(59)]),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.stop.is_some(), "mutations are unsupported");
+        let mut vm = new_vm();
+        let value = Value::Obj(vm.alloc("Ljava/text/DecimalFormatSymbols;").unwrap());
+        assert!(matches!(
+            invoke_decimal_symbols(&mut vm, 0x70, "<init>", "()V", &[value]),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.stop.is_some(), "constructor is unsupported");
+    }
+
+    #[test]
+    fn decimal_format_symbols_root_chars_through_dalvik_insns() {
+        let class = "Ljava/text/DecimalFormatSymbols;";
+        let mut b = DexBuilder::new();
+        let run = b.method_id("LTestSymbols;", "run", "I", &[]);
+        let factory = b.method_id(class, "getInstance", class, &[]);
+        let decimal = b.method_id(class, "getDecimalSeparator", "C", &[]);
+        let grouping = b.method_id(class, "getGroupingSeparator", "C", &[]);
+        // Use accurate DEX shorties for the new no-parameter method prototypes.
+        for (mid, shorty) in [(run, "I"), (factory, "L"), (decimal, "C"), (grouping, "C")] {
+            let pid = usize::from(b.methods[usize::from(mid)].1);
+            let sid = b.str_id(shorty);
+            b.protos[pid].0 = sid;
+        }
+        let mut code = vec![
+            0x0071, factory, 0x0000, 0x000c, // invoke-static {}, move-result-object v0
+            0x106e, decimal, 0x0000, 0x010a, // invoke-virtual {v0}, move-result v1
+            0x106e, grouping, 0x0000, 0x020a, // invoke-virtual {v0}, move-result v2
+            0x0313, 0x0100, // const/16 v3, 256
+        ];
+        code.extend_from_slice(&op23x(0x92, 1, 1, 3)); // multiply decimal by 256
+        code.extend_from_slice(&op23x(0x90, 1, 1, 2)); // add grouping
+        code.push(0x010f); // return v1
+        let dex = b.build(&[DexClassSpec {
+            desc: "LTestSymbols;",
+            super_desc: "Ljava/lang/Object;",
+            direct_methods: vec![DexMethodSpec { mid: run, registers: 4, ins: 0, insns: &code }],
+            virtual_methods: vec![],
+        }]);
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let sig = MethodSig { class: "LTestSymbols;".into(), name: "run".into(), proto: "()I".into() };
+        let outcome = vm.invoke("LTestSymbols;", "<entry>", 0, 0x71, &sig, &[], 0).unwrap();
+        assert!(vm.stop.is_none(), "unexpected DEX stop: {:?}", vm.stop);
+        assert!(matches!(outcome, CallOutcome::Returned(Some(Value::Int(11_820)))));
+        assert!(vm.steps > 0);
     }
 
     #[test]
