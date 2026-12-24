@@ -492,3 +492,144 @@ fn software_guest_mailbox_texture_readback_requires_complete_payload() {
         guest.totals.trap_calls, guest.totals.native_entries, guest.totals.interpreter_steps,
     );
 }
+
+#[test]
+fn guest_jni_static_int_calls_execute_owned_raw_dex() {
+    use crate::dex::find_static_i32_method;
+    use crate::dex_scalar_cfg::ScalarProgram;
+    use std::{cell::RefCell, rc::Rc};
+
+    // Explicit, test-only registration of three known ()I bodies. This is
+    // not automatic Java class loading, DEX native admission or a JavaVM.
+    const DEX: &[u8] = include_bytes!("../dex_shared/classes.dex");
+    const CLASS: &str = "Lcom/example/dexshared/Branches;";
+    const JNI_CLASS: &str = "com/example/dexshared/Branches";
+    let mut guest = Guest::new();
+    let class = guest.bridge.register_class(JNI_CLASS);
+    let ledger = Rc::new(RefCell::new(Vec::new()));
+    let methods = [
+        ("countUp", 35u64),
+        ("control", 20),
+        ("countDown", 43),
+    ];
+    let registered: Vec<_> = methods
+        .into_iter()
+        .map(|(name, fuel)| {
+            let method = find_static_i32_method(DEX, CLASS, name).unwrap();
+            let program = ScalarProgram::build(method.registers, &method.code).unwrap();
+            let ledger = Rc::clone(&ledger);
+            guest.bridge.register_int_method(
+                JNI_CLASS, name, "()I", true,
+                Box::new(move |receiver, raw_args| {
+                    // The modeled bridge always passes X3..X7; ()I consumes
+                    // none of them. Record them, not as DEX inputs.
+                    let args: [u64; 5] = raw_args.try_into().unwrap();
+                    let run = program.run(fuel).unwrap();
+                    ledger.borrow_mut().push((name, receiver, args, run.value, run.guest_steps));
+                    Ok(run.value)
+                }),
+            )
+        })
+        .collect();
+    assert_ne!(class, 0);
+    assert!(registered.iter().all(|&mid| mid != 0));
+    assert!(registered[0] != registered[1] && registered[0] != registered[2]
+        && registered[1] != registered[2]);
+
+    // Read the real modeled read-only table in the host fixture. Guest
+    // BLR executes the resolved traps; the guest does not dereference JNIEnv.
+    let env = guest.bridge.jni_env_ptr();
+    let table = guest.bridge.memory().read_u64(env).unwrap();
+    for (name, slot) in [
+        ("jni.FindClass", JNI_SLOT_FIND_CLASS),
+        ("jni.GetStaticMethodID", JNI_SLOT_GET_STATIC_METHOD_ID),
+        ("jni.CallStaticIntMethod", JNI_SLOT_CALL_STATIC_INT_METHOD),
+        ("jni.ExceptionCheck", JNI_SLOT_EXCEPTION_CHECK),
+        ("jni.ExceptionClear", JNI_SLOT_EXCEPTION_CLEAR),
+    ] {
+        let target = guest.bridge.memory().read_u64(table + slot as u64 * 8).unwrap();
+        assert_ne!(target, 0);
+        assert!(guest.imports.insert(name.to_owned(), target).is_none());
+    }
+
+    // Separate cells above the existing batch records (16 * 80 bytes).
+    const CLASS_CELL: u64 = DATA + 0x600;
+    const SIG_CELL: u64 = DATA + 0x640;
+    const WRONG_SIG_CELL: u64 = DATA + 0x650;
+    const UP_CELL: u64 = DATA + 0x660;
+    const CONTROL_CELL: u64 = DATA + 0x680;
+    const DOWN_CELL: u64 = DATA + 0x6a0;
+    for (address, bytes) in [
+        (CLASS_CELL, &b"com/example/dexshared/Branches\0"[..]),
+        (SIG_CELL, &b"()I\0"[..]),
+        (WRONG_SIG_CELL, &b"(I)I\0"[..]),
+        (UP_CELL, &b"countUp\0"[..]),
+        (CONTROL_CELL, &b"control\0"[..]),
+        (DOWN_CELL, &b"countDown\0"[..]),
+    ] {
+        guest.bridge.memory_mut().write(address, bytes).unwrap();
+    }
+    let resolved_class = guest.batch(&[("jni.FindClass", &[env, CLASS_CELL])])[0];
+    assert_eq!(resolved_class, class);
+    let resolved = guest.batch(&[
+        ("jni.GetStaticMethodID", &[env, resolved_class, UP_CELL, SIG_CELL]),
+        ("jni.GetStaticMethodID", &[env, resolved_class, CONTROL_CELL, SIG_CELL]),
+        ("jni.GetStaticMethodID", &[env, resolved_class, DOWN_CELL, SIG_CELL]),
+    ]);
+    assert_eq!(resolved, registered);
+
+    // An exact name with an unregistered signature must not resolve or run.
+    assert_eq!(guest.batch(&[
+        ("jni.GetStaticMethodID", &[env, resolved_class, CONTROL_CELL, WRONG_SIG_CELL]),
+        ("jni.ExceptionCheck", &[env]),
+    ]), [0, 1]);
+    assert_eq!(guest.bridge.pending_exception(), Some(("java/lang/NoSuchMethodError", "control(I)I")));
+    assert!(ledger.borrow().is_empty());
+    assert_eq!(guest.batch(&[
+        ("jni.ExceptionClear", &[env]),
+        ("jni.ExceptionCheck", &[env]),
+    ]), [0, 0]);
+
+    // Use guest-observed handles. The guest stores full X0 results in the
+    // actual existing ARM64 batch records. Two independent junk-register
+    // patterns must not affect any no-input DEX execution.
+    const RAW_A: [u64; 5] = [11, 22, 33, 44, 55];
+    const RAW_B: [u64; 5] = [101, 202, 303, 404, 505];
+    const NEGATIVE_X0: u64 = 0xffff_ffff_ffff_ffef;
+    let records = |raw: [u64; 5]| {
+        [0, 1, 2].map(|i| {
+            [env, resolved_class, resolved[i], raw[0], raw[1], raw[2], raw[3], raw[4]]
+        })
+    };
+    let a = records(RAW_A);
+    assert_eq!(guest.batch(&[
+        ("jni.CallStaticIntMethod", &a[0]),
+        ("jni.CallStaticIntMethod", &a[1]),
+        ("jni.CallStaticIntMethod", &a[2]),
+    ]), [42, NEGATIVE_X0, 42]);
+    let b = records(RAW_B);
+    assert_eq!(guest.batch(&[
+        ("jni.CallStaticIntMethod", &b[2]),
+        ("jni.CallStaticIntMethod", &b[0]),
+        ("jni.CallStaticIntMethod", &b[1]),
+    ]), [42, 42, NEGATIVE_X0]);
+
+    // Independent source/JVM values and disassembly-derived instruction
+    // counts in dex_shared, not constants returned by the callbacks.
+    assert_eq!(&*ledger.borrow(), &[
+        ("countUp", class, RAW_A, 42, 35),
+        ("control", class, RAW_A, -17, 20),
+        ("countDown", class, RAW_A, 42, 43),
+        ("countDown", class, RAW_B, 42, 43),
+        ("countUp", class, RAW_B, 42, 35),
+        ("control", class, RAW_B, -17, 20),
+    ]);
+    assert_eq!(guest.bridge.pending_exception(), None);
+    assert_eq!(guest.totals.trap_calls, 14);
+    assert_eq!(guest.totals.guest_instructions, 202);
+    println!(
+        "C0_JNI_RAW_DEX value_order=[42,-17,42,42,42,-17] dex_steps=[35,20,43,43,35,20] callback_count={} negative_x0={NEGATIVE_X0:#018x} guest_instructions={} trap_calls={} native_entries={} interpreter_steps={} signature_miss_cleared=true",
+        ledger.borrow().len(), guest.totals.guest_instructions, guest.totals.trap_calls,
+        guest.totals.native_entries, guest.totals.interpreter_steps,
+    );
+}
