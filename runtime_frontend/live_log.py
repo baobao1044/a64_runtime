@@ -72,8 +72,8 @@ class LogTail:
                 boundary = read_at(start - 1, 1) if start else b"\n"
                 raw = read_at(start, min(size - start, remaining))
                 visible = raw
-                if self._identity is None and boundary == b"\r" and raw.startswith(b"\n"):
-                    # The first bounded window starts inside one CRLF separator.
+                if start and boundary == b"\r" and raw.startswith(b"\n"):
+                    # The bounded reset window starts inside one CRLF separator.
                     visible = raw[1:]
                 elif start and boundary not in (b"\n", b"\r"):
                     _, sep, tail = raw.partition(b"\n")

@@ -57,6 +57,38 @@ class TailTest(unittest.TestCase):
                 self.assertEqual(tail.poll(), Update("\n\nnext\n"))
                 self.assertEqual(tail.poll(), Update())
 
+    def test_truncate_to_bounded_window_preserves_only_real_blank_lines(self):
+        # The second view still exceeds the window, but the original file was
+        # longer: poll detects the in-place truncate by size before seam reads.
+        seed = b"old row\r\n" * MAX_READ
+        capacity = MAX_READ - CHECK_BYTES - 1
+        hidden = b"hidden\r\n" * CHECK_BYTES + b"last hidden row"
+        for previous, real_blank in ((b"\r", b""), (b"\r", b"\r\n"), (b"\n", b"")):
+            with self.subTest(previous=previous, real_blank=real_blank):
+                self.path.write_bytes(seed)
+                tail = LogTail(self.path)
+                self.assertTrue(tail.poll().reset)
+                # The first byte inside the window is LF. After CR it belongs
+                # to the old separator; after LF it is a genuine empty line.
+                start, end = b"recent\r\n", b"\r\nlast\r\n"
+                padding = b"x" * (capacity - 1 - len(real_blank + start + end))
+                suffix = real_blank + start + padding + end
+                rewritten = hidden + previous + b"\n" + suffix
+                self.path.write_bytes(rewritten)
+                expected = ("\n" if previous == b"\n" else "") + suffix.decode("ascii").replace(
+                    "\r\n", "\n"
+                )
+                update = tail.poll()
+                self.assertTrue(update.reset)
+                self.assertFalse(update.pending or update.waiting)
+                self.assertEqual(update.text[:12], expected[:12])
+                self.assertEqual(update.text, expected)
+                self.assertEqual(self.path.read_bytes(), rewritten)
+                with self.path.open("ab") as fp:
+                    fp.write(b"after\r\n")
+                self.assertEqual(tail.poll(), Update("after\n"))
+                self.assertEqual(tail.poll(), Update())
+
     def test_large_append_has_per_tick_bound_and_catches_up(self):
         self.path.write_bytes(b"header\n")
         self.tail.poll()
