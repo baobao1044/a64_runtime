@@ -12863,7 +12863,7 @@ mod tests {
     /// - `libapp.so`: imports `helper_sum_and_tls`, `malloc`, `memcpy`, `free`; calls `JNIEnv`
     ///   (`GetVersion`, `NewStringUTF`, `GetStringUTFChars`, `ReleaseStringUTFChars`), reads
     ///   the copied string byte, frees allocations, and returns combined result in X0!
-    fn build_two_dso_bionic_jni_pair() -> (Vec<u8>, Vec<u8>) {
+    pub(super) fn build_two_dso_bionic_jni_pair() -> (Vec<u8>, Vec<u8>) {
         // --- 1. libhelper.so ---
         let mut helper = vec![0u8; 0x3000];
         helper[..4].copy_from_slice(b"\x7fELF");

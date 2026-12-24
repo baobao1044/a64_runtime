@@ -844,3 +844,262 @@ fn direct_guest_jni_raw_dex_result_selects_software_clear() {
         guest.totals.native_entries, guest.totals.interpreter_steps, ledger.borrow().len(),
     );
 }
+
+// Two test-owned AArch64 routines for the bridge's synchronous modeled child.
+// Control record offsets: row pointer 0, seed W 8, child TP 16,
+// initial TLS pair 24, mutated/reread pair 32, pthread ID 40, joined pointer 48.
+// The child uses MRS TPIDR_EL0, loads its actual template/BSS at TP+32/+36,
+// writes two RGBA8 pixels into the persistent caller row, mutates its own TLS
+// to 101/204, rereads and records them, and returns the caller row pointer.
+// No TLS/stack pointer is returned to the parent.
+const TLS_PIXEL_CHILD_PC: u64 = PC + 0x4000;
+const TLS_PIXEL_PARENT_PC: u64 = PC + 0x5000;
+const TLS_PIXEL_CHILD_WORDS: [u32; 22] = [
+    0xd53b_d048, 0x2944_0901, 0xf900_0808, 0x2903_0801, 0xb940_0803,
+    0xf940_0009, 0x0b03_0024, 0x5318_5c45, 0x2a05_0084, 0x52bf_e006,
+    0x2a06_0084, 0xb900_0124, 0x1100_0484, 0x1144_4084, 0xb900_0524,
+    0x5280_0ca1, 0x5280_1982, 0x2904_0901, 0x2944_0901, 0x2904_0801,
+    0xaa09_03e0, 0xd65f_03c0,
+];
+// Parent: x0=control, x1=child entry, x2=create, x3=join, x4=TexSubImage2D.
+// Save x19..24/x29/LR in a 64-byte frame, reserve another 16-byte aligned
+// outgoing slot. Check create/join success and joined row == caller row;
+// failures branch to index 36 before any GL call. The actual joined pointer
+// is stored at outgoing [SP] as the ninth texture argument; level 0, x=0,
+// y=1, w=2, h=1, RGBA/UNSIGNED_BYTE. Return joined pointer, restore the frame.
+const TLS_PIXEL_PARENT_WORDS: [u32; 43] = [
+    0xa9bc_7bfd, 0xa901_53f3, 0xa902_5bf5, 0xa903_63f7, 0xd100_43ff,
+    0xaa00_03f3, 0xaa01_03f4, 0xaa02_03f5, 0xaa03_03f6, 0xaa04_03f7,
+    0x9100_a260, 0xaa1f_03e1, 0xaa14_03e2, 0xaa13_03e3, 0xd63f_02a0,
+    0x3500_02a0, 0xf940_1660, 0x9100_c261, 0xd63f_02c0, 0x3500_0220,
+    0xf940_1a78, 0xf940_0268, 0xeb08_031f, 0x5400_01a1, 0xf900_03f8,
+    0x5281_bc20, 0x5280_0001, 0x5280_0002, 0x5280_0023, 0x5280_0044,
+    0x5280_0025, 0x5283_2106, 0x5282_8027, 0xd63f_02e0, 0xaa18_03e0,
+    0x1400_0002, 0x5280_0000, 0x9100_43ff, 0xa943_63f7, 0xa942_5bf5,
+    0xa941_53f3, 0xa8c4_7bfd, 0xd65f_03c0,
+];
+
+#[test]
+fn cooperative_child_tls_joined_row_updates_software_texture() {
+    // Existing test-only ET_DYN pair, unchanged: helper PT_TLS has a u32
+    // template 10, four zero-filled BSS bytes, 32-byte alignment.
+    let (helper, app) = super::tests::build_two_dso_bionic_jni_pair();
+    let mut bridge = BionicJniBridge::link(&[("libhelper.so", &helper), ("libapp.so", &app)]).unwrap();
+    for (pc, words) in [
+        (PC, WORDS.as_slice()),
+        (MAILBOX_BATCH9_PC, MAILBOX_BATCH9_WORDS.as_slice()),
+        (TLS_PIXEL_CHILD_PC, TLS_PIXEL_CHILD_WORDS.as_slice()),
+        (TLS_PIXEL_PARENT_PC, TLS_PIXEL_PARENT_WORDS.as_slice()),
+    ] {
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bridge.memory_mut().map(pc, code.len(), Perms::READ_EXECUTE, &code).unwrap();
+    }
+    bridge.memory_mut().map(DATA, 4096, Perms::READ_WRITE, &[]).unwrap();
+    let mut guest = Guest {
+        bridge, imports: BionicJniBridge::bionic_imports(), totals: Totals::default(),
+    };
+
+    const INITIAL_CELL: u64 = DATA + 0xc20;
+    const ROW_CELL: u64 = DATA + 0xd20;
+    const CTRL_CELL: u64 = DATA + 0xe20;
+    const CTRL_BYTES: usize = 56;
+    const ROW_BYTES: usize = 8;
+    const INITIAL: [u8; 16] = [
+        17, 34, 51, 255, 68, 85, 102, 128,
+        119, 136, 153, 64, 170, 187, 204, 32,
+    ];
+    // Independent literal expected frames. Row 0 (increasing guest y) is
+    // unchanged in both; row 1 comes from the child, not host pixel copying.
+    const SEED5_FRAME: [u8; 16] = [
+        17, 34, 51, 255, 68, 85, 102, 128,
+        15, 0, 0, 255, 16, 0, 17, 255,
+    ];
+    const SEED25_FRAME: [u8; 16] = [
+        17, 34, 51, 255, 68, 85, 102, 128,
+        35, 0, 0, 255, 36, 0, 17, 255,
+    ];
+
+    let parent_tp = guest.bridge.thread_pointer().unwrap();
+    let parent_tid = guest.bridge.tid();
+    assert_eq!(guest.bridge.memory().read_u32(parent_tp + 32), Ok(10));
+    assert_eq!(guest.bridge.memory().read_u32(parent_tp + 36), Ok(0));
+    // Same parent TLS sentinels as the existing cooperative TLS control.
+    guest.bridge.memory_mut().write_u32(parent_tp + 32, 41).unwrap();
+    guest.bridge.memory_mut().write_u32(parent_tp + 36, 102).unwrap();
+
+    // Static initial 2x2 software texture/FBO setup only. The new parent
+    // later uses the guest-returned row pointer, never this initial buffer.
+    guest.bridge.memory_mut().write(INITIAL_CELL - GUARD as u64, &[FILL; MAILBOX_GUARD_BYTES]).unwrap();
+    guest.bridge.memory_mut().write(INITIAL_CELL, &INITIAL).unwrap();
+    let dpy = guest.batch(&[("eglGetDisplay", &[0])])[0];
+    assert_ne!(dpy, 0);
+    assert_eq!(guest.batch(&[
+        ("eglInitialize", &[dpy, 0, 0]),
+        ("eglChooseConfig", &[dpy, 0, CFG_CELL, 1, CFG_CELL + 8]),
+    ]), [1, 1]);
+    let cfg = guest.bridge.memory().read_u64(CFG_CELL).unwrap();
+    assert_ne!(cfg, 0);
+    assert_eq!(guest.bridge.memory().read_u32(CFG_CELL + 8), Ok(1));
+    guest.attrs(ATTR_A, 2, 2);
+    let plane = guest.batch(&[
+        ("eglCreateContext", &[dpy, cfg, 0, 0]),
+        ("eglCreatePbufferSurface", &[dpy, cfg, ATTR_A]),
+    ]);
+    assert!(plane.iter().all(|&handle| handle != 0));
+    assert_eq!(guest.batch(&[("eglMakeCurrent", &[dpy, plane[1], plane[1], plane[0]])]), [1]);
+    assert_eq!(guest.bridge.gles().unwrap().backend_kind(), RenderBackendKind::Software);
+    assert!(guest.bridge.gles().unwrap().angle_info().is_none());
+    guest.query_dimensions(dpy, plane[1], 2, 2);
+    assert_eq!(guest.batch(&[("glGenTextures", &[1, MAILBOX_TEX])]), [0]);
+    let texture = u64::from(guest.bridge.memory().read_u32(MAILBOX_TEX).unwrap());
+    assert_ne!(texture, 0);
+    assert_eq!(guest.batch(&[("glBindTexture", &[0x0de1, texture])]), [0]);
+    assert_eq!(mailbox_batch9(&mut guest, &[
+        ("glGetError", &[]),
+        ("glTexImage2D", &[0x0de1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, INITIAL_CELL]),
+    ]), [0, 0]);
+    assert_eq!(guest.batch(&[("glGetError", &[]), ("glGenFramebuffers", &[1, MAILBOX_FBO])]), [0, 0]);
+    let fbo = u64::from(guest.bridge.memory().read_u32(MAILBOX_FBO).unwrap());
+    assert_ne!(fbo, 0);
+    assert_eq!(guest.batch(&[
+        ("glBindFramebuffer", &[0x8d40, fbo]),
+        ("glFramebufferTexture2D", &[0x8d40, 0x8ce0, 0x0de1, texture, 0]),
+    ]), [0, 0]);
+    let readback = |guest: &mut Guest, expected: &[u8; 16]| {
+        guest.init_readback(READ_A);
+        assert_eq!(guest.batch(&[
+            ("glCheckFramebufferStatus", &[0x8d40]),
+            ("glReadPixels", &[0, 0, 2, 2, 0x1908, 0x1401, READ_A]),
+            ("glGetError", &[]),
+        ]), [0x8cd5, 0, 0]);
+        let mut got = [0; SCRATCH];
+        guest.bridge.memory().read(READ_A - GUARD as u64, &mut got).unwrap();
+        assert_eq!(&got[..GUARD], &[FILL; GUARD]);
+        assert!(got[GUARD + 16..].iter().all(|&byte| byte == FILL));
+        let frame: [u8; 16] = got[GUARD..GUARD + 16].try_into().unwrap();
+        assert_eq!(&frame, expected);
+        frame
+    };
+    let initial_seen = readback(&mut guest, &INITIAL);
+    mailbox_guarded_bytes(&guest, INITIAL_CELL, &INITIAL);
+
+    let mapped = (guest.bridge.memory().mapped_bytes(), guest.bridge.memory().region_count());
+    let resources = (guest.bridge.live_alloc_count(), guest.bridge.live_alloc_bytes(),
+                     guest.bridge.active_thread_count(), guest.bridge.running_children);
+    assert_eq!((resources.2, resources.3), (0, 0));
+    let create = guest.imports["pthread_create"];
+    let join = guest.imports["pthread_join"];
+    let subimage = guest.imports["glTexSubImage2D"];
+    let mut child_tps = Vec::new();
+    let mut child_ids = Vec::new();
+    let mut ledger_pairs = Vec::new();
+    let mut returned = Vec::new();
+    let mut rows = Vec::new();
+    let mut frames = Vec::new();
+    let mut calls = Vec::new();
+
+    for (seed, expected) in [(5u32, SEED5_FRAME), (25u32, SEED25_FRAME)] {
+        // Both regions belong to the caller for the entire synchronous child
+        // lifetime. Only seed/row address and guard bytes are written by host.
+        guest.bridge.memory_mut().write(
+            ROW_CELL - GUARD as u64, &[FILL; 2 * GUARD + ROW_BYTES],
+        ).unwrap();
+        guest.bridge.memory_mut().write(
+            CTRL_CELL - GUARD as u64, &[FILL; 2 * GUARD + CTRL_BYTES],
+        ).unwrap();
+        guest.bridge.memory_mut().write_u64(CTRL_CELL, ROW_CELL).unwrap();
+        guest.bridge.memory_mut().write_u32(CTRL_CELL + 8, seed).unwrap();
+
+        let before = guest.bridge.dbt_test_steps;
+        let run = guest.bridge.call(
+            TLS_PIXEL_PARENT_PC, &[CTRL_CELL, TLS_PIXEL_CHILD_PC, create, join, subimage], 128,
+        ).unwrap();
+        let after = guest.bridge.dbt_test_steps;
+        let (retired, native, interpreted) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        // 42 successful parent words, 22 nested child words and three traps.
+        assert_eq!((run.x0, run.instructions, run.trap_calls, retired), (ROW_CELL, 67, 3, 67));
+        if NATIVE {
+            assert!(native > 0 && interpreted == 0, "{native}/{interpreted}");
+        } else {
+            assert_eq!((native, interpreted), (0, 67));
+        }
+        guest.totals.guest_instructions += retired;
+        guest.totals.trap_calls += run.trap_calls;
+        guest.totals.native_entries += native;
+        guest.totals.interpreter_steps += interpreted;
+        calls.push((run.instructions, run.trap_calls));
+
+        let mut ctl = [0; 2 * GUARD + CTRL_BYTES];
+        guest.bridge.memory().read(CTRL_CELL - GUARD as u64, &mut ctl).unwrap();
+        assert_eq!(&ctl[..GUARD], &[FILL; GUARD]);
+        assert_eq!(&ctl[GUARD + CTRL_BYTES..], &[FILL; GUARD]);
+        let ctl = &ctl[GUARD..GUARD + CTRL_BYTES];
+        let at64 = |off: usize| u64::from_le_bytes(ctl[off..off + 8].try_into().unwrap());
+        let at32 = |off: usize| u32::from_le_bytes(ctl[off..off + 4].try_into().unwrap());
+        let child_tp = at64(16);
+        let child_id = at64(40);
+        let joined = at64(48);
+        assert_eq!(at64(0), ROW_CELL);
+        assert_eq!(at32(8), seed);
+        assert_eq!(&ctl[12..16], &[FILL; 4]);
+        assert_eq!((at32(24), at32(28)), (10, 0));
+        assert_eq!((at32(32), at32(36)), (101, 204));
+        assert!(child_tp != 0 && child_tp != parent_tp && !child_tps.contains(&child_tp));
+        assert!(child_id != 0 && child_id != parent_tid && !child_ids.contains(&child_id));
+        assert_eq!((joined, run.x0), (ROW_CELL, ROW_CELL));
+        ledger_pairs.push([at32(24), at32(28), at32(32), at32(36)]);
+        child_tps.push(child_tp);
+        child_ids.push(child_id);
+        returned.push(joined);
+
+        let mut row = [0; 2 * GUARD + ROW_BYTES];
+        guest.bridge.memory().read(ROW_CELL - GUARD as u64, &mut row).unwrap();
+        assert_eq!(&row[..GUARD], &[FILL; GUARD]);
+        assert_eq!(&row[GUARD + ROW_BYTES..], &[FILL; GUARD]);
+        let row: [u8; ROW_BYTES] = row[GUARD..GUARD + ROW_BYTES].try_into().unwrap();
+        assert_eq!(row.as_slice(), &expected[8..]);
+        rows.push(row);
+
+        // The modeled child is already finished and joined. Its TLS/stack
+        // resources are reclaimed while the parent TLS and caller row remain.
+        // There is no claim that the joined bookkeeping record was erased.
+        assert_eq!((guest.bridge.thread_pointer(), guest.bridge.tid()), (Some(parent_tp), parent_tid));
+        assert_eq!(guest.bridge.memory().read_u32(parent_tp + 32), Ok(41));
+        assert_eq!(guest.bridge.memory().read_u32(parent_tp + 36), Ok(102));
+        assert!(guest.bridge.memory().ensure_unmapped(child_tp, 40).is_ok());
+        assert_eq!((guest.bridge.memory().mapped_bytes(), guest.bridge.memory().region_count()), mapped);
+        assert_eq!((guest.bridge.live_alloc_count(), guest.bridge.live_alloc_bytes(),
+                    guest.bridge.active_thread_count(), guest.bridge.running_children), resources);
+        assert_eq!((run.live_alloc_count, run.live_alloc_bytes), (resources.0, resources.1));
+
+        // No host upload of this row or pointer: parent already updated the
+        // live texture using the guest-observed pthread_join result.
+        frames.push(readback(&mut guest, &expected));
+        mailbox_guarded_bytes(&guest, INITIAL_CELL, &INITIAL);
+    }
+    assert_eq!(child_tps.len(), 2);
+    assert_eq!(guest.batch(&[
+        ("glBindFramebuffer", &[0x8d40, 0]),
+        ("glDeleteFramebuffers", &[1, MAILBOX_FBO]),
+        ("glDeleteTextures", &[1, MAILBOX_TEX]),
+        ("glGetError", &[]),
+        ("eglMakeCurrent", &[dpy, 0, 0, 0]),
+        ("eglDestroySurface", &[dpy, plane[1]]),
+        ("eglDestroyContext", &[dpy, plane[0]]),
+        ("eglTerminate", &[dpy]),
+    ]), [0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(guest.bridge.gles().unwrap().surface_dimensions(), None);
+    println!(
+        concat!(
+            "C0_TLS_JOIN_PIXELS {{\"initial\":{:?},\"frames\":{:?},\"child_rows\":{:?},",
+            "\"initial_and_reread_tls\":{:?},\"child_tps\":{:?},\"child_ids\":{:?},\"joined_ptrs\":{:?},",
+            "\"parent_tls\":[41,102],\"nested_arm_retired_traps\":{:?},\"guest_instructions\":{},",
+            "\"trap_calls\":{},\"native_entries\":{},\"interpreter_steps\":{},\"resource_cleanup\":true,",
+            "\"guards\":true,\"modeled_synchronous_child\":true}}"
+        ),
+        initial_seen, frames, rows, ledger_pairs, child_tps, child_ids, returned,
+        calls.iter().map(|&(retired, traps)| [retired, traps]).collect::<Vec<_>>(),
+        guest.totals.guest_instructions, guest.totals.trap_calls,
+        guest.totals.native_entries, guest.totals.interpreter_steps,
+    );
+}
