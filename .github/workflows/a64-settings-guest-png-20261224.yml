@@ -1,0 +1,290 @@
+name: Owned original Settings guest PNG capture
+
+on:
+  push:
+    branches:
+      - dot/a64-settings-guest-png-20261224
+    paths:
+      - .github/workflows/a64-settings-guest-png-20261224.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verified-settings-capture:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    if: github.repository == 'baobao1044/a64_runtime' && github.ref_name == 'dot/a64-settings-guest-png-20261224'
+    steps:
+      - name: Checkout exact public candidate and owned build fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e2e753b5d70d9dbc28e07041ceab5a9840acf59b
+          path: runtime
+          fetch-depth: 1
+          persist-credentials: false
+          lfs: false
+          submodules: false
+      - name: Verify original owned artifact metadata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $a = Invoke-RestMethod -Uri 'https://api.github.com/repos/baobao1044/a64_runtime/actions/artifacts/17462832469' -Headers @{Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'} -MaximumRedirection 0
+          if ($a.id -ne 17462832469 -or $a.workflow_run.id -ne 50858470631 -or $a.name -ne 'settings-summary-agp-apk' -or $a.expired -or $a.size_in_bytes -ne 7504 -or $a.digest -cne 'sha256:b24b409179d329b6bccbbdf8cb3c4aa54c8b52405f2d099cf53e0ddb60d54e96') { throw 'Original owned artifact metadata mismatch' }
+          Write-Host 'Verified original owned artifact ID 17462832469, run 50858470631, archive digest'
+      - name: Get only the original signed Settings artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: baobao1044/a64_runtime
+          run-id: '50858470631'
+          artifact-ids: '17462832469'
+          merge-multiple: true
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: inputs/settings
+      - name: Build exact ordinary locked Windows Release
+        shell: pwsh
+        working-directory: runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne 'e2e753b5d70d9dbc28e07041ceab5a9840acf59b') { throw 'Candidate checkout mismatch' }
+          if ((git rev-parse 'HEAD:Cargo.lock') -ne '643657d294abaccc1a95b84df0e8d708b52dbe20') { throw 'Locked dependency pin mismatch' }
+          $toolchain = '1.100.1-x86_64-pc-windows-msvc'
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned official Rust toolchain unavailable' }
+          $version = (rustup run $toolchain rustc -Vv)
+          if ($LASTEXITCODE -ne 0 -or $version -notcontains 'release: 1.100.1' -or $version -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Rust host/release mismatch' }
+          $version | Write-Host
+          rustup run $toolchain cargo build --offline --locked --release --bin a64_runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Release build failed' }
+          git diff --quiet HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked candidate changed' }
+      - name: Run verified signed guest and rasterize only its actual frames
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $scratch = Join-Path $env:RUNNER_TEMP ('owned guest frame ' + [guid]::NewGuid().ToString('N'))
+          $capture = Join-Path $env:RUNNER_TEMP ('capture-settings-' + [guid]::NewGuid().ToString('N') + '.py')
+          $program = @'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          
+          CANDIDATE = "e2e753b5d70d9dbc28e07041ceab5a9840acf59b"
+          TREE = "bb148fdaa3bcbb5392abd0aec8aeab9280d4e7df"
+          APK_PIN = "0aaed041ef79486c8eb000faa1540dcb685ac2dc7012af878cbc4190ec415dd9"
+          ARCHIVE_PIN = "b24b409179d329b6bccbbdf8cb3c4aa54c8b52405f2d099cf53e0ddb60d54e96"
+          SVG_NS = "http://www.w3.org/2000/svg"
+          stage = "preflight"
+          
+          def check(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          def digest(path):
+              with path.open("rb") as stream:
+                  value = hashlib.file_digest(stream, "sha256").hexdigest()
+              return value
+          
+          def output(argv, cwd=None, timeout=30):
+              result = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, timeout=timeout)
+              check(result.returncode == 0, "command failed")
+              return result.stdout
+          
+          class CaptureReader:
+              """Only record bytes returned unchanged to the existing frame parser."""
+              def __init__(self, stream):
+                  self.stream = stream
+                  self.raw = None
+              def readline(self, n=-1):
+                  return self.stream.readline(n)
+              def read(self, n=-1):
+                  self.raw = self.stream.read(n)
+                  return self.raw
+              def close(self):
+                  self.stream.close()
+          
+          def main():
+              global stage
+              check(os.name == "nt" and sys.platform == "win32" and platform.python_implementation() == "CPython"
+                    and platform.machine().upper() in ("AMD64", "X86_64") and struct.calcsize("P") == 8
+                    and sys.version_info[:2] == (3, 12), "native Windows CPython prerequisite")
+              source, apk, proof, scratch = (Path(v).resolve() for v in sys.argv[1:])
+              check(output(["git", "rev-parse", "HEAD"], source).decode().strip() == CANDIDATE, "source pin")
+              check(output(["git", "rev-parse", "HEAD^{tree}"], source).decode().strip() == TREE, "tree pin")
+              output(["git", "diff", "--quiet", "HEAD", "--"], source)
+              exe = source / "target" / "release" / "a64_runtime.exe"
+              check(exe.is_file() and apk.is_file(), "worker inputs missing")
+              check([p.name for p in apk.parent.glob("*.apk")] == [apk.name], "unexpected APK")
+              check(apk.stat().st_size == 10359 and digest(apk) == APK_PIN, "original signed APK pin")
+              check((apk.parent / "SHA256SUMS").read_text(encoding="utf-8").splitlines() ==
+                    [f"{APK_PIN}  {apk.name}"], "artifact manifest pin")
+              exe_pin = digest(exe)
+              sys.path.insert(0, str(source))
+              from runtime_frontend import portable_input as pi
+              from runtime_frontend import probe_settings_input as oracle
+              for mod, name in ((pi, "portable_input.py"), (oracle, "probe_settings_input.py")):
+                  check(Path(mod.__file__).resolve() == source / "runtime_frontend" / name, "exact helper source")
+              check(oracle.owned_digest(apk) == APK_PIN, "owned APK")
+              magick = shutil.which("magick.exe")
+              check(magick is not None, "preinstalled renderer unavailable")
+              magick_version = output([magick, "-version"]).decode("utf-8", "strict").splitlines()[0]
+              formats = output([magick, "-list", "format"]).decode("utf-8", "replace")
+              check(re.search(r"(?m)^\s*MSVG\*?\s+", formats) is not None, "internal MSVG unavailable")
+              proof.mkdir()
+              scratch.mkdir()
+              children = {"children": []}
+              states, selected = [], {}
+              def attach():
+                  pipe = pi.Pipe.launch(settings_apk=apk, exe=exe)
+                  pipe.timeout = 20
+                  tap = CaptureReader(pipe.process.stdout)
+                  pipe.process.stdout = tap
+                  return pipe, tap
+              def take(tap, call, name, kind, counter, choose=False):
+                  global stage
+                  stage = name
+                  tap.raw = None
+                  frame = call()
+                  if name.startswith("summary"):
+                      oracle.summary(frame, counter)
+                  else:
+                      oracle.settings(frame, counter, kind)
+                  check(frame.kind == kind, "frame response kind")
+                  check((kind == "back" and frame.steps == 0) or
+                        (kind != "back" and 0 < frame.steps <= 4096), "actual guest instruction count")
+                  raw = tap.raw
+                  check(isinstance(raw, bytes) and 0 < len(raw) <= pi.MAX_SVG, "actual frame bytes")
+                  check(raw.endswith(b"\n") and not any(b in raw for b in (b"<!", b"<?", b"\x00")), "inert SVG")
+                  # Original read_frame already validated the exact allowed SVG shape,
+                  # text, namespace, attributes and frame markers before returning.
+                  root = ET.fromstring(raw)
+                  check(root.tag == "{" + SVG_NS + "}svg" and root.attrib == pi.ROOT_ATTRS, "renderable frame shape")
+                  rows = [{"text": row.text, "button": row.button} for row in frame.rows]
+                  rec = {"state": name, "frame_kind": kind, "guest_steps": frame.steps,
+                         "rows": rows, "svg_bytes": len(raw), "svg_sha256": sha(raw)}
+                  states.append(rec)
+                  if choose:
+                      # Only remove nonvisual live routing handles, as the project's
+                      # existing preserve_svg does. The rendered text/geometry are intact.
+                      for el in root.iter():
+                          el.attrib.pop("data-action", None)
+                      ET.register_namespace("", SVG_NS)
+                      sanitized = ET.tostring(root, encoding="utf-8")
+                      check(re.search(rb"[0-9a-f]{72}", sanitized) is None, "routing handles removed")
+                      selected[name] = (sanitized, rec)
+                  return frame
+              stage = "boot verified original"
+              pipe, tap = attach()
+              healthy = False
+              try:
+                  boot = take(tap, pipe.boot, "settings_0", "boot", 0)
+                  one = take(tap, lambda: pipe.click(boot, 2), "settings_1", "click", 1)
+                  two = take(tap, lambda: pipe.click(one, 2), "settings_2", "click", 2, True)
+                  first = take(tap, lambda: pipe.click(two, 3), "summary_2", "click", 2)
+                  restored = take(tap, lambda: pipe.back(first), "back_settings_2", "back", 2)
+                  three = take(tap, lambda: pipe.click(restored, 2), "settings_3", "click", 3)
+                  take(tap, lambda: pipe.click(three, 3), "summary_3", "click", 3, True)
+                  healthy = True
+              finally:
+                  oracle.shutdown(pipe, healthy, children)
+              stage = "cold verified original"
+              cold, tap = attach()
+              healthy = False
+              try:
+                  take(tap, cold.boot, "cold_settings_0", "boot", 0)
+                  healthy = True
+              finally:
+                  oracle.shutdown(cold, healthy, children)
+              check(len(children["children"]) == 2 and all(r["reaped"] and r["returncode"] == 0
+                    for r in children["children"]), "verified workers exited cleanly")
+              check(oracle.owned_digest(apk) == APK_PIN and digest(exe) == exe_pin, "original input and binary unchanged")
+              output(["git", "diff", "--quiet", "HEAD", "--"], source)
+              check(set(selected) == {"settings_2", "summary_3"}, "two actual selected frames")
+              captures = []
+              for name, (sanitized, rec) in selected.items():
+                  stage = "rasterize " + name
+                  svg = scratch / (name + ".svg")
+                  png = proof / (name + ".png")
+                  svg.write_bytes(sanitized)
+                  output([magick, "-background", "none", "-density", "96",
+                          "MSVG:" + str(svg), "-strip", "PNG32:" + str(png)], timeout=45)
+                  payload = png.read_bytes()
+                  check(33 <= len(payload) <= 2 * 1024 * 1024 and payload[:8] == b"\x89PNG\r\n\x1a\n"
+                        and payload[12:16] == b"IHDR", "bounded actual PNG")
+                  dims = struct.unpack(">II", payload[16:24])
+                  check(dims == (360, 640) and payload[24:26] == b"\x08\x06", "exact PNG RGBA dimensions")
+                  pixels = output([magick, png, "-depth", "8", "RGBA:-"], timeout=30)
+                  check(len(pixels) == 360 * 640 * 4, "decoded RGBA pixels")
+                  # Fail if the real raster lacks dark text ink in the title or each
+                  # validated visible row. This is inspection, not generated drawing.
+                  for baseline in [66, *[104 + 26 * i for i in range(len(rec["rows"]))]]:
+                      ink = 0
+                      for y in range(baseline - 16, baseline + 3):
+                          for x in range(25, 330):
+                              i = (y * 360 + x) * 4
+                              if pixels[i+3] >= 220 and max(pixels[i:i+3]) <= 100:
+                                  ink += 1
+                      check(ink >= 3, "missing rasterized visible text")
+                  captures.append({"state": name, "file": png.name, "width": dims[0], "height": dims[1],
+                                   "bytes": len(payload), "png_sha256": sha(payload),
+                                   "svg_sha256": rec["svg_sha256"], "sanitized_svg_sha256": sha(sanitized)})
+              check(len({r["png_sha256"] for r in captures}) == 2, "distinct actual guest frames")
+              report = {
+                  "kind": "Actual guest-driven host runtime SVG rasterized to PNG; not Android or desktop screenshot",
+                  "source_commit": CANDIDATE, "source_tree": TREE,
+                  "rust_toolchain": "1.100.1-x86_64-pc-windows-msvc",
+                  "ci_workflow_sha": os.environ.get("GITHUB_SHA", ""),
+                  "binary_sha256": exe_pin, "binary_bytes": exe.stat().st_size,
+                  "runtime_command": "a64_runtime.exe apk-portable-input-verified settings-summary.apk " + APK_PIN,
+                  "artifact_run_id": 50858470631, "artifact_id": 17462832469,
+                  "artifact_archive_sha256": ARCHIVE_PIN,
+                  "apk_bytes": 10359, "apk_sha256_before": APK_PIN, "apk_sha256_after": digest(apk),
+                  "host": platform.platform(), "machine": platform.machine(),
+                  "python": sys.version.split()[0], "renderer": magick_version, "renderer_coder": "MSVG",
+                  "states": states, "children": children["children"], "captures": captures,
+                  "real_android_device": False, "visible_desktop": False, "owner_pc": False
+              }
+              (proof / "receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+              check({p.name for p in proof.iterdir()} == {"settings_2.png", "summary_3.png", "receipt.json"},
+                    "output allowlist")
+              print("Verified original signed Settings guest: 0 -> 1 -> 2 -> Summary: 2 -> Back/2 -> 3 -> Summary: 3; cold 0")
+              print(json.dumps(report, separators=(",", ":")))
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as ex:
+                  # Never serialize the worker's frames, routes, local paths or stderr.
+                  print(f"Capture stopped at {stage}: {type(ex).__name__}", file=sys.stderr)
+                  raise SystemExit(1) from None
+          '@
+          [IO.File]::WriteAllText($capture, $program, [Text.UTF8Encoding]::new($false))
+          & $python -B $capture runtime inputs/settings/settings-summary.apk proof $scratch
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticated guest capture failed' }
+      - name: Publish only actual guest PNGs and bounded provenance receipt
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: owned-settings-actual-guest-png-c24
+          path: |
+            proof/settings_2.png
+            proof/summary_3.png
+            proof/receipt.json
+          if-no-files-found: error
+          retention-days: 30
