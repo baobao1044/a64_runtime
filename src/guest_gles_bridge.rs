@@ -8314,7 +8314,7 @@ impl GuestGlesContext {
                         (f32::from(t.rgba8[t_off + 2]) / 255.0) * color_scale[2],
                         (f32::from(t.rgba8[t_off + 3]) / 255.0) * color_scale[3],
                     ];
-                    if !cfg.blend_enabled && cfg.scissor.is_none() && !cfg.depth_test {
+                    if !cfg.blend_enabled && cfg.scissor.is_none() && !cfg.depth_test && !cfg.stencil_test {
                         let s_off = ((py as usize) * (surf.width as usize) + (px as usize)) * 4;
                         for c in 0..4 {
                             if cfg.color_mask[c] {
@@ -13808,6 +13808,108 @@ mod tests {
             (4, 4, 0)
         );
         assert_eq!(window.present_count(), 0);
+    }
+
+    fn setup_legacy_textured_stencil_draw() -> (GuestGlesContext, GuestMemory, [u8; 16]) {
+        let mut mem = GuestMemory::new();
+        // The same legacy Stage 2A setup as clear_draw_solid_textured_and_guest_readback:
+        // a valid bound program and buffer, but no enabled vertex attributes.
+        let vs = b"#version 300 es\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position=vec4(pos,0.0,1.0); }\n";
+        let fs = b"#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nout vec4 o;\nvoid main(){ o=u_color; }\n";
+        let verts: Vec<u8> = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0]
+            .iter().flat_map(|f| f.to_le_bytes()).collect();
+        let tex = [
+            18, 34, 56, 0, 92, 107, 120, 64,
+            125, 144, 169, 192, 202, 222, 244, 255,
+        ];
+        mem.map(0x1_0000, vs.len(), Perms::READ, vs).unwrap();
+        mem.map(0x1_1000, fs.len(), Perms::READ, fs).unwrap();
+        mem.map(0x1_2000, verts.len(), Perms::READ, &verts).unwrap();
+        mem.map(0x1_3000, tex.len(), Perms::READ, &tex).unwrap();
+        mem.map(0x3_0000, tex.len(), Perms::READ_WRITE, &[]).unwrap();
+        let mut gl = GuestGlesContext::new();
+        assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
+        gl.create_surface(2, 2).unwrap();
+        let vertex = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len()).unwrap();
+        let fragment = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len()).unwrap();
+        let program = gl.create_program(vertex, fragment).unwrap();
+        gl.use_program(program).unwrap();
+        let buffer = gl.upload_buffer(&mem, 0x1_2000, verts.len(), 8).unwrap();
+        gl.bind_buffer(buffer).unwrap();
+        let texture = gl.upload_texture_rgba8(&mem, 0x1_3000, 2, 2).unwrap();
+        gl.bind_texture(Some(texture)).unwrap();
+        gl.set_uniform_4f("u_color", [1.0; 4]).unwrap();
+        gl.clear_color(0.0, 0.0, 1.0, 1.0);
+        gl.clear_stencil(0xa5);
+        gl.stencil_mask(0xff);
+        gl.clear_mask_all(true, false, true).unwrap();
+        gl.stencil_mask(0x0f);
+        gl.reset_draw_stats();
+        (gl, mem, tex)
+    }
+
+    #[test]
+    fn legacy_textured_draw_applies_stencil_fail_op_and_rejects_pixels() {
+        // The full-surface scissor changes no coverage and forces the ordinary
+        // fragment path. Both routes must reject all four fragments.
+        for scissored in [true, false] {
+            let (mut gl, mut mem, _) = setup_legacy_textured_stencil_draw();
+            gl.scissor(0, 0, 2, 2).unwrap();
+            gl.set_scissor_test(scissored);
+            gl.set_stencil_test(true);
+            gl.stencil_func(StencilFunc::Never, 0x37, 0xff);
+            gl.stencil_op(StencilOp::Replace, StencilOp::Keep, StencilOp::Zero);
+            gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
+            let observed = (
+                read_square_software_pixels(&gl, &mut mem, 2),
+                gl.read_stencil_u8(2, 2).unwrap(),
+                gl.draw_stats(),
+            );
+            let expected = (
+                [0, 0, 255, 255].repeat(4),
+                vec![0xa7; 4], // Replace low nibble only (0xa5 -> 0xa7).
+                DrawStats {
+                    draw_calls: 1,
+                    vertices_submitted: 3,
+                    primitives_rasterized: 1,
+                    fragments_stencil_rejected: 4,
+                    ..DrawStats::default()
+                },
+            );
+            assert_eq!(observed, expected, "full scissor enabled: {scissored}");
+        }
+    }
+
+    #[test]
+    fn legacy_textured_draw_applies_stencil_pass_op_only_when_enabled() {
+        for enabled in [false, true] {
+            for scissored in [true, false] {
+                let (mut gl, mut mem, tex) = setup_legacy_textured_stencil_draw();
+                gl.scissor(0, 0, 2, 2).unwrap();
+                gl.set_scissor_test(scissored);
+                gl.set_stencil_test(enabled);
+                gl.stencil_func(StencilFunc::Always, 0x3c, 0xff);
+                gl.stencil_op(StencilOp::Zero, StencilOp::Keep, StencilOp::Replace);
+                gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
+                let observed = (
+                    read_square_software_pixels(&gl, &mut mem, 2),
+                    gl.read_stencil_u8(2, 2).unwrap(),
+                    gl.draw_stats(),
+                );
+                let expected = (
+                    tex.to_vec(),
+                    vec![if enabled { 0xac } else { 0xa5 }; 4],
+                    DrawStats {
+                        draw_calls: 1,
+                        vertices_submitted: 3,
+                        primitives_rasterized: 1,
+                        fragments_written: 4,
+                        ..DrawStats::default()
+                    },
+                );
+                assert_eq!(observed, expected, "stencil enabled: {enabled}, full scissor enabled: {scissored}");
+            }
+        }
     }
 
     #[test]
