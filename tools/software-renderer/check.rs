@@ -3,3 +3,5 @@
 mod guest_gles_bridge;
 #[path = "../../src/guest_mem.rs"]
 mod guest_mem;
+
+mod pipeline_sequence;

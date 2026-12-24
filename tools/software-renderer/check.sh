@@ -46,28 +46,27 @@ printf 'Compiler diagnostics (including any warnings): %s\n' "$compile_log"
 
 # Keep this list explicit: other compiled tests must never be run by this tool.
 set -- \
-    resize_waits_for_post_then_delivers_the_next_frame_at_the_new_size \
-    destroyed_surface_consumes_resize_and_existing_drop_counter_is_unchanged \
-    software_rgba8_frame_preserves_subsequent_triangle_draw \
-    software_rgba8_frame_preserves_captured_layout_and_ignores_caller_divisors \
-    stroke_rect_and_ui_box_composite_each_outline_pixel_once \
-    stroke_rect_clips_and_covers_thick_and_single_pixel_outlines_once \
-    ui_boxes_clear_replaces_reused_and_fresh_pixels \
-    ui_boxes_clear_respects_short_storage_and_layer_blending \
-    scaled_nearest_blit_honors_scissor_and_keeps_original_coordinates \
-    scaled_linear_blit_honors_scissor_without_remapping_source \
-    software_typed_read_pixels_uses_read_binding_when_sizes_match \
-    software_typed_read_pixels_validates_read_dimensions_before_writing
+    guest_gles_bridge::tests::resize_waits_for_post_then_delivers_the_next_frame_at_the_new_size \
+    guest_gles_bridge::tests::destroyed_surface_consumes_resize_and_existing_drop_counter_is_unchanged \
+    guest_gles_bridge::tests::software_rgba8_frame_preserves_subsequent_triangle_draw \
+    guest_gles_bridge::tests::software_rgba8_frame_preserves_captured_layout_and_ignores_caller_divisors \
+    guest_gles_bridge::tests::stroke_rect_and_ui_box_composite_each_outline_pixel_once \
+    guest_gles_bridge::tests::stroke_rect_clips_and_covers_thick_and_single_pixel_outlines_once \
+    guest_gles_bridge::tests::ui_boxes_clear_replaces_reused_and_fresh_pixels \
+    guest_gles_bridge::tests::ui_boxes_clear_respects_short_storage_and_layer_blending \
+    guest_gles_bridge::tests::scaled_nearest_blit_honors_scissor_and_keeps_original_coordinates \
+    guest_gles_bridge::tests::scaled_linear_blit_honors_scissor_without_remapping_source \
+    guest_gles_bridge::tests::software_typed_read_pixels_uses_read_binding_when_sizes_match \
+    guest_gles_bridge::tests::software_typed_read_pixels_validates_read_dimensions_before_writing \
+    pipeline_sequence::scissored_two_pass_renderbuffer_readback
 
-for name do
-    qualified=guest_gles_bridge::tests::$name
+for qualified do
     matches=$(grep -F -x -c "$qualified: test" "$work/tests.txt" || :)
     [ "$matches" = 1 ] || fail "Expected exactly one compiled test named $qualified; no tests were run."
 done
 
-for name do
-    qualified=guest_gles_bridge::tests::$name
-    log=$work/$name.log
+for qualified do
+    log=$work/${qualified##*::}.log
     if ! "$binary" --exact "$qualified" --color never --test-threads 1 >"$log" 2>&1; then
         cat "$log" >&2
         fail "Failed: $qualified"
