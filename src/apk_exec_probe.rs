@@ -1801,7 +1801,11 @@ impl<'a> Vm<'a> {
         {
             return true;
         }
-        if sub == "Ljava/util/concurrent/LinkedBlockingQueue;"
+        if matches!(
+            sub,
+            "Ljava/util/concurrent/LinkedBlockingQueue;"
+                | "Ljava/util/concurrent/ArrayBlockingQueue;"
+        )
             && matches!(
                 target,
                 "Ljava/util/concurrent/BlockingQueue;"
@@ -3550,15 +3554,18 @@ impl<'a> Vm<'a> {
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
                 "Ljava/util/concurrent/LinkedBlockingQueue;"
-                | "Ljava/util/concurrent/LinkedBlockingDeque;" => {
+                | "Ljava/util/concurrent/LinkedBlockingDeque;"
+                | "Ljava/util/concurrent/ArrayBlockingQueue;" => {
                     let kind = if class == "Ljava/util/concurrent/LinkedBlockingDeque;" {
                         "LinkedBlockingDeque"
+                    } else if class == "Ljava/util/concurrent/ArrayBlockingQueue;" {
+                        "ArrayBlockingQueue"
                     } else {
                         "LinkedBlockingQueue"
                     };
                     let mut cap = MAX_COLLECTION_ITEMS;
                     let mut items = VecDeque::new();
-                    if proto == "(I)V" {
+                    if proto == "(I)V" || proto == "(IZ)V" || proto == "(IZLjava/util/Collection;)V" {
                         let req = args.get(1).map_or(0, Value::as_i32);
                         if req <= 0 {
                             let exc = self.alloc_exception(
@@ -8818,6 +8825,82 @@ impl<'a> Vm<'a> {
             ("Landroid/app/Activity;", "getIntent", "()Landroid/content/Intent;") => {
                 let id = self.ensure_launcher_intent()?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "registerReceiver",
+                _,
+            ) => {
+                self.record_call("hook Context.registerReceiver() -> null [sandboxed]".into());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "unregisterReceiver",
+                "(Landroid/content/BroadcastReceiver;)V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/ref/ReferenceQueue;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/ref/ReferenceQueue;", "poll", "()Ljava/lang/ref/Reference;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/content/IntentFilter;", _, _) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "IntentFilter null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let id = *id;
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("<init>", "()V") => {
+                        self.lists.entry(id).or_default();
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("<init>", "(Ljava/lang/String;)V") => {
+                        let actions = self.lists.entry(id).or_default();
+                        if let Some(a) = args.get(1)
+                            && !a.is_null_ref()
+                            && actions.len() < MAX_COLLECTION_ITEMS
+                        {
+                            actions.push(a.clone());
+                        }
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("addAction", "(Ljava/lang/String;)V") => {
+                        let actions = self.lists.entry(id).or_default();
+                        if let Some(a) = args.get(1)
+                            && !a.is_null_ref()
+                            && actions.len() < MAX_COLLECTION_ITEMS
+                        {
+                            actions.push(a.clone());
+                        }
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("addCategory" | "addDataScheme", "(Ljava/lang/String;)V") => {
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("hasAction", "(Ljava/lang/String;)Z") => {
+                        let target = args.get(1).cloned().unwrap_or(Value::Null);
+                        let found = self
+                            .lists
+                            .get(&id)
+                            .is_some_and(|v| v.iter().any(|x| x.same_ref(&target)));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(found))))));
+                    }
+                    ("countActions", "()I") => {
+                        let n = self.lists.get(&id).map_or(0, Vec::len) as i32;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(n)))));
+                    }
+                    _ => {}
+                }
             }
             ("Landroid/content/Intent;", _, _) => {
                 if let Some(outcome) = self.handle_intent_op(&sig.name, &sig.proto, args)? {
