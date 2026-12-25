@@ -7627,6 +7627,18 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(val)))));
             }
+            (
+                "Landroid/content/SharedPreferences;",
+                "registerOnSharedPreferenceChangeListener"
+                | "unregisterOnSharedPreferenceChangeListener",
+                "(Landroid/content/SharedPreferences$OnSharedPreferenceChangeListener;)V",
+            ) => {
+                self.record_call(format!(
+                    "hook SharedPreferences.{}() [sandboxed]",
+                    sig.name
+                ));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Landroid/content/SharedPreferences;", "getAll", "()Ljava/util/Map;") => {
                 let Some(Value::Obj(pid)) = args.first() else {
                     let exc = self.alloc_exception(
@@ -8561,6 +8573,22 @@ impl<'a> Vm<'a> {
                 | "Landroid/content/ContextWrapper;"
                 | "Landroid/app/Activity;"
                 | "Landroid/app/Application;",
+                "getSystemService",
+                "(Ljava/lang/Class;)Ljava/lang/Object;",
+            ) => {
+                let name = args
+                    .get(1)
+                    .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
+                self.record_call(format!(
+                    "hook Context.getSystemService({name}) -> null [sandboxed]"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
                 "getPackageManager",
                 "()Landroid/content/pm/PackageManager;",
             ) => {
@@ -8630,6 +8658,27 @@ impl<'a> Vm<'a> {
                 let id = self.alloc_application_info()?;
                 self.record_call(format!("hook Context.getApplicationInfo() -> obj#{id} [sandboxed]"));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/app/Application;",
+                "registerActivityLifecycleCallbacks" | "unregisterActivityLifecycleCallbacks",
+                "(Landroid/app/Application$ActivityLifecycleCallbacks;)V",
+            ) => {
+                if let Some(Value::Obj(app_id)) = args.first()
+                    && let Some(cb) = args.get(1)
+                    && !cb.is_null_ref()
+                {
+                    let cbs = self.lists.entry(*app_id).or_default();
+                    if sig.name == "registerActivityLifecycleCallbacks" {
+                        if cbs.len() < MAX_COLLECTION_ITEMS && !cbs.iter().any(|x| x.same_ref(cb)) {
+                            cbs.push(cb.clone());
+                        }
+                    } else {
+                        cbs.retain(|x| !x.same_ref(cb));
+                    }
+                }
+                self.record_call(format!("hook Application.{}() [sandboxed]", sig.name));
+                return Ok(Some(CallOutcome::Returned(None)));
             }
             (
                 "Landroid/app/Application;",
@@ -8846,6 +8895,30 @@ impl<'a> Vm<'a> {
                 "(Landroid/content/BroadcastReceiver;)V",
             ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/text/TextUtils;",
+                "equals",
+                "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z",
+            ) => {
+                let eq = match (args.first(), args.get(1)) {
+                    (Some(a), Some(b)) if a.is_null_ref() && b.is_null_ref() => true,
+                    (Some(a), Some(b)) if a.is_null_ref() || b.is_null_ref() => false,
+                    (Some(a), Some(b)) => {
+                        self.value_to_java_string(a) == self.value_to_java_string(b)
+                    }
+                    _ => false,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Landroid/text/TextUtils;", "isEmpty", "(Ljava/lang/CharSequence;)Z") => {
+                let empty = match args.first() {
+                    Some(v) if !v.is_null_ref() => self.value_to_java_string(v).is_empty(),
+                    _ => true,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    empty,
+                ))))));
             }
             ("Ljava/lang/ref/ReferenceQueue;", "<init>", "()V") => {
                 return Ok(Some(CallOutcome::Returned(None)));

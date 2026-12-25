@@ -315,11 +315,9 @@ fn utf8_length(data: &[u8], pos: &mut usize) -> R<usize> {
     }
     let second = usize::from(at(data, *pos, 1)?[0]);
     *pos += 1;
-    let len = ((first & 0x7f) << 8) | second;
-    if len < 0x80 {
-        return Err(Format("noncanonical UTF-8 length"));
-    }
-    Ok(len)
+    // Some real AAPT2/res-optimizer pools emit 2-byte length headers for <128 units;
+    // decoded UTF-16 unit count and terminator are still verified strictly by Pool::decode.
+    Ok(((first & 0x7f) << 8) | second)
 }
 
 fn utf16_length(data: &[u8], pos: &mut usize) -> R<usize> {
@@ -389,15 +387,33 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
     if pos != table.len() {
         return Err(Format("bytes after resource table"));
     }
-    if top.header != 12 || u32_at(table, 8)? != 1 {
-        return Err(Unsupported("expected exactly one resource package"));
+    let pkg_count = u32_at(table, 8)?;
+    if top.header != 12 || pkg_count == 0 || pkg_count > 64 {
+        return Err(Unsupported("unsupported resource package count"));
     }
+    let target_pkg = (resource_id >> 24) as u8;
     let mut pos = top.header;
     let global = Pool::parse(Chunk::take(top.bytes, &mut pos)?)?;
-    let package = Chunk::take(top.bytes, &mut pos)?.require(PACKAGE)?;
+    let mut selected = None;
+    let mut seen_ids = Vec::with_capacity(pkg_count as usize);
+    for _ in 0..pkg_count {
+        let pkg_chunk = Chunk::take(top.bytes, &mut pos)?.require(PACKAGE)?;
+        let pid = u8::try_from(u32_at(pkg_chunk.bytes, 8)?).map_err(|_| Format("package ID"))?;
+        if pid == 0 {
+            return Err(Format("zero package ID"));
+        }
+        if seen_ids.contains(&pid) {
+            return Err(Format("duplicate resource package ID"));
+        }
+        seen_ids.push(pid);
+        if pid == target_pkg {
+            selected = Some(pkg_chunk);
+        }
+    }
     if pos != table.len() {
         return Err(Unsupported("additional resource table chunks"));
     }
+    let package = selected.ok_or(NotFound)?;
 
     let b = package.bytes;
     if !matches!(package.header, 284 | 288) {
