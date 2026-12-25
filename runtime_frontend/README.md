@@ -106,3 +106,14 @@ or execute SVG, start an input worker, or add a mode to the old interactive
 window. Early and Late are siblings in a horizontal group, not interactive
 buttons. This is a host preview of the controlled signed model, **not**
 Daymark boot, an Android layout compositor, or live guest input.
+
+The synthetic model-decoding test does not need the downloaded SVG, Tk, or a
+Rust build. From the repository root, run just the positive fixture:
+
+```powershell
+py -3 -B -m unittest runtime_frontend.test_nested_preview.StaticNestedFormatTest.test_nested_flow_and_caption_decode -v
+```
+
+On Linux, use `python3` instead of `py -3`. This checks the ordered nested
+caption model and its coordinates, including escaped caption text. It does not
+render a frame or launch an app; it is not an end-to-end viewer test.
