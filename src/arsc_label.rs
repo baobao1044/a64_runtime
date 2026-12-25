@@ -357,15 +357,23 @@ pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
     Ok(s)
 }
 
+pub fn read_bool_resource(table: &[u8], resource_id: u32) -> R<bool> {
+    match resolve_entry(table, resource_id, "bool")? {
+        ResolvedEntry::Bool(b) => Ok(b),
+        _ => Err(Unsupported("resource value is not TYPE_INT_BOOLEAN")),
+    }
+}
+
 enum ResolvedEntry {
     Text(String),
+    Bool(bool),
     DeclaredId,
 }
 
 fn resolve_text_entry(table: &[u8], resource_id: u32, kind: &str) -> R<String> {
     match resolve_entry(table, resource_id, kind)? {
         ResolvedEntry::Text(text) => Ok(text),
-        ResolvedEntry::DeclaredId => Err(Unsupported("resource value is not TYPE_STRING")),
+        _ => Err(Unsupported("resource value is not TYPE_STRING")),
     }
 }
 
@@ -374,7 +382,7 @@ fn resolve_text_entry(table: &[u8], resource_id: u32, kind: &str) -> R<String> {
 pub(crate) fn require_declared_view_id(table: &[u8], resource_id: u32) -> R<()> {
     match resolve_entry(table, resource_id, "id")? {
         ResolvedEntry::DeclaredId => Ok(()),
-        ResolvedEntry::Text(_) => Err(Unsupported("resource value is not a declared view ID")),
+        _ => Err(Unsupported("resource value is not a declared view ID")),
     }
 }
 
@@ -472,6 +480,7 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
             if types.get(usize::from(type_id) - 1)? != expected_type {
                 return Err(Unsupported(match expected_type {
                     "string" => "requested resource type is not string",
+                    "bool" => "requested resource type is not bool",
                     "id" => "requested resource type is not id",
                     _ => "requested resource type is not layout",
                 }));
@@ -546,10 +555,12 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
             global.count,
             candidate,
             expected_type == "id",
+            expected_type == "bool",
         )?
         .ok_or(NotFound)?
         {
             EntryVal::Str(index) => return global.get(index).map(ResolvedEntry::Text),
+            EntryVal::Bool(b) => return Ok(ResolvedEntry::Bool(b)),
             EntryVal::DeclaredId => return Ok(ResolvedEntry::DeclaredId),
             EntryVal::Ref(target) => {
                 if visited.contains(&target) {
@@ -568,6 +579,7 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
 
 enum EntryVal {
     Str(usize),
+    Bool(bool),
     Ref(u32),
     DeclaredId,
 }
@@ -582,6 +594,7 @@ fn entry_value(
     global_count: usize,
     wanted: Option<usize>,
     declared_ids: bool,
+    allow_bool: bool,
 ) -> R<Option<EntryVal>> {
     let b = ty.bytes;
     if ty.header < 24 {
@@ -645,6 +658,13 @@ fn entry_value(
             continue;
         }
         match record[11] {
+            0x12 if allow_bool => {
+                let raw = u32_at(record, 12)?;
+                offsets.push(off);
+                if wanted == Some(i) {
+                    selected = Some(EntryVal::Bool(raw != 0));
+                }
+            }
             3 => {
                 let index = word(record, 12)?;
                 if index >= global_count {

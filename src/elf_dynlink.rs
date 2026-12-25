@@ -71,10 +71,15 @@ const DT_FINI_ARRAY: u64 = 26;
 const DT_INIT_ARRAYSZ: u64 = 27;
 const DT_FINI_ARRAYSZ: u64 = 28;
 const DT_FLAGS: u64 = 30;
+const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
+const DT_RELRENT: u64 = 37;
 const DT_ANDROID_REL: u64 = 0x6000_000f;
 const DT_ANDROID_RELA: u64 = 0x6000_0011;
 const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
+const DT_ANDROID_RELR: u64 = 0x6fff_e000;
+const DT_ANDROID_RELRSZ: u64 = 0x6fff_e001;
+const DT_ANDROID_RELRENT: u64 = 0x6fff_e003;
 const DT_GNU_HASH: u64 = 0x6fff_fef5;
 const DT_VERSYM: u64 = 0x6fff_fff0;
 const DT_RELACOUNT: u64 = 0x6fff_fff9;
@@ -83,6 +88,7 @@ const DT_VERDEF: u64 = 0x6fff_fffc;
 const DT_VERDEFNUM: u64 = 0x6fff_fffd;
 const DT_VERNEED: u64 = 0x6fff_fffe;
 const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+const DT_AARCH64_BTI_PLT: u64 = 0x7000_0001;
 const DF_TEXTREL: u64 = 0x4;
 
 // Android packed relocation (APS2) group flags
@@ -1128,6 +1134,69 @@ fn parse_versym(
     Ok(versions)
 }
 
+fn parse_relr_table(
+    bytes: &[u8],
+    loads: &[LoadSegment],
+    va: u64,
+    sz: u64,
+    entsz: u64,
+    out: &mut Vec<RelaEntry>,
+) -> R<usize> {
+    if sz == 0 {
+        return Ok(0);
+    }
+    if entsz != 8 || !va.is_multiple_of(8) || !sz.is_multiple_of(8) {
+        return Err(DynlinkError::Format("invalid RELR table alignment/entry size"));
+    }
+    let raw = va_to_file_slice(bytes, loads, va, sz)?;
+    let before = out.len();
+    let mut where_va: Option<u64> = None;
+    let push_rel = |out: &mut Vec<RelaEntry>, target_va: u64| -> R<()> {
+        if out.len() >= MAX_RELAS {
+            return Err(DynlinkError::Limit("RELR count exceeds MAX_RELAS"));
+        }
+        let slot = va_to_file_slice(bytes, loads, target_va, 8)?;
+        let addend = u64_at(slot, 0) as i64;
+        out.push(RelaEntry {
+            offset: target_va,
+            r_type: R_AARCH64_RELATIVE,
+            r_sym: 0,
+            addend,
+        });
+        Ok(())
+    };
+    for chunk in raw.as_chunks::<8>().0 {
+        let entry = u64_at(chunk, 0);
+        if entry & 1 == 0 {
+            push_rel(out, entry)?;
+            where_va = Some(
+                entry
+                    .checked_add(8)
+                    .ok_or(DynlinkError::Format("RELR address overflow"))?,
+            );
+        } else {
+            let base = where_va.ok_or(DynlinkError::Format("RELR bitmap before address"))?;
+            let mut bits = entry >> 1;
+            let mut bit = 0u64;
+            while bits != 0 {
+                if bits & 1 != 0 {
+                    let target = base
+                        .checked_add(bit * 8)
+                        .ok_or(DynlinkError::Format("RELR bitmap address overflow"))?;
+                    push_rel(out, target)?;
+                }
+                bits >>= 1;
+                bit += 1;
+            }
+            where_va = Some(
+                base.checked_add(63 * 8)
+                    .ok_or(DynlinkError::Format("RELR bitmap advance overflow"))?,
+            );
+        }
+    }
+    Ok(out.len() - before)
+}
+
 fn parse_rela_table(
     bytes: &[u8],
     loads: &[LoadSegment],
@@ -1341,14 +1410,15 @@ fn parse_dso<'a>(soname: &str, bytes: &'a [u8]) -> R<ParsedDso<'a>> {
             DT_PLTRELSZ | DT_PLTGOT | DT_HASH | DT_STRTAB | DT_SYMTAB | DT_RELA | DT_RELASZ
             | DT_RELAENT | DT_STRSZ | DT_SYMENT | DT_INIT | DT_FINI | DT_SONAME | DT_SYMBOLIC
             | DT_PLTREL | DT_JMPREL | DT_BIND_NOW | DT_INIT_ARRAY | DT_FINI_ARRAY
-            | DT_INIT_ARRAYSZ | DT_FINI_ARRAYSZ | DT_FLAGS | DT_ANDROID_RELA
-            | DT_ANDROID_RELASZ | DT_GNU_HASH | DT_VERSYM | DT_RELACOUNT | DT_FLAGS_1
-            | DT_VERDEF | DT_VERDEFNUM | DT_VERNEED | DT_VERNEEDNUM => {
+            | DT_INIT_ARRAYSZ | DT_FINI_ARRAYSZ | DT_FLAGS | DT_RELR | DT_RELRSZ | DT_RELRENT
+            | DT_ANDROID_RELA | DT_ANDROID_RELASZ | DT_ANDROID_RELR | DT_ANDROID_RELRSZ
+            | DT_ANDROID_RELRENT | DT_GNU_HASH | DT_VERSYM | DT_RELACOUNT | DT_FLAGS_1
+            | DT_VERDEF | DT_VERDEFNUM | DT_VERNEED | DT_VERNEEDNUM | DT_AARCH64_BTI_PLT => {
                 if tags.insert(tag, val).is_some() {
                     return Err(DynlinkError::Format("duplicate dynamic tag"));
                 }
             }
-            DT_REL | DT_RELSZ | DT_RELENT | DT_TEXTREL | DT_RELR | DT_ANDROID_REL => {
+            DT_REL | DT_RELSZ | DT_RELENT | DT_TEXTREL | DT_ANDROID_REL => {
                 return Err(DynlinkError::UnsupportedTag(tag));
             }
             other => return Err(DynlinkError::UnsupportedTag(other)),
@@ -1491,6 +1561,27 @@ fn parse_dso<'a>(soname: &str, bytes: &'a [u8]) -> R<ParsedDso<'a>> {
             ));
         }
     };
+
+    match (tags.get(&DT_RELR), tags.get(&DT_RELRSZ)) {
+        (Some(&va), Some(&sz)) => {
+            let entsz = tags.get(&DT_RELRENT).copied().unwrap_or(8);
+            parse_relr_table(bytes, &loads, va, sz, entsz, &mut relas)?;
+        }
+        (None, None) => {}
+        _ => return Err(DynlinkError::Format("DT_RELR and DT_RELRSZ must appear together")),
+    }
+    match (tags.get(&DT_ANDROID_RELR), tags.get(&DT_ANDROID_RELRSZ)) {
+        (Some(&va), Some(&sz)) => {
+            let entsz = tags.get(&DT_ANDROID_RELRENT).copied().unwrap_or(8);
+            parse_relr_table(bytes, &loads, va, sz, entsz, &mut relas)?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(DynlinkError::Format(
+                "DT_ANDROID_RELR and DT_ANDROID_RELRSZ must appear together",
+            ));
+        }
+    }
 
     if let Some(&jmprel_va) = tags.get(&DT_JMPREL) {
         let pltrelsz = *tags
@@ -2411,5 +2502,39 @@ mod tests {
             link_dsos(&[("libbadreloc.so", &bad_reloc)], &imports),
             Err(DynlinkError::UnsupportedRelocation { r_type: 999, .. })
         ));
+    }
+
+    #[test]
+    fn relr_even_and_bitmap_relocations_decode_implicit_addends() {
+        let mut bytes = vec![0u8; 0x2000];
+        let loads = vec![LoadSegment {
+            flags: PF_R | PF_W,
+            file_offset: 0x0,
+            virtual_address: 0x0,
+            file_size: 0x2000,
+            memory_size: 0x2000,
+            alignment: 0x1000,
+        }];
+        // Populate initial slot addends at 0x1000, 0x1008, 0x1018
+        bytes[0x1000..0x1008].copy_from_slice(&0x1111u64.to_le_bytes());
+        bytes[0x1008..0x1010].copy_from_slice(&0x2222u64.to_le_bytes());
+        bytes[0x1018..0x1020].copy_from_slice(&0x3333u64.to_le_bytes());
+        // RELR table at 0x0100: [0x1000 (even), bitmap with bits 0 and 2 set -> 0x1008 & 0x1018]
+        bytes[0x0100..0x0108].copy_from_slice(&0x1000u64.to_le_bytes());
+        let bitmap: u64 = 1 | (1 << 1) | (1 << 3); // bit 0=odd marker, bit 1->0x1008, bit 3->0x1018
+        bytes[0x0108..0x0110].copy_from_slice(&bitmap.to_le_bytes());
+
+        let mut out = Vec::new();
+        let n = parse_relr_table(&bytes, &loads, 0x0100, 16, 8, &mut out).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!((out[0].offset, out[0].r_type, out[0].addend), (0x1000, R_AARCH64_RELATIVE, 0x1111));
+        assert_eq!((out[1].offset, out[1].r_type, out[1].addend), (0x1008, R_AARCH64_RELATIVE, 0x2222));
+        assert_eq!((out[2].offset, out[2].r_type, out[2].addend), (0x1018, R_AARCH64_RELATIVE, 0x3333));
+
+        // Bitmap before any address must fail closed.
+        bytes[0x0200..0x0208].copy_from_slice(&bitmap.to_le_bytes());
+        assert!(parse_relr_table(&bytes, &loads, 0x0200, 8, 8, &mut Vec::new()).is_err());
+        // Non-8 entsz must fail closed.
+        assert!(parse_relr_table(&bytes, &loads, 0x0100, 16, 4, &mut Vec::new()).is_err());
     }
 }

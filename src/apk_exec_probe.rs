@@ -7081,6 +7081,33 @@ impl<'a> Vm<'a> {
             ) => {
                 return self.handle_get_resources().map(Some);
             }
+            ("Landroid/content/res/Resources;", "getBoolean", "(I)Z") => {
+                let id = args.get(1).map_or(0, Value::as_i32) as u32;
+                let Some(table) = self.resources else {
+                    self.stop_at(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        "missing resources.arsc for Resources.getBoolean",
+                    );
+                    return Ok(Some(CallOutcome::Stopped));
+                };
+                match arsc_label::read_bool_resource(table, id) {
+                    Ok(val) => {
+                        self.record_call(format!("hook Resources.getBoolean({id:#010x}) -> {val}"));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(val))))));
+                    }
+                    Err(e) => {
+                        self.stop_at(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            format!("Resources.getBoolean({id:#010x}) failed: {e}"),
+                        );
+                        return Ok(Some(CallOutcome::Stopped));
+                    }
+                }
+            }
             ("Landroid/content/res/Resources;", "getString", "(I)Ljava/lang/String;") => {
                 let id = args.get(1).map_or(0, Value::as_i32) as u32;
                 let Some(table) = self.resources else {
@@ -8637,6 +8664,20 @@ impl<'a> Vm<'a> {
                 let id = self.alloc("Landroid/content/pm/PackageManager;")?;
                 self.record_call(format!("hook Context.getPackageManager() -> obj#{id} [sandboxed]"));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "hasSystemFeature",
+                "(Ljava/lang/String;)Z" | "(Ljava/lang/String;I)Z",
+            ) => {
+                // Honest absence: never spoof unmodeled hardware/platform features.
+                let feat = args
+                    .get(1)
+                    .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
+                self.record_call(format!(
+                    "hook PackageManager.hasSystemFeature({feat:?}) -> false [sandboxed]"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
             ("Landroid/content/pm/PackageInfo;", "getLongVersionCode", "()J") => {
                 let Some(Value::Obj(id)) = args.first() else {
