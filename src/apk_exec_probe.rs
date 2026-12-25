@@ -1782,6 +1782,9 @@ impl<'a> Vm<'a> {
         if sub == "Ljava/lang/String;" && target == "Ljava/lang/CharSequence;" {
             return true;
         }
+        if sub == "Landroid/util/ArrayMap;" && target == "Ljava/util/Map;" {
+            return true;
+        }
         if sub == "Landroid/util/ArraySet;"
             && matches!(
                 target,
@@ -3497,7 +3500,8 @@ impl<'a> Vm<'a> {
                 | "Ljava/util/LinkedHashMap;"
                 | "Ljava/util/WeakHashMap;"
                 | "Ljava/util/EnumMap;"
-                | "Ljava/util/concurrent/ConcurrentHashMap;" => {
+                | "Ljava/util/concurrent/ConcurrentHashMap;"
+                | "Landroid/util/ArrayMap;" => {
                     let mut entries = Vec::new();
                     if proto == "(Ljava/util/Map;)V"
                         && let Some(Value::Obj(src)) = args.get(1)
@@ -8079,6 +8083,46 @@ impl<'a> Vm<'a> {
             }
             (
                 "Ljava/util/concurrent/TimeUnit;",
+                "convert",
+                "(JLjava/util/concurrent/TimeUnit;)J",
+            ) => {
+                let (Some(Value::Obj(dst_id)), Some(Value::Obj(src_id))) =
+                    (args.first(), args.get(3))
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "TimeUnit.convert null unit",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = ("Ljava/util/concurrent/TimeUnit;".to_owned(), "nanos".into());
+                let dst_mult = self
+                    .heap
+                    .get(*dst_id)
+                    .and_then(|o| o.fields.get(&key))
+                    .map_or(1, |v| match v {
+                        Value::Wide(w) => *w as i128,
+                        _ => 1,
+                    });
+                let src_mult = self
+                    .heap
+                    .get(*src_id)
+                    .and_then(|o| o.fields.get(&key))
+                    .map_or(1, |v| match v {
+                        Value::Wide(w) => *w as i128,
+                        _ => 1,
+                    });
+                let d = arg_wide(args, 1) as i64 as i128;
+                let res = if src_mult >= dst_mult {
+                    d.saturating_mul(src_mult / dst_mult)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+                } else {
+                    (d / (dst_mult / src_mult)) as i64
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(res as u64)))));
+            }
+            (
+                "Ljava/util/concurrent/TimeUnit;",
                 "toNanos" | "toMicros" | "toMillis" | "toSeconds" | "toMinutes" | "toHours"
                 | "toDays",
                 "(J)J",
@@ -8385,6 +8429,24 @@ impl<'a> Vm<'a> {
                 self.record_call(format!("hook Context.getPackageManager() -> obj#{id} [sandboxed]"));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
+            ("Landroid/content/pm/PackageInfo;", "getLongVersionCode", "()J") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "PackageInfo null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let vc = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/content/pm/PackageInfo;".to_owned(), "versionCode".into()))
+                    })
+                    .map_or(0u64, |v| match v {
+                        Value::Wide(w) => *w,
+                        other => other.as_i32().max(0) as u64,
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(vc)))));
+            }
             ("Landroid/content/pm/PackageManager;", "getApplicationInfo", "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;") => {
                 let pkg = args.get(1).map_or_else(String::new, |v| self.value_to_java_string(v));
                 if pkg != self.package {
@@ -8667,6 +8729,24 @@ impl<'a> Vm<'a> {
                     _ => false,
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Ljava/util/Objects;", "toString", "(Ljava/lang/Object;)Ljava/lang/String;") => {
+                let s = match args.first() {
+                    Some(v) if !v.is_null_ref() => self.value_to_java_string(v),
+                    _ => "null".to_owned(),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            (
+                "Ljava/util/Objects;",
+                "toString",
+                "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;",
+            ) => {
+                let out = match args.first() {
+                    Some(v) if !v.is_null_ref() => Value::Str(self.value_to_java_string(v)),
+                    _ => args.get(1).cloned().unwrap_or(Value::Null),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(out))));
             }
             ("Ljava/util/Objects;", "hashCode", "(Ljava/lang/Object;)I") => {
                 let h = match args.first() {
