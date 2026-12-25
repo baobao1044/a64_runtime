@@ -9,7 +9,7 @@ const MAX_TARGET: usize = crate::deflate::MAX_INFLATED;
 const MAX_SMALL_ASSET: usize = 64 * 1024;
 const MAX_RES_XML: usize = 1_048_576;
 const MAX_RES_XML_PATH: usize = 512;
-const MAX_RESOURCE_TABLE: usize = 4 * 1024 * 1024;
+const MAX_RESOURCE_TABLE: usize = 64 * 1024 * 1024;
 const RESOURCE_TABLE: &[u8] = b"resources.arsc";
 const MAX_JNI_PLT_LIBRARY: usize = 1024 * 1024;
 const JNI_PLT_CONSUMER: &[u8] = b"lib/arm64-v8a/libconsumer.so";
@@ -589,7 +589,7 @@ fn scan_zip<'a>(
                 ReadMode::ResourceTable => {
                     if method != 0 || dd || size == 0 || size as usize > MAX_RESOURCE_TABLE {
                         return Err(ApkError(
-                            "resources.arsc must be stored, nonempty and <=4 MiB",
+                            "resources.arsc must be stored, nonempty and <=64 MiB",
                         ));
                     }
                     let start = unpadded
@@ -933,7 +933,7 @@ mod tests {
             assert_eq!(
                 read_resource_table(&archive.b),
                 Err(ApkError(
-                    "resources.arsc must be stored, nonempty and <=4 MiB"
+                    "resources.arsc must be stored, nonempty and <=64 MiB"
                 ))
             );
         }

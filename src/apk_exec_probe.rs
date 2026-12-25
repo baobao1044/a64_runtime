@@ -1782,6 +1782,14 @@ impl<'a> Vm<'a> {
         if sub == "Ljava/lang/String;" && target == "Ljava/lang/CharSequence;" {
             return true;
         }
+        if sub == "Landroid/util/ArraySet;"
+            && matches!(
+                target,
+                "Ljava/util/Set;" | "Ljava/util/Collection;" | "Ljava/lang/Iterable;"
+            )
+        {
+            return true;
+        }
         if sub == "Ljava/util/concurrent/LinkedBlockingQueue;"
             && matches!(
                 target,
@@ -3475,7 +3483,8 @@ impl<'a> Vm<'a> {
                 }
                 "Ljava/util/HashSet;"
                 | "Ljava/util/LinkedHashSet;"
-                | "Ljava/util/concurrent/CopyOnWriteArraySet;" => {
+                | "Ljava/util/concurrent/CopyOnWriteArraySet;"
+                | "Landroid/util/ArraySet;" => {
                     let mut items = Vec::new();
                     if proto == "(Ljava/util/Collection;)V"
                         && let Some(Value::Obj(src)) = args.get(1)
@@ -3965,7 +3974,11 @@ impl<'a> Vm<'a> {
         // Map methods
         if self.maps.contains_key(&id) {
             match (name, proto) {
-                ("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
+                (
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                    | "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;",
+                ) => {
                     let k = args.get(1).cloned().unwrap_or(Value::Null);
                     let v = args.get(2).cloned().unwrap_or(Value::Null);
                     let map = self.maps.get_mut(&id).unwrap();
@@ -8208,6 +8221,82 @@ impl<'a> Vm<'a> {
                     )
                     .map(Some);
             }
+            ("Ljava/util/concurrent/CountDownLatch;", _, _) => {
+                let cls = "Ljava/util/concurrent/CountDownLatch;";
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "CountDownLatch null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let id = *id;
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("<init>", "(I)V") => {
+                        let count = args.get(1).map_or(0, Value::as_i32);
+                        if count < 0 {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                "CountDownLatch count < 0",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert((cls.to_owned(), "count".into()), Value::Wide(count as u64));
+                        }
+                        self.record_call(format!("hook CountDownLatch.<init>({count}) -> obj#{id}"));
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("countDown", "()V") => {
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            let key = (cls.to_owned(), "count".into());
+                            let cur = match obj.fields.get(&key) {
+                                Some(Value::Wide(w)) => *w as i64,
+                                Some(v) => i64::from(v.as_i32()),
+                                None => 0,
+                            };
+                            if cur > 0 {
+                                obj.fields.insert(key, Value::Wide((cur - 1) as u64));
+                            }
+                        }
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("getCount", "()J") => {
+                        let cur = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "count".into())))
+                            .map_or(0u64, |v| match v {
+                                Value::Wide(w) => *w,
+                                other => other.as_i32().max(0) as u64,
+                            });
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(cur)))));
+                    }
+                    ("await", "()V") | ("await", "(JLjava/util/concurrent/TimeUnit;)Z") => {
+                        let cur = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "count".into())))
+                            .map_or(0u64, |v| match v {
+                                Value::Wide(w) => *w,
+                                other => other.as_i32().max(0) as u64,
+                            });
+                        if cur == 0 {
+                            let ret = if sig.proto.ends_with('Z') {
+                                Some(Value::Int(1))
+                            } else {
+                                None
+                            };
+                            return Ok(Some(CallOutcome::Returned(ret)));
+                        }
+                        self.stop_at(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            format!("CountDownLatch.await blocked with count={cur} in single-threaded probe"),
+                        );
+                        return Ok(Some(CallOutcome::Stopped));
+                    }
+                    _ => {}
+                }
+            }
             (
                 "Ljava/util/concurrent/atomic/AtomicInteger;"
                 | "Ljava/util/concurrent/atomic/AtomicBoolean;"
@@ -8220,6 +8309,15 @@ impl<'a> Vm<'a> {
                 {
                     return Ok(Some(outcome));
                 }
+            }
+            (
+                "Landroid/app/Application;",
+                "getProcessName",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    self.package.clone(),
+                )))));
             }
             (
                 "Landroid/content/Context;"
@@ -9018,6 +9116,12 @@ impl<'a> Vm<'a> {
                 ("awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z") => {
                     let s = i32::from(self.executors[&id]);
                     return Ok(CallOutcome::Returned(Some(Value::Int(s))));
+                }
+                ("allowCoreThreadTimeOut", "(Z)V") => {
+                    return Ok(CallOutcome::Returned(None));
+                }
+                ("prestartAllCoreThreads", "()I") => {
+                    return Ok(CallOutcome::Returned(Some(Value::Int(0))));
                 }
                 _ => {}
             }
