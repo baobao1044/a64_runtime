@@ -5799,7 +5799,7 @@ fn wave16_final_16_symbols_and_utf8_strftime_getopt_setjmp() {
     let consumer = include_bytes!("../fixtures/arm_alloc/libconsumer.so");
     let mut bridge = BionicJniBridge::link(&[("libconsumer.so", consumer)]).unwrap();
     let imports = BionicJniBridge::bionic_imports();
-    assert_eq!(imports.len(), 614);
+    assert_eq!(imports.len(), 615);
 
     let data = 0x5000_0000u64;
     bridge
@@ -6167,9 +6167,8 @@ fn wave17_libroblox_relocate_link_and_init_array_dbt_probe() {
 
 #[test]
 fn fdroid_chromium_libchrome_so_audit_probe() {
-    let apk_path = std::path::Path::new(
-        r"c:\Users\Admin\Downloads\org.chromium.chrome.fdroid_819506004.apk",
-    );
+    let apk_path =
+        std::path::Path::new(r"c:\Users\Admin\Downloads\org.chromium.chrome.fdroid_819506004.apk");
     if !apk_path.exists() {
         return;
     }

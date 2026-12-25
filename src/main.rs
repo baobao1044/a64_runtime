@@ -274,6 +274,7 @@ fn truncate_ascii(s: &str, max_chars: usize) -> String {
 
 fn push_inflated_ui_boxes(
     node: &a64_runtime::axml_layout::InflatedNode,
+    id_names: &std::collections::HashMap<u32, String>,
     x: i32,
     y: i32,
     w: i32,
@@ -283,34 +284,100 @@ fn push_inflated_ui_boxes(
     spinner_anchor: &mut Option<(i32, i32, f32)>,
 ) {
     use a64_runtime::guest_gles_bridge::UiBox;
-    if out.len() >= 24 || depth > 5 || w < 8 || h < 12 {
+    if out.len() >= 32 || depth > 10 || w < 8 || h < 12 {
         return;
     }
     let short_tag = node.tag.rsplit('.').next().unwrap_or(&node.tag);
     let is_button = short_tag.contains("Button");
-    let is_text = short_tag.contains("TextView");
+    let is_input = short_tag.contains("EditText") || short_tag.contains("UrlBar");
+    let is_text = short_tag.contains("TextView") || is_input;
     let is_progress = short_tag.contains("ProgressBar");
     let is_image = short_tag.contains("ImageView");
-    let is_frame = short_tag.contains("FrameLayout");
     let is_linear = short_tag.contains("LinearLayout");
-    let is_rel_or_constraint =
-        short_tag.contains("RelativeLayout") || short_tag.contains("ConstraintLayout");
+    let is_frame_or_rel = short_tag.contains("FrameLayout")
+        || short_tag.contains("RelativeLayout")
+        || short_tag.contains("ConstraintLayout")
+        || short_tag.contains("CoordinatorLayout");
+
+    let is_stub = |c: &a64_runtime::axml_layout::InflatedNode| {
+        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+        c.children.is_empty()
+            && (st.ends_with("ViewStub")
+                || st.ends_with("ViewStubCompat")
+                || st.ends_with("AsyncViewStub")
+                || st == "Barrier"
+                || st == "Guideline"
+                || st == "Space")
+    };
+    let is_zero_scrim = |c: &a64_runtime::axml_layout::InflatedNode| {
+        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+        c.children.is_empty()
+            && c.text.as_deref().is_none_or(str::is_empty)
+            && (st == "View" || st == "Space")
+            && c.layout_height.as_deref().is_some_and(|lh| {
+                lh.starts_with("0.0") || lh == "0px" || lh == "0dp" || lh == "0dip"
+            })
+    };
+    let has_non_stub = node
+        .children
+        .iter()
+        .any(|c| !is_stub(c) && !is_zero_scrim(c));
+    let visible_children: Vec<&a64_runtime::axml_layout::InflatedNode> = node
+        .children
+        .iter()
+        .filter(|c| !has_non_stub || (!is_stub(c) && !is_zero_scrim(c)))
+        .take(6)
+        .collect();
+
+    let has_own_text = node.text.as_deref().is_some_and(|t| !t.is_empty());
+    let is_leaf_widget = is_button || is_text || is_progress || is_image || has_own_text;
+    // Unwrap redundant single-child pure wrapper containers below depth 0 so deeply
+    // nested AppCompat / EdgeToEdge / CoordinatorLayout hierarchies reach leaf views.
+    if depth >= 1 && !is_leaf_widget && visible_children.len() == 1 {
+        push_inflated_ui_boxes(
+            visible_children[0],
+            id_names,
+            x,
+            y,
+            w,
+            h,
+            depth,
+            out,
+            spinner_anchor,
+        );
+        return;
+    }
 
     let (bg_rgba, border_rgba) = if is_button {
         ([34, 132, 74, 255], [160, 255, 190, 255])
+    } else if is_input {
+        ([28, 52, 86, 255], [136, 214, 255, 255])
     } else if is_text {
         ([34, 62, 108, 255], [110, 195, 255, 255])
     } else if is_progress {
         ([24, 42, 68, 255], [96, 210, 255, 255])
     } else if is_image {
         ([26, 54, 64, 255], [92, 200, 196, 255])
-    } else if is_frame || is_rel_or_constraint {
+    } else if is_frame_or_rel {
         ([18, 26, 44, 255], [64, 96, 142, 255])
     } else {
         ([24, 34, 54, 255], [70, 108, 156, 255])
     };
-    let label = if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty()) {
-        truncate_ascii(text, ((w - 8).max(6) / 6) as usize)
+
+    let pad = 5;
+    let inner_x = x + pad;
+    let inner_y = y + pad;
+    let inner_w = w - pad * 2;
+    let inner_h = h - pad * 2;
+    let will_render_children =
+        !visible_children.is_empty() && h >= 28 && inner_w >= 8 && inner_h >= 12;
+
+    let max_label_chars = ((w - 8).max(6) / 6) as usize;
+    let label = if will_render_children {
+        // Never draw a centered label behind child boxes where child gaps clip glyphs.
+        String::new()
+    } else if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty()) {
+        truncate_ascii(text, max_label_chars)
     } else if is_progress {
         if spinner_anchor.is_none() {
             let r = ((w.min(h) as f32) * 0.28).clamp(6.0, 22.0);
@@ -318,12 +385,13 @@ fn push_inflated_ui_boxes(
         }
         String::new()
     } else if let Some(id) = node.id {
-        truncate_ascii(
-            &format!("{short_tag} {id:#x}"),
-            ((w - 8).max(6) / 6) as usize,
-        )
+        if let Some(name) = id_names.get(&id) {
+            truncate_ascii(name, max_label_chars)
+        } else {
+            truncate_ascii(&format!("{short_tag} {id:#x}"), max_label_chars)
+        }
     } else {
-        truncate_ascii(short_tag, ((w - 8).max(6) / 6) as usize)
+        truncate_ascii(short_tag, max_label_chars)
     };
     out.push(UiBox {
         x,
@@ -335,63 +403,59 @@ fn push_inflated_ui_boxes(
         label,
         text_rgba: [240, 246, 255, 255],
     });
-    if node.children.is_empty() || h < 32 {
+    if !will_render_children {
         return;
     }
-    let pad = 6;
-    let inner_x = x + pad;
-    let inner_y = y + 18;
-    let inner_w = w - pad * 2;
-    let inner_h = (y + h - pad) - inner_y;
-    if inner_w < 8 || inner_h < 12 {
-        return;
-    }
-    let is_stub = |c: &a64_runtime::axml_layout::InflatedNode| {
-        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-        c.children.is_empty() && (st.ends_with("ViewStub") || st.ends_with("ViewStubCompat"))
-    };
-    let has_non_stub = node.children.iter().any(|c| !is_stub(c));
-    let visible_children: Vec<&a64_runtime::axml_layout::InflatedNode> = node
-        .children
-        .iter()
-        .filter(|c| !has_non_stub || !is_stub(c))
-        .take(6)
-        .collect();
-    if visible_children.is_empty() {
-        return;
-    }
-    if is_frame {
-        for (idx, child) in visible_children.iter().enumerate() {
-            let inset = (idx as i32 * 4).min(12);
-            push_inflated_ui_boxes(
-                child,
-                inner_x + inset,
-                inner_y + inset,
-                (inner_w - inset * 2).max(8),
-                (inner_h - inset * 2).max(12),
-                depth + 1,
-                out,
-                spinner_anchor,
-            );
-        }
-        return;
-    }
-    let horizontal = is_linear
+
+    let horizontal = (is_linear
         && node
             .orientation
             .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case("horizontal"));
+            .is_some_and(|o| o.eq_ignore_ascii_case("horizontal")))
+        || short_tag.contains("Toolbar")
+        || short_tag.contains("LocationBar");
     let child_count = visible_children.len() as i32;
     if horizontal {
-        let slot_w = (inner_w / child_count.max(1)).max(12);
+        let is_flex = |c: &a64_runtime::axml_layout::InflatedNode| {
+            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            st.contains("LocationBar")
+                || st.contains("UrlBar")
+                || st.contains("EditText")
+                || c.layout_width.as_deref() == Some("match_parent")
+        };
+        let flex_count = visible_children.iter().filter(|c| is_flex(c)).count() as i32;
+        let gap = 4;
+        let total_gaps = gap * (child_count - 1).max(0);
+        let avail_w = (inner_w - total_gaps).max(8);
+        let compact_w = (avail_w / (child_count + flex_count).max(1)).clamp(24, 96);
+        let fixed_count = child_count - flex_count;
+        let flex_w = if flex_count > 0 && avail_w > fixed_count * compact_w + flex_count * 24 {
+            (avail_w - fixed_count * compact_w) / flex_count
+        } else {
+            avail_w / child_count.max(1)
+        };
+        let non_flex_w = if flex_count > 0 && avail_w > fixed_count * compact_w + flex_count * 24 {
+            compact_w
+        } else {
+            avail_w / child_count.max(1)
+        };
         let mut cur_x = inner_x;
-        for child in visible_children {
-            let cw = (slot_w - 4).min(inner_x + inner_w - cur_x);
-            if cw < 8 {
+        for (idx, child) in visible_children.iter().enumerate() {
+            let rem = inner_x + inner_w - cur_x;
+            if rem < 8 {
                 break;
             }
+            let target_w = if idx + 1 == visible_children.len() {
+                rem
+            } else if is_flex(child) {
+                flex_w
+            } else {
+                non_flex_w
+            };
+            let cw = target_w.min(rem);
             push_inflated_ui_boxes(
                 child,
+                id_names,
                 cur_x,
                 inner_y,
                 cw,
@@ -400,18 +464,61 @@ fn push_inflated_ui_boxes(
                 out,
                 spinner_anchor,
             );
-            cur_x += slot_w;
+            cur_x += cw + gap;
         }
     } else {
-        let slot_h = (inner_h / child_count.max(1)).max(16);
+        let is_compact_bar = |c: &a64_runtime::axml_layout::InflatedNode| {
+            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            st.contains("Toolbar")
+                || st.contains("ControlContainer")
+                || st.contains("LoadingBar")
+                || st.contains("ProgressBar")
+                || st.contains("TabStrip")
+                || c.layout_height.as_deref() == Some("wrap_content")
+        };
+        let compact_count = visible_children
+            .iter()
+            .filter(|c| is_compact_bar(c))
+            .count() as i32;
+        let expand_count = child_count - compact_count;
+        let gap = 4;
+        let total_gaps = gap * (child_count - 1).max(0);
+        let avail_h = (inner_h - total_gaps).max(12);
+        let bar_h = (avail_h / (child_count + expand_count).max(1)).clamp(24, 58);
+        let use_weighted = compact_count > 0
+            && expand_count > 0
+            && avail_h > compact_count * bar_h + expand_count * 28;
+        let expand_h = if use_weighted {
+            (avail_h - compact_count * bar_h) / expand_count
+        } else {
+            avail_h / child_count.max(1)
+        };
+        // In CoordinatorLayout / FrameLayout, place compact Toolbar / ControlContainer bars
+        // before full-bleed CompositorViewHolder so the top toolbar sits at the top.
+        let mut ordered = visible_children;
+        if short_tag.contains("CoordinatorLayout") && ordered.len() >= 2 {
+            ordered.sort_by_key(|c| {
+                let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+                i32::from(!(st.contains("Toolbar") || st.contains("ControlContainer")))
+            });
+        }
         let mut cur_y = inner_y;
-        for child in visible_children {
-            let ch = (slot_h - 4).min(inner_y + inner_h - cur_y);
-            if ch < 12 {
+        for (idx, child) in ordered.iter().enumerate() {
+            let rem = inner_y + inner_h - cur_y;
+            if rem < 12 {
                 break;
             }
+            let target_h = if idx + 1 == ordered.len() {
+                rem
+            } else if use_weighted && is_compact_bar(child) {
+                bar_h
+            } else {
+                expand_h
+            };
+            let ch = target_h.min(rem);
             push_inflated_ui_boxes(
                 child,
+                id_names,
                 inner_x,
                 cur_y,
                 inner_w,
@@ -420,7 +527,7 @@ fn push_inflated_ui_boxes(
                 out,
                 spinner_anchor,
             );
-            cur_y += slot_h;
+            cur_y += ch + gap;
         }
     }
 }
@@ -436,15 +543,23 @@ fn build_probe_ui_boxes(
     let max_cols = ((w - 44).max(12) / 6) as usize;
     let mut boxes = Vec::new();
     let mut spinner_anchor = None;
+    let (hdr_bg, hdr_border, hdr_status) = if report.stop.is_none() {
+        ([22, 56, 48, 255], [86, 214, 156, 255], "OK")
+    } else {
+        ([26, 56, 98, 255], [92, 200, 255, 255], "STOPPED")
+    };
     boxes.push(UiBox {
         x: 8,
         y: 8,
         w: w - 16,
         h: 26,
-        bg_rgba: [26, 56, 98, 255],
-        border_rgba: [92, 200, 255, 255],
+        bg_rgba: hdr_bg,
+        border_rgba: hdr_border,
         label: truncate_ascii(
-            &format!("{} | {} STEPS", report.package, report.executed_steps),
+            &format!(
+                "{} | {} STEPS | {}",
+                report.package, report.executed_steps, hdr_status
+            ),
             max_cols,
         ),
         text_rgba: [255, 255, 255, 255],
@@ -452,6 +567,7 @@ fn build_probe_ui_boxes(
     if let Some(tree) = &report.ui_tree {
         push_inflated_ui_boxes(
             tree,
+            &report.id_names,
             8,
             42,
             w - 16,
@@ -655,6 +771,30 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     gl.try_enable_angle()?;
     let title = format!("a64_runtime - {}", report.package);
     gl.create_visible_window_surface(&title, w, h)?;
+    if let Some((sw, sh)) = gl.surface_dimensions()
+        && (sw, sh) != (w, h)
+    {
+        w = sw;
+        h = sh;
+        let (nb, ns) = build_probe_ui_boxes(&report, w, h);
+        boxes = nb;
+        spinner = ns;
+        base_canvas = vec![0u8; (w * h * 4) as usize];
+        render_ui_boxes_rgba8(&mut base_canvas, w, h, clear, &boxes);
+        canvas = base_canvas.clone();
+        draw_spinner_rgba8(
+            &mut canvas,
+            w,
+            h,
+            spinner.0,
+            spinner.1,
+            spinner.2,
+            2.5,
+            0.0,
+            [44, 62, 92, 255],
+            [96, 220, 255, 255],
+        );
+    }
     let _ = gl.egl_swap_interval(1);
     gl.render_rgba8_frame(&canvas, w, h)?;
     if let Some(out) = &bmp_out {
@@ -664,17 +804,17 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     gl.present_rgba8_frame(&canvas, w, h)?;
 
     let mut queue = InputEventQueue::new(64)?;
-    let mut selected_idx: Option<usize> = None;
+    let mut selected: Option<(usize, String)> = None;
     let mut frame_idx: u64 = 1;
     let rebuild_scene = |boxes: &[a64_runtime::guest_gles_bridge::UiBox],
-                         sel: Option<usize>,
+                         sel: Option<&(usize, String)>,
                          w: u32,
                          h: u32,
                          out: &mut [u8]| {
-        if let Some(idx) = sel.filter(|&i| i > 0 && i + 1 < boxes.len()) {
+        if let Some((idx, _)) = sel.filter(|&&(i, _)| i > 0 && i + 1 < boxes.len()) {
             let mut active = boxes.to_vec();
-            let picked = active[idx].label.clone();
-            active[idx].border_rgba = [255, 214, 74, 255];
+            let picked = active[*idx].label.clone();
+            active[*idx].border_rgba = [255, 214, 74, 255];
             let max_cols = ((w as i32 - 44).max(12) / 6) as usize;
             if let Some(footer) = active.last_mut() {
                 footer.label = truncate_ascii(&format!("SELECTED: {picked}"), max_cols);
@@ -708,10 +848,16 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                         .skip(1)
                         .take(boxes.len().saturating_sub(2))
                         .rev()
-                        .find(|(_, b)| px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h)
-                        .map(|(i, _)| i);
-                    if hit != selected_idx {
-                        selected_idx = hit;
+                        .find(|(_, b)| {
+                            !b.label.is_empty()
+                                && px >= b.x
+                                && px < b.x + b.w
+                                && py >= b.y
+                                && py < b.y + b.h
+                        })
+                        .map(|(i, b)| (i, b.label.clone()));
+                    if hit != selected {
+                        selected = hit;
                         scene_dirty = true;
                     }
                 }
@@ -727,13 +873,26 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
             let (nb, ns) = build_probe_ui_boxes(&report, w, h);
             boxes = nb;
             spinner = ns;
+            selected = selected.and_then(|(old_idx, old_lbl)| {
+                if old_idx > 0 && old_idx + 1 < boxes.len() && boxes[old_idx].label == old_lbl {
+                    Some((old_idx, old_lbl))
+                } else {
+                    boxes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .take(boxes.len().saturating_sub(2))
+                        .find(|(_, b)| !b.label.is_empty() && b.label == old_lbl)
+                        .map(|(i, b)| (i, b.label.clone()))
+                }
+            });
             base_canvas = vec![0u8; (w * h * 4) as usize];
-            rebuild_scene(&boxes, selected_idx, w, h, &mut base_canvas);
+            rebuild_scene(&boxes, selected.as_ref(), w, h, &mut base_canvas);
             canvas.resize(base_canvas.len(), 0);
             scene_dirty = false;
         }
         if scene_dirty {
-            rebuild_scene(&boxes, selected_idx, w, h, &mut base_canvas);
+            rebuild_scene(&boxes, selected.as_ref(), w, h, &mut base_canvas);
         }
         canvas.copy_from_slice(&base_canvas);
         let phase = (frame_idx as f32) * 0.14;

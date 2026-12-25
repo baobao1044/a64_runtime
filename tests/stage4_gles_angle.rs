@@ -5700,6 +5700,18 @@ fn wave18_spinner_ring_and_apk_run_ui_parity() {
 #[test]
 fn wave19_window_resize_clamps_narrow_and_oversized_dimensions() {
     let _angle_guard = lock_angle_test();
+    // Pipe '|' glyph must render distinct from unknown '?' glyph.
+    let mut pipe_buf = vec![0u8; 16 * 12 * 4];
+    let mut qmark_buf = vec![0u8; 16 * 12 * 4];
+    draw_text_rgba8(&mut pipe_buf, 16, 12, 2, 2, 1, "|", [255, 255, 255, 255]);
+    draw_text_rgba8(&mut qmark_buf, 16, 12, 2, 2, 1, "?", [255, 255, 255, 255]);
+    assert_ne!(pipe_buf, qmark_buf);
+    assert!(
+        pipe_buf
+            .chunks_exact(4)
+            .any(|px| px == [255, 255, 255, 255])
+    );
+
     if probe_angle().is_err() {
         return;
     }
@@ -5710,8 +5722,7 @@ fn wave19_window_resize_clamps_narrow_and_oversized_dimensions() {
     let _ = gpu.pump_window_events(&mut q).unwrap();
     let _ = gpu.handle_window_resize().unwrap();
 
-    // Narrow WM_SIZE (width=16, height=40) must not error even if Windows clamps
-    // WS_OVERLAPPEDWINDOW client width above minimum titlebar track size.
+    // Narrow WM_SIZE on hidden WS_POPUP window.
     let narrow_lp = ((40usize) << 16 | 16usize) as isize;
     gpu.post_window_message(0x0005, 0, narrow_lp).unwrap();
     let _ = gpu.pump_window_events(&mut q).unwrap();
@@ -5724,7 +5735,30 @@ fn wave19_window_resize_clamps_narrow_and_oversized_dimensions() {
     let huge_lp = ((700usize) << 16 | 900usize) as isize;
     gpu.post_window_message(0x0005, 0, huge_lp).unwrap();
     let _ = gpu.pump_window_events(&mut q).unwrap();
-    let (hw, hh) = gpu.handle_window_resize().unwrap().expect("oversized resize");
+    let (hw, hh) = gpu
+        .handle_window_resize()
+        .unwrap()
+        .expect("oversized resize");
     assert_eq!((hw, hh), (512, 512));
     assert_eq!(gpu.surface_dimensions(), Some((512, 512)));
+
+    // Visible WS_OVERLAPPEDWINDOW with narrow initial width (64x48, below Win32 titlebar
+    // minimum track size) must adopt the OS-clamped client dimensions cleanly on creation
+    // AND survive narrow/oversized WM_SIZE resizes without mismatch errors.
+    gpu.create_visible_window_surface("a64_runtime narrow test", 64, 48)
+        .unwrap();
+    let (vw, vh) = gpu.surface_dimensions().expect("visible surface dims");
+    assert!((64..=512).contains(&vw));
+    assert!((1..=512).contains(&vh));
+    let _ = gpu.pump_window_events(&mut q).unwrap();
+    let _ = gpu.handle_window_resize().unwrap();
+    gpu.post_window_message(0x0005, 0, narrow_lp).unwrap();
+    let _ = gpu.pump_window_events(&mut q).unwrap();
+    let (vnw, vnh) = gpu
+        .handle_window_resize()
+        .unwrap()
+        .expect("visible narrow resize");
+    assert!((16..=512).contains(&vnw));
+    assert!((1..=512).contains(&vnh));
+    assert_eq!(gpu.surface_dimensions(), Some((vnw, vnh)));
 }

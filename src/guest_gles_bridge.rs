@@ -3429,11 +3429,11 @@ impl GuestGlesContext {
                 "attach ANGLE backend before creating visible HWND surface".into(),
             )
         })?;
-        angle.create_visible_window_surface(title, width, height)?;
-        let pixel_count = (width as usize) * (height as usize);
+        let (aw, ah) = angle.create_visible_window_surface(title, width, height)?;
+        let pixel_count = (aw as usize) * (ah as usize);
         self.surface = Some(Surface {
-            width,
-            height,
+            width: aw,
+            height: ah,
             pixels: vec![0u8; pixel_count * 4],
             depth: vec![1.0f32; pixel_count],
             stencil: vec![0u8; pixel_count],
@@ -3441,8 +3441,8 @@ impl GuestGlesContext {
         self.viewport = Some(Viewport {
             x: 0,
             y: 0,
-            width,
-            height,
+            width: aw,
+            height: ah,
         });
         Ok(())
     }
@@ -9037,6 +9037,17 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
         ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        ';' => [0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
@@ -9325,8 +9336,10 @@ mod angle_host {
     const GL_MAP_READ_BIT: u32 = 0x0001;
 
     const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+    const GWL_STYLE: i32 = -16;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -9402,7 +9415,9 @@ mod angle_host {
             }
             WM_GETMINMAXINFO => {
                 let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-                if lparam != 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
+                if lparam != 0
+                    && ((unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32) & WS_CAPTION) != 0
+                {
                     let mut max_rect = Rect {
                         left: 0,
                         top: 0,
@@ -9569,6 +9584,7 @@ mod angle_host {
             flags: u32,
         ) -> i32;
         fn IsWindowVisible(hwnd: Handle) -> i32;
+        fn GetWindowLongW(hwnd: Handle, n_index: i32) -> i32;
         fn GetClientRect(hwnd: Handle, lp_rect: *mut Rect) -> i32;
         fn AdjustWindowRectEx(lp_rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
         fn PeekMessageW(
@@ -9682,7 +9698,11 @@ mod angle_host {
                 ));
             }
             let (cw, ch) = win.client_size()?;
-            if (cw, ch) != (width, height) {
+            if (cw, ch) != (width, height)
+                && !(visible
+                    && (1..=MAX_SURFACE_DIM).contains(&cw)
+                    && (1..=MAX_SURFACE_DIM).contains(&ch))
+            {
                 return Err(GlesError::AngleUnavailable(format!(
                     "HWND client size {cw}x{ch} != requested {width}x{height}"
                 )));
@@ -10565,9 +10585,8 @@ mod angle_host {
             title: &str,
             width: u32,
             height: u32,
-        ) -> Result<(), GlesError> {
+        ) -> Result<(u32, u32), GlesError> {
             self.create_window_surface_impl(title, width, height, true)
-                .map(|_| ())
         }
 
         pub fn resize_active_window_surface(
@@ -10664,8 +10683,13 @@ mod angle_host {
                 .is_none_or(|w| w.visible != visible);
             if replace {
                 self.hidden_window = None;
-                self.hidden_window =
-                    Some(HiddenWindow::new_with_mode(title, width, height, visible)?);
+                let win = HiddenWindow::new_with_mode(title, width, height, visible)?;
+                if visible {
+                    let (cw, ch) = win.client_size()?;
+                    width = cw.clamp(1, MAX_SURFACE_DIM);
+                    height = ch.clamp(1, MAX_SURFACE_DIM);
+                }
+                self.hidden_window = Some(win);
             } else if let Some(win) = self.hidden_window.as_ref() {
                 win.resize(width, height)?;
                 if visible {
@@ -12739,7 +12763,7 @@ mod angle_host {
             _title: &str,
             _w: u32,
             _h: u32,
-        ) -> Result<(), GlesError> {
+        ) -> Result<(u32, u32), GlesError> {
             Err(GlesError::UnsupportedHost("ANGLE unavailable"))
         }
         pub fn pump_window_events(

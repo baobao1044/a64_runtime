@@ -466,6 +466,40 @@ struct OpenElem {
     node: InflatedNode,
 }
 
+/// Fast O(1)-tree peek of the root element tag name of a compiled Android Binary XML file
+/// (e.g. `"vector"`, `"layer-list"`, `"selector"`, `"ripple"`, `"shape"`).
+pub fn peek_root_tag(xml: &[u8]) -> Option<String> {
+    if xml.len() > MAX_INPUT {
+        return None;
+    }
+    let (top_ty, top_head, top_bytes) = take_chunk(xml).ok()?;
+    if top_ty != RES_XML_TYPE || top_head != 8 || top_bytes.len() != xml.len() {
+        return None;
+    }
+    let mut cursor = top_head;
+    let mut pool: Option<Vec<String>> = None;
+    let mut chunks = 0usize;
+    while cursor < top_bytes.len() && chunks < MAX_CHUNKS {
+        chunks += 1;
+        let (ty, head, c) = take_chunk(&top_bytes[cursor..]).ok()?;
+        cursor += c.len();
+        if ty == RES_STRING_POOL_TYPE {
+            if pool.is_some() {
+                return None;
+            }
+            pool = Some(parse_string_pool(c, head).ok()?);
+        } else if ty == RES_XML_START_ELEMENT_TYPE {
+            if head != 16 || c.len() < 36 {
+                return None;
+            }
+            let sp = pool.as_deref()?;
+            let name_idx = u32_at(c, head + 4).ok()?;
+            return Some(lookup_xml_name(sp, name_idx).ok()?.to_owned());
+        }
+    }
+    None
+}
+
 /// Inflate a compiled Android Binary XML layout into an `InflatedNode` tree,
 /// optionally resolving `@string/...` references from `resources.arsc`.
 pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNode, AxmlError> {
@@ -479,6 +513,7 @@ pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNo
         resources,
         &validated,
         false,
+        None,
         0,
         &mut total_nodes,
         &mut active_includes,
@@ -506,6 +541,7 @@ where
         resources,
         &validated,
         false,
+        None,
         0,
         &mut total_nodes,
         &mut active_includes,
@@ -528,6 +564,7 @@ pub(crate) fn inflate_portable_layout(xml: &[u8], table: &[u8]) -> R<InflatedNod
         Some(table),
         &validated,
         true,
+        None,
         0,
         &mut total_nodes,
         &mut active_includes,
@@ -542,6 +579,7 @@ fn inflate_layout_inner<'r>(
     resources: Option<&'r [u8]>,
     validated: &std::cell::OnceCell<Result<arsc_label::ValidatedArsc<'r>, ArscLabelError>>,
     portable: bool,
+    inherited_root_id: Option<u32>,
     include_depth: usize,
     total_nodes: &mut usize,
     active_includes: &mut HashSet<u32>,
@@ -645,7 +683,7 @@ fn inflate_layout_inner<'r>(
                 let ns_idx = u32_at(c, head)?;
                 let name_idx = u32_at(c, head + 4)?;
                 let _ = lookup_ns(sp, ns_idx, &ns_stack)?;
-                let tag = lookup_xml_name(sp, name_idx)?.to_owned();
+                let mut tag = lookup_xml_name(sp, name_idx)?.to_owned();
                 if portable
                     && (ns_idx != NO_INDEX
                         || !matches!(tag.as_str(), "LinearLayout" | "TextView" | "Button"))
@@ -701,7 +739,15 @@ fn inflate_layout_inner<'r>(
                     let val_type = c[p + 15];
                     let val_data = u32_at(c, p + 16)?;
                     if val_type == TYPE_STRING {
-                        let _ = lookup_str(sp, val_data)?;
+                        let s = lookup_str(sp, val_data)?;
+                        if !portable
+                            && tag == "view"
+                            && attr_ns.is_none()
+                            && attr_name == "class"
+                            && !s.is_empty()
+                        {
+                            tag = s.to_owned();
+                        }
                     }
 
                     let res_id = res_map
@@ -712,7 +758,8 @@ fn inflate_layout_inner<'r>(
                     if !portable && val_type == TYPE_REFERENCE && val_data != 0 {
                         if tag == "include" && attr_ns.is_none() && attr_name == "layout" {
                             include_layout = Some(val_data);
-                        } else if is_stub_tag {
+                        } else if is_stub_tag && (attr_ns == Some(ANDROID_NS) || attr_ns.is_none())
+                        {
                             if res_id == ATTR_LAYOUT || attr_name == "layout" {
                                 stub_layout = Some(val_data);
                             } else if res_id == ATTR_INFLATED_ID || attr_name == "inflatedId" {
@@ -851,6 +898,13 @@ fn inflate_layout_inner<'r>(
                     }
                 }
 
+                if !portable
+                    && elem_stack.is_empty()
+                    && tag != "merge"
+                    && inherited_root_id.is_some()
+                {
+                    id = inherited_root_id;
+                }
                 if is_stub_tag
                     && let Some(sid) = id
                     && (stub_layout.is_some() || stub_inflated_id.is_some())
@@ -904,6 +958,7 @@ fn inflate_layout_inner<'r>(
                                 resources,
                                 validated,
                                 false,
+                                open.node.id,
                                 include_depth + 1,
                                 total_nodes,
                                 active_includes,
@@ -1575,6 +1630,58 @@ mod tests {
             stubs,
             vec![ViewStubBinding {
                 stub_id: 0x7f09_0050,
+                layout_res: 0x7f0c_0055,
+                inflated_id: Some(0x7f09_0051),
+            }]
+        );
+
+        // <include android:id="0x7f09_00aa" layout="0x7f0c_0012" /> overriding a root <ViewStub>
+        // without an inner android:id must propagate 0x7f09_00aa into ViewStubBinding.stub_id,
+        // and peek_root_tag must identify root element names in O(1).
+        let inc_stub = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                12,
+                &[
+                    (NO_INDEX, 2, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0055),
+                    (NO_INDEX, 3, NO_INDEX, TYPE_REFERENCE, 0x7f09_0051),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 12));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        assert_eq!(peek_root_tag(&inc_stub).as_deref(), Some("ViewStub"));
+        let inc_stub_parent = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(NO_INDEX, 7, &[]));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                8,
+                &[
+                    (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_00aa),
+                    (NO_INDEX, 6, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0012),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 8));
+            b.extend_from_slice(&end_elem(NO_INDEX, 7));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        let (stub_tree, overridden_stubs) =
+            inflate_layout_with_includes(&inc_stub_parent, None, |id| match id {
+                0x7f0c_0012 => Ok(Some(inc_stub.clone())),
+                _ => Ok(None),
+            })
+            .unwrap();
+        assert_eq!(stub_tree.children[0].id, Some(0x7f09_00aa));
+        assert_eq!(
+            overridden_stubs,
+            vec![ViewStubBinding {
+                stub_id: 0x7f09_00aa,
                 layout_res: 0x7f0c_0055,
                 inflated_id: Some(0x7f09_0051),
             }]

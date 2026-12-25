@@ -427,6 +427,80 @@ impl<'a> ValidatedArsc<'a> {
         validate_layout_path(s)
     }
 
+    pub fn resolve_drawable_path(&self, resource_id: u32) -> R<String> {
+        let s = match resolve_entry_inner(self.table, resource_id, "drawable", true)? {
+            ResolvedEntry::Text(text) => text,
+            _ => return Err(Unsupported("resource value is not TYPE_STRING")),
+        };
+        if s.is_empty()
+            || s.len() > 256
+            || !s.starts_with("res/")
+            || s.contains('\\')
+            || s.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(Format("invalid drawable resource path"));
+        }
+        Ok(s)
+    }
+
+    pub fn resolve_entry_name(&self, resource_id: u32) -> Option<String> {
+        let target_pkg = (resource_id >> 24) as u8;
+        let type_id = (resource_id >> 16) as u8;
+        let entry = (resource_id & 0xffff) as usize;
+        if target_pkg == 0 || type_id == 0 {
+            return None;
+        }
+        let mut pos = 0;
+        let top = Chunk::take(self.table, &mut pos).ok()?;
+        let pkg_count = u32_at(self.table, 8).ok()?;
+        let mut pos = top.header;
+        let _global = Chunk::take(top.bytes, &mut pos).ok()?;
+        let mut selected = None;
+        for _ in 0..pkg_count {
+            let pkg_chunk = Chunk::take(top.bytes, &mut pos).ok()?;
+            let pid = u8::try_from(u32_at(pkg_chunk.bytes, 8).ok()?).ok()?;
+            if pid == target_pkg {
+                selected = Some(pkg_chunk);
+                break;
+            }
+        }
+        let package = selected?;
+        let b = package.bytes;
+        let mut p = package.header;
+        let _types = Pool::parse_prevalidated(Chunk::take(b, &mut p).ok()?).ok()?;
+        let keys = Pool::parse_prevalidated(Chunk::take(b, &mut p).ok()?).ok()?;
+        while p < b.len() {
+            let chunk = Chunk::take(b, &mut p).ok()?;
+            if chunk.kind != TYPE || chunk.header < 24 || chunk.bytes[8] != type_id {
+                continue;
+            }
+            if chunk.bytes[9] != 0 || u16_at(chunk.bytes, 10).ok()? != 0 {
+                continue;
+            }
+            let count = word(chunk.bytes, 12).ok()?;
+            if entry >= count {
+                continue;
+            }
+            let data_start = word(chunk.bytes, 16).ok()?;
+            let raw = u32_at(chunk.bytes, chunk.header + entry * 4).ok()?;
+            if raw == NO_ENTRY {
+                continue;
+            }
+            let off = usize::try_from(raw).ok()?;
+            let record = chunk
+                .bytes
+                .get(data_start..)?
+                .get(off..off.checked_add(8)?)?;
+            let key_idx = word(record, 4).ok()?;
+            if let Ok(name) = keys.get(key_idx)
+                && !name.is_empty()
+            {
+                return Some(name);
+            }
+        }
+        None
+    }
+
     pub fn read_bool_resource(&self, resource_id: u32) -> R<bool> {
         match resolve_entry_inner(self.table, resource_id, "bool", true)? {
             ResolvedEntry::Bool(b) => Ok(b),
@@ -599,6 +673,7 @@ fn resolve_entry_inner(
                     "string" => "requested resource type is not string",
                     "bool" => "requested resource type is not bool",
                     "id" => "requested resource type is not id",
+                    "drawable" => "requested resource type is not drawable",
                     _ => "requested resource type is not layout",
                 }));
             }
@@ -1352,5 +1427,25 @@ mod tests {
             v_unk.resolve_string(0x7f01_0000),
             Err(Unsupported("additional package chunks"))
         );
+
+        let with_drawable_and_id = build_table(
+            &["res/drawable/abc_vector_test.xml", "res/../escape.xml"],
+            &[],
+            &[
+                ("drawable", &[(0, TestVal::Str(0)), (1, TestVal::Str(1))]),
+                ("id", &[(0, TestVal::Int(0))]),
+            ],
+        );
+        let vd = ValidatedArsc::new(&with_drawable_and_id).unwrap();
+        assert_eq!(
+            vd.resolve_drawable_path(0x7f01_0000).unwrap(),
+            "res/drawable/abc_vector_test.xml"
+        );
+        assert!(matches!(
+            vd.resolve_drawable_path(0x7f01_0001),
+            Err(Format("invalid drawable resource path"))
+        ));
+        assert_eq!(vd.resolve_entry_name(0x7f02_0000).as_deref(), Some("k_1_0"));
+        assert_eq!(vd.resolve_entry_name(0x7f02_0099), None);
     }
 }
