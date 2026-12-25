@@ -4542,6 +4542,22 @@ impl<'a> Vm<'a> {
             ("getData", "()Landroid/net/Uri;") | ("getCategories", "()Ljava/util/Set;") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
+            ("setPackage", "(Ljava/lang/String;)Landroid/content/Intent;") => {
+                let p = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "package".into()), p);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("getPackage", "()Ljava/lang/String;") => {
+                let p = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "package".into())))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(p))));
+            }
             ("getFlags", "()I") => {
                 let f = self
                     .heap
@@ -7810,7 +7826,7 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(ret)));
             }
             (
-                "Ljava/io/FileInputStream;",
+                "Ljava/io/FileInputStream;" | "Ljava/io/FileReader;",
                 "<init>",
                 "(Ljava/io/File;)V" | "(Ljava/lang/String;)V",
             ) => {
@@ -7819,7 +7835,8 @@ impl<'a> Vm<'a> {
                     .get(1)
                     .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
                 self.record_call(format!(
-                    "hook FileInputStream.<init>({target:?}) -> FileNotFoundException [sandboxed]"
+                    "hook {}.<init>({target:?}) -> FileNotFoundException [sandboxed]",
+                    sig.class
                 ));
                 let exc = self.alloc_exception("Ljava/io/FileNotFoundException;", &target)?;
                 return Ok(Some(CallOutcome::Thrown(exc)));
@@ -8333,6 +8350,78 @@ impl<'a> Vm<'a> {
                     )
                     .map(Some);
             }
+            ("Ljava/util/concurrent/FutureTask;", _, _) => {
+                let cls = "Ljava/util/concurrent/FutureTask;";
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let id = *id;
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("<init>", "(Ljava/util/concurrent/Callable;)V") => {
+                        let cb = args.get(1).cloned().unwrap_or(Value::Null);
+                        if cb.is_null_ref() {
+                            let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask callable null")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert((cls.to_owned(), "callable".into()), cb);
+                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(0));
+                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
+                        }
+                        self.record_call(format!("hook FutureTask.<init>(Callable) -> obj#{id}"));
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("<init>", "(Ljava/lang/Runnable;Ljava/lang/Object;)V") => {
+                        let rb = args.get(1).cloned().unwrap_or(Value::Null);
+                        if rb.is_null_ref() {
+                            let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask runnable null")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let res = args.get(2).cloned().unwrap_or(Value::Null);
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert((cls.to_owned(), "runnable".into()), rb);
+                            obj.fields.insert((cls.to_owned(), "result".into()), res);
+                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(0));
+                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
+                        }
+                        self.record_call(format!("hook FutureTask.<init>(Runnable, Object) -> obj#{id}"));
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("isDone", "()Z") => {
+                        let d = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "done".into())))
+                            .map_or(0, Value::as_i32);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(d != 0))))));
+                    }
+                    ("isCancelled", "()Z") => {
+                        let c = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "cancelled".into())))
+                            .map_or(0, Value::as_i32);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(c != 0))))));
+                    }
+                    ("cancel", "(Z)Z") => {
+                        let done = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "done".into())))
+                            .map_or(0, Value::as_i32);
+                        if done != 0 {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        }
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(1));
+                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(1));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    _ => {}
+                }
+            }
             ("Ljava/util/concurrent/CountDownLatch;", _, _) => {
                 let cls = "Ljava/util/concurrent/CountDownLatch;";
                 let Some(Value::Obj(id)) = args.first() else {
@@ -8424,6 +8513,13 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/os/Process;", "isIsolated", "()Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/Process;", "myUid", "()I") => {
+                // Standard unprivileged sandboxed app UID.
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(10_000)))));
+            }
+            ("Landroid/os/Process;", "myPid" | "myTid", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
             (
                 "Landroid/preference/PreferenceManager;"
