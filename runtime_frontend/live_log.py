@@ -68,8 +68,9 @@ class LogTail:
                     or read_at(self._offset - len(self._seam), len(self._seam)) != self._seam
                 )
             if reset:
-                if size <= remaining:
-                    # The entire file fits: derive the head sample from this read.
+                if size <= MAX_READ:
+                    # Keep the beginning of a fitting file. If verification spent some
+                    # of this tick's budget, the normal pending poll reads the rest.
                     start = 0
                     boundary = b"\n"
                     raw = read_at(0, size)

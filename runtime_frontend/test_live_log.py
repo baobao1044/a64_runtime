@@ -51,6 +51,35 @@ class TailTest(unittest.TestCase):
                 self.assertEqual(tail.poll(), Update("after\n"))
                 self.assertEqual(tail.poll(), Update())
 
+    def test_warm_rewrite_of_fitting_log_delivers_the_entire_new_line(self):
+        original = b"a" * (MAX_READ - 1) + b"\n"
+        for change in ("head", "seam", "overlap"):
+            with self.subTest(change=change):
+                old = original if change != "overlap" else b"a" * (CHECK_BYTES + 63) + b"\n"
+                self.path.write_bytes(old)
+                tail = LogTail(self.path)
+                self.assertEqual(tail.poll(), Update(old.decode(), reset=True))
+                identity = self.path.stat().st_ino
+
+                if change == "head":
+                    replacement = b"b" + original[1:]
+                elif change == "seam":
+                    replacement = original[:-2] + b"b\n"
+                else:
+                    replacement = original
+                self.path.write_bytes(replacement)
+                self.assertEqual(self.path.stat().st_ino, identity)
+                first = tail.poll()
+                self.assertTrue(first.reset and first.pending and first.text)
+                rest = tail.poll()
+                self.assertFalse(rest.reset or rest.pending or rest.waiting)
+                self.assertEqual(first.text + rest.text, replacement.decode())
+                self.assertEqual(tail.poll(), Update())
+                with self.path.open("ab") as fp:
+                    fp.write(b"after\n")
+                self.assertEqual(tail.poll(), Update("after\n"))
+                self.assertEqual(self.path.read_bytes(), replacement + b"after\n")
+
     def test_byte_order_mark_is_a_signature_only_at_file_start(self):
         bom = b"\xef\xbb\xbf"
         # The real byte-zero signature can arrive across two polls.
