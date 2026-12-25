@@ -1782,6 +1782,14 @@ impl<'a> Vm<'a> {
         if sub == "Ljava/lang/String;" && target == "Ljava/lang/CharSequence;" {
             return true;
         }
+        if sub == "Ljava/util/concurrent/ConcurrentLinkedQueue;"
+            && matches!(
+                target,
+                "Ljava/util/Queue;" | "Ljava/util/Collection;" | "Ljava/lang/Iterable;"
+            )
+        {
+            return true;
+        }
         if sub == "Landroid/util/ArrayMap;" && target == "Ljava/util/Map;" {
             return true;
         }
@@ -3595,7 +3603,7 @@ impl<'a> Vm<'a> {
                     self.record_call(format!("hook {kind}.<init>() -> obj#{id}"));
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
-                "Ljava/util/ArrayDeque;" => {
+                "Ljava/util/ArrayDeque;" | "Ljava/util/concurrent/ConcurrentLinkedQueue;" => {
                     let mut items = VecDeque::new();
                     if proto == "(Ljava/util/Collection;)V" {
                         match args.get(1) {
@@ -8416,6 +8424,34 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/os/Process;", "isIsolated", "()Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/preference/PreferenceManager;"
+                | "Landroidx/preference/PreferenceManager;",
+                "getDefaultSharedPreferences",
+                "(Landroid/content/Context;)Landroid/content/SharedPreferences;",
+            ) => {
+                if !matches!(args.first(), Some(Value::Obj(_))) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "PreferenceManager.getDefaultSharedPreferences(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let name = format!("{}_preferences", self.package);
+                let obj_id = if let Some(&existing) = self.prefs_obj_by_name.get(&name) {
+                    existing
+                } else {
+                    let id = self.alloc("Landroid/content/SharedPreferences;")?;
+                    self.prefs_obj_by_name.insert(name.clone(), id);
+                    self.prefs_name_by_obj.insert(id, name.clone());
+                    self.shared_prefs.entry(name.clone()).or_default();
+                    id
+                };
+                self.record_call(format!(
+                    "hook PreferenceManager.getDefaultSharedPreferences() -> {name:?} obj#{obj_id}"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(obj_id)))));
             }
             (
                 "Landroid/content/Context;"
