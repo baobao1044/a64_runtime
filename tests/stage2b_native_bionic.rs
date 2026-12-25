@@ -5799,7 +5799,7 @@ fn wave16_final_16_symbols_and_utf8_strftime_getopt_setjmp() {
     let consumer = include_bytes!("../fixtures/arm_alloc/libconsumer.so");
     let mut bridge = BionicJniBridge::link(&[("libconsumer.so", consumer)]).unwrap();
     let imports = BionicJniBridge::bionic_imports();
-    assert_eq!(imports.len(), 615);
+    assert_eq!(imports.len(), 904);
 
     let data = 0x5000_0000u64;
     bridge
@@ -6224,4 +6224,18 @@ fn fdroid_chromium_libchrome_so_audit_probe() {
     println!("  unresolved: {:?}", audit.unresolved_imports);
     assert_eq!(audit.needed.len(), 10);
     assert!(audit.rela_count > 290_000, "RELR relocs must be decoded");
+    assert_eq!(audit.resolved_imports.len(), 684);
+    assert!(
+        audit.unresolved_imports.is_empty(),
+        "unexpected unresolved libchrome.so imports: {:?}",
+        audit.unresolved_imports
+    );
+
+    // Full sandboxed link inside GuestMemory (zero host execution!).
+    let bridge = BionicJniBridge::link(&[("libchrome.so", &so)])
+        .expect("full link of libchrome.so with 293,283 relocs + 684/684 imports");
+    assert!(
+        bridge.lookup_symbol("JNI_OnLoad").is_some(),
+        "expected JNI_OnLoad export in linked libchrome.so"
+    );
 }

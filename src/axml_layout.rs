@@ -22,12 +22,18 @@ const ATTR_GRAVITY: u32 = 0x0101_00af;
 const ATTR_ORIENTATION: u32 = 0x0101_00c4;
 const ATTR_ID: u32 = 0x0101_00d0;
 const ATTR_PADDING: u32 = 0x0101_00d5;
+const ATTR_VISIBILITY: u32 = 0x0101_00dc;
 const ATTR_LAYOUT: u32 = 0x0101_00f2;
 const ATTR_INFLATED_ID: u32 = 0x0101_00f3;
 const ATTR_LAYOUT_WIDTH: u32 = 0x0101_00f4;
 const ATTR_LAYOUT_HEIGHT: u32 = 0x0101_00f5;
 const ATTR_TEXT: u32 = 0x0101_014f;
+const ATTR_HINT: u32 = 0x0101_0150;
 const ATTR_TEXT_ALL_CAPS: u32 = 0x0101_038c;
+
+pub const VISIBILITY_VISIBLE: u8 = 0;
+pub const VISIBILITY_INVISIBLE: u8 = 4;
+pub const VISIBILITY_GONE: u8 = 8;
 
 const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
@@ -55,16 +61,22 @@ pub struct ViewStubBinding {
 pub struct InflatedNode {
     pub tag: String,
     pub id: Option<u32>,
+    pub view_obj: Option<usize>,
     pub text: Option<String>,
+    pub hint: Option<String>,
     pub orientation: Option<String>,
     pub layout_width: Option<String>,
     pub layout_height: Option<String>,
+    pub visibility: u8,
     pub children: Vec<InflatedNode>,
 }
 
 impl InflatedNode {
-    /// Depth-first search for the first non-empty `text` value in this view tree.
+    /// Depth-first search for the first non-empty visible `text` value in this view tree.
     pub fn first_text(&self) -> Option<&str> {
+        if self.visibility == VISIBILITY_GONE {
+            return None;
+        }
         if let Some(t) = self.text.as_deref().filter(|s| !s.is_empty()) {
             return Some(t);
         }
@@ -76,7 +88,7 @@ impl InflatedNode {
         None
     }
 
-    /// Depth-first collection of all `text` values in this view tree.
+    /// Depth-first collection of all non-`GONE` `text` values in this view tree.
     pub fn collect_texts(&self) -> Vec<&str> {
         let mut out = Vec::new();
         self.collect_texts_into(&mut out);
@@ -84,6 +96,9 @@ impl InflatedNode {
     }
 
     fn collect_texts_into<'a>(&'a self, out: &mut Vec<&'a str>) {
+        if self.visibility == VISIBILITY_GONE {
+            return;
+        }
         if let Some(t) = self.text.as_deref() {
             out.push(t);
         }
@@ -711,9 +726,11 @@ fn inflate_layout_inner<'r>(
 
                 let mut id = None;
                 let mut text = None;
+                let mut hint = None;
                 let mut orientation = None;
                 let mut layout_width = None;
                 let mut layout_height = None;
+                let mut visibility = VISIBILITY_VISIBLE;
                 let mut include_layout = None;
                 let mut stub_layout = None;
                 let mut stub_inflated_id = None;
@@ -852,34 +869,27 @@ fn inflate_layout_inner<'r>(
                             id = Some(val_data);
                         }
                     } else if res_id == ATTR_TEXT || attr_name == "text" {
-                        text = match val_type {
-                            TYPE_STRING => Some(lookup_str(sp, val_data)?.to_owned()),
-                            TYPE_REFERENCE => {
-                                if val_data == 0 {
-                                    None
-                                } else if let Some(table) = resources {
-                                    let res = match *validated
-                                        .get_or_init(|| arsc_label::ValidatedArsc::new(table))
-                                    {
-                                        Ok(v) => v.resolve_string(val_data),
-                                        Err(e) => Err(e),
-                                    };
-                                    match res {
-                                        Ok(s) => Some(s),
-                                        Err(
-                                            ArscLabelError::NotFound
-                                            | ArscLabelError::Unsupported(_),
-                                        ) => None,
-                                        Err(
-                                            e @ (ArscLabelError::Format(_)
-                                            | ArscLabelError::Limit(_)),
-                                        ) => return Err(AxmlError::Resource(e)),
-                                    }
+                        text = resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
+                    } else if res_id == ATTR_HINT || attr_name == "hint" {
+                        hint = resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
+                    } else if res_id == ATTR_VISIBILITY || attr_name == "visibility" {
+                        visibility = match val_type {
+                            TYPE_INT_DEC | TYPE_INT_HEX => match val_data {
+                                1 | 4 => VISIBILITY_INVISIBLE,
+                                2 | 8 => VISIBILITY_GONE,
+                                _ => VISIBILITY_VISIBLE,
+                            },
+                            TYPE_STRING => {
+                                let s = lookup_str(sp, val_data)?;
+                                if s.eq_ignore_ascii_case("gone") {
+                                    VISIBILITY_GONE
+                                } else if s.eq_ignore_ascii_case("invisible") {
+                                    VISIBILITY_INVISIBLE
                                 } else {
-                                    None
+                                    VISIBILITY_VISIBLE
                                 }
                             }
-                            _ => None,
+                            _ => VISIBILITY_VISIBLE,
                         };
                     } else if res_id == ATTR_ORIENTATION || attr_name == "orientation" {
                         orientation = match val_type {
@@ -923,10 +933,13 @@ fn inflate_layout_inner<'r>(
                     node: InflatedNode {
                         tag,
                         id,
+                        view_obj: None,
                         text,
+                        hint,
                         orientation,
                         layout_width,
                         layout_height,
+                        visibility,
                         children: Vec::new(),
                     },
                 });
@@ -979,6 +992,13 @@ fn inflate_layout_inner<'r>(
                     };
                     if let Some(mut inc_root) = inc_tree {
                         if inc_root.tag == "merge" {
+                            if open.node.visibility != VISIBILITY_VISIBLE {
+                                for ch in &mut inc_root.children {
+                                    if ch.visibility == VISIBILITY_VISIBLE {
+                                        ch.visibility = open.node.visibility;
+                                    }
+                                }
+                            }
                             if let Some(parent) = elem_stack.last_mut() {
                                 parent.node.children.extend(inc_root.children);
                             } else {
@@ -993,6 +1013,9 @@ fn inflate_layout_inner<'r>(
                             }
                             if open.node.layout_height.is_some() {
                                 inc_root.layout_height = open.node.layout_height;
+                            }
+                            if open.node.visibility != VISIBILITY_VISIBLE {
+                                inc_root.visibility = open.node.visibility;
                             }
                             if let Some(parent) = elem_stack.last_mut() {
                                 parent.node.children.push(inc_root);
@@ -1029,6 +1052,38 @@ fn inflate_layout_inner<'r>(
         return Err(AxmlError::Format("unclosed XML element or namespace"));
     }
     root.ok_or(AxmlError::Format("missing root XML element"))
+}
+
+fn resolve_axml_text_attr<'r>(
+    sp: &[String],
+    resources: Option<&'r [u8]>,
+    validated: &std::cell::OnceCell<Result<arsc_label::ValidatedArsc<'r>, ArscLabelError>>,
+    val_type: u8,
+    val_data: u32,
+) -> R<Option<String>> {
+    match val_type {
+        TYPE_STRING => Ok(Some(lookup_str(sp, val_data)?.to_owned())),
+        TYPE_REFERENCE => {
+            if val_data == 0 {
+                Ok(None)
+            } else if let Some(table) = resources {
+                let res = match *validated.get_or_init(|| arsc_label::ValidatedArsc::new(table)) {
+                    Ok(v) => v.resolve_string(val_data),
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(s) => Ok(Some(s)),
+                    Err(ArscLabelError::NotFound | ArscLabelError::Unsupported(_)) => Ok(None),
+                    Err(e @ (ArscLabelError::Format(_) | ArscLabelError::Limit(_))) => {
+                        Err(AxmlError::Resource(e))
+                    }
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 fn decode_layout_dim(sp: &[String], val_type: u8, val_data: u32) -> R<Option<String>> {
@@ -1711,5 +1766,80 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, AxmlError::Limit("XML include depth"));
+    }
+
+    #[test]
+    fn parses_visibility_enums_hint_and_filters_gone_texts() {
+        let strings = [
+            "text",
+            "hint",
+            "visibility",
+            "android",
+            ANDROID_NS,
+            "LinearLayout",
+            "EditText",
+            "Button",
+            "Search or type URL",
+            "AI Mode",
+            "Go",
+            "gone",
+        ];
+        let mut map_bytes = Vec::new();
+        for id in [ATTR_TEXT, ATTR_HINT, ATTR_VISIBILITY] {
+            map_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&string_pool(&strings, false, true));
+        body.extend_from_slice(&chunk(RES_XML_RESOURCE_MAP_TYPE, &[], &map_bytes));
+        body.extend_from_slice(&start_ns(3, 4));
+        body.extend_from_slice(&start_elem(NO_INDEX, 5, &[]));
+        // Child 0: visible EditText with hint="Search or type URL"
+        body.extend_from_slice(&start_elem(
+            NO_INDEX,
+            6,
+            &[(4, 1, NO_INDEX, TYPE_STRING, 8)],
+        ));
+        body.extend_from_slice(&end_elem(NO_INDEX, 6));
+        // Child 1: GONE Button via AOSP enum value 2 ("AI Mode")
+        body.extend_from_slice(&start_elem(
+            NO_INDEX,
+            7,
+            &[
+                (4, 0, NO_INDEX, TYPE_STRING, 9),
+                (4, 2, NO_INDEX, TYPE_INT_DEC, 2),
+            ],
+        ));
+        body.extend_from_slice(&end_elem(NO_INDEX, 7));
+        // Child 2: INVISIBLE Button via AOSP enum value 1 ("Go")
+        body.extend_from_slice(&start_elem(
+            NO_INDEX,
+            7,
+            &[
+                (4, 0, NO_INDEX, TYPE_STRING, 10),
+                (4, 2, NO_INDEX, TYPE_INT_DEC, 1),
+            ],
+        ));
+        body.extend_from_slice(&end_elem(NO_INDEX, 7));
+        // Child 3: GONE Button via string "gone"
+        body.extend_from_slice(&start_elem(
+            NO_INDEX,
+            7,
+            &[(4, 2, NO_INDEX, TYPE_STRING, 11)],
+        ));
+        body.extend_from_slice(&end_elem(NO_INDEX, 7));
+        body.extend_from_slice(&end_elem(NO_INDEX, 5));
+        body.extend_from_slice(&end_ns(3, 4));
+
+        let xml = chunk(RES_XML_TYPE, &[], &body);
+        let tree = inflate_layout(&xml, None).unwrap();
+        assert_eq!(tree.children.len(), 4);
+        assert_eq!(tree.children[0].visibility, VISIBILITY_VISIBLE);
+        assert_eq!(tree.children[0].hint.as_deref(), Some("Search or type URL"));
+        assert_eq!(tree.children[1].visibility, VISIBILITY_GONE);
+        assert_eq!(tree.children[2].visibility, VISIBILITY_INVISIBLE);
+        assert_eq!(tree.children[3].visibility, VISIBILITY_GONE);
+        // GONE child ("AI Mode") must be excluded from first_text() and collect_texts().
+        assert_eq!(tree.first_text(), Some("Go"));
+        assert_eq!(tree.collect_texts(), vec!["Go"]);
     }
 }

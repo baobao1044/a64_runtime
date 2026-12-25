@@ -5575,9 +5575,9 @@ mod tests {
         let scene = TextScene::new(None, true);
         assert_eq!(scene.lookup_view(0, 1), Err(PortableError::Text(PortableTextError::MissingAttachment)));
         let node = |tag: &str, id| crate::axml_layout::InflatedNode {
-            tag: tag.into(), id, text: None, orientation: None,
+            tag: tag.into(), id, view_obj: None, text: None, hint: None, orientation: None,
             layout_width: Some("wrap_content".into()), layout_height: Some("wrap_content".into()),
-            children: Vec::new(),
+            visibility: 0, children: Vec::new(),
         };
         let mut root = node("LinearLayout", None);
         root.orientation = Some("vertical".into());

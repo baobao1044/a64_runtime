@@ -58,8 +58,16 @@ const OPTIND_ADDR: u64 = NDK_CONST_ADDR + 0x48;
 const OPTARG_ADDR: u64 = NDK_CONST_ADDR + 0x50;
 const EMPTY_DYNINIT_ADDR: u64 = NDK_CONST_ADDR + 0x60;
 const STATIC_LCONV_ADDR: u64 = NDK_CONST_ADDR + 0x80;
+const FE_DFL_ENV_ADDR: u64 = NDK_CONST_ADDR + 0xA0;
+const LOCALE_C_STR_ADDR: u64 = NDK_CONST_ADDR + 0xB0;
+const PROGNAME_STR_ADDR: u64 = NDK_CONST_ADDR + 0xB8;
+const STRSIGNAL_STR_ADDR: u64 = NDK_CONST_ADDR + 0xC8;
 const MEDIA_KEY_BASE: u64 = NDK_CONST_ADDR + 0x100;
 const AMEDIA_ERROR_UNSUPPORTED: i64 = -10_001;
+const AAUDIO_ERROR_UNAVAILABLE: i64 = -899;
+const ASTATUS_OK_HANDLE: u64 = 0x4F00_0001;
+const ASTATUS_ERR_HANDLE: u64 = 0x4F00_0002;
+pub const ENOTTY: i32 = 25;
 const STDIO_HANDLE_BASE: u64 = 0x4E00_0001;
 const MAX_STDIO_STREAMS: usize = 32;
 const ENV_BUF_ADDR: u64 = RUNTIME_DATA_ADDR + 0x400;
@@ -860,10 +868,58 @@ pub enum TrapId {
     Strftime = 492,
     GlUniform1f = 493,
     Dup = 494,
+    // Wave 20: Chromium libchrome.so 684/684 (100.0%) Bionic / libm / NDK traps
+    ReturnOne = 495,
+    ReturnEnosysPos = 496,
+    ReturnNegEnosys = 497,
+    ReturnAAudioUnavailable = 498,
+    AndroidGetDeviceApiLevel = 499,
+    OpensslMemoryGetSize = 500,
+    Strlcpy = 501,
+    MemchrChk = 502,
+    PwriteChk = 503,
+    Openat = 504,
+    Creat = 505,
+    MemfdCreate = 506,
+    Getrandom = 507,
+    Getrusage = 508,
+    Getrlimit = 509,
+    SchedGetaffinity = 510,
+    SchedCpucount = 511,
+    PthreadAttrGetstacksize = 512,
+    Sigaddset = 513,
+    Sigismember = 514,
+    Div = 515,
+    Arc4random = 516,
+    Setlocale = 517,
+    Getprogname = 518,
+    Strsignal = 519,
+    Putchar = 520,
+    Rewind = 521,
+    Isatty = 522,
+    Fnmatch = 523,
+    AStatusNewOk = 524,
+    AStatusFromStatus = 525,
+    AStatusIsOk = 526,
+    LibmNanf = 527,
+    LibmExpm1f = 528,
+    LibmLog1p = 529,
+    LibmLog1pf = 530,
+    LibmAcosh = 531,
+    LibmAcoshf = 532,
+    LibmAsinh = 533,
+    LibmAsinhf = 534,
+    LibmAtanh = 535,
+    LibmAtanhf = 536,
+    LibmErf = 537,
+    LibmHypot = 538,
+    LibmRemainder = 539,
+    LibmIlogbf = 540,
+    LibmPowl = 541,
 }
 
 impl TrapId {
-    const ALL: [Self; 494] = [
+    const ALL: [Self; 541] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1358,6 +1414,53 @@ impl TrapId {
         Self::Strftime,
         Self::GlUniform1f,
         Self::Dup,
+        Self::ReturnOne,
+        Self::ReturnEnosysPos,
+        Self::ReturnNegEnosys,
+        Self::ReturnAAudioUnavailable,
+        Self::AndroidGetDeviceApiLevel,
+        Self::OpensslMemoryGetSize,
+        Self::Strlcpy,
+        Self::MemchrChk,
+        Self::PwriteChk,
+        Self::Openat,
+        Self::Creat,
+        Self::MemfdCreate,
+        Self::Getrandom,
+        Self::Getrusage,
+        Self::Getrlimit,
+        Self::SchedGetaffinity,
+        Self::SchedCpucount,
+        Self::PthreadAttrGetstacksize,
+        Self::Sigaddset,
+        Self::Sigismember,
+        Self::Div,
+        Self::Arc4random,
+        Self::Setlocale,
+        Self::Getprogname,
+        Self::Strsignal,
+        Self::Putchar,
+        Self::Rewind,
+        Self::Isatty,
+        Self::Fnmatch,
+        Self::AStatusNewOk,
+        Self::AStatusFromStatus,
+        Self::AStatusIsOk,
+        Self::LibmNanf,
+        Self::LibmExpm1f,
+        Self::LibmLog1p,
+        Self::LibmLog1pf,
+        Self::LibmAcosh,
+        Self::LibmAcoshf,
+        Self::LibmAsinh,
+        Self::LibmAsinhf,
+        Self::LibmAtanh,
+        Self::LibmAtanhf,
+        Self::LibmErf,
+        Self::LibmHypot,
+        Self::LibmRemainder,
+        Self::LibmIlogbf,
+        Self::LibmPowl,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -1856,6 +1959,53 @@ impl TrapId {
             492 => Some(Self::Strftime),
             493 => Some(Self::GlUniform1f),
             494 => Some(Self::Dup),
+            495 => Some(Self::ReturnOne),
+            496 => Some(Self::ReturnEnosysPos),
+            497 => Some(Self::ReturnNegEnosys),
+            498 => Some(Self::ReturnAAudioUnavailable),
+            499 => Some(Self::AndroidGetDeviceApiLevel),
+            500 => Some(Self::OpensslMemoryGetSize),
+            501 => Some(Self::Strlcpy),
+            502 => Some(Self::MemchrChk),
+            503 => Some(Self::PwriteChk),
+            504 => Some(Self::Openat),
+            505 => Some(Self::Creat),
+            506 => Some(Self::MemfdCreate),
+            507 => Some(Self::Getrandom),
+            508 => Some(Self::Getrusage),
+            509 => Some(Self::Getrlimit),
+            510 => Some(Self::SchedGetaffinity),
+            511 => Some(Self::SchedCpucount),
+            512 => Some(Self::PthreadAttrGetstacksize),
+            513 => Some(Self::Sigaddset),
+            514 => Some(Self::Sigismember),
+            515 => Some(Self::Div),
+            516 => Some(Self::Arc4random),
+            517 => Some(Self::Setlocale),
+            518 => Some(Self::Getprogname),
+            519 => Some(Self::Strsignal),
+            520 => Some(Self::Putchar),
+            521 => Some(Self::Rewind),
+            522 => Some(Self::Isatty),
+            523 => Some(Self::Fnmatch),
+            524 => Some(Self::AStatusNewOk),
+            525 => Some(Self::AStatusFromStatus),
+            526 => Some(Self::AStatusIsOk),
+            527 => Some(Self::LibmNanf),
+            528 => Some(Self::LibmExpm1f),
+            529 => Some(Self::LibmLog1p),
+            530 => Some(Self::LibmLog1pf),
+            531 => Some(Self::LibmAcosh),
+            532 => Some(Self::LibmAcoshf),
+            533 => Some(Self::LibmAsinh),
+            534 => Some(Self::LibmAsinhf),
+            535 => Some(Self::LibmAtanh),
+            536 => Some(Self::LibmAtanhf),
+            537 => Some(Self::LibmErf),
+            538 => Some(Self::LibmHypot),
+            539 => Some(Self::LibmRemainder),
+            540 => Some(Self::LibmIlogbf),
+            541 => Some(Self::LibmPowl),
             _ => None,
         }
     }
@@ -4274,6 +4424,892 @@ impl BionicJniBridge {
             ("wcsnrtombs".to_owned(), TrapId::Wcsnrtombs.stub_addr()),
             ("strftime".to_owned(), TrapId::Strftime.stub_addr()),
             ("strftime_l".to_owned(), TrapId::Strftime.stub_addr()),
+            // Wave 20: all 289 remaining libchrome.so imports -> 684 / 684 (100.0%!)
+            ("__fe_dfl_env".to_owned(), FE_DFL_ENV_ADDR),
+            ("AMEDIAFORMAT_KEY_PROFILE".to_owned(), MEDIA_KEY_BASE + 176),
+            ("AMEDIAFORMAT_KEY_LEVEL".to_owned(), MEDIA_KEY_BASE + 200),
+            ("AMEDIAFORMAT_KEY_LATENCY".to_owned(), MEDIA_KEY_BASE + 224),
+            ("AMEDIAFORMAT_KEY_PRIORITY".to_owned(), MEDIA_KEY_BASE + 248),
+            (
+                "AMEDIAFORMAT_KEY_BITRATE_MODE".to_owned(),
+                MEDIA_KEY_BASE + 272,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_TEMPORAL_LAYERING".to_owned(),
+                MEDIA_KEY_BASE + 296,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_TEMPORAL_LAYER_ID".to_owned(),
+                MEDIA_KEY_BASE + 320,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_SLICE_HEIGHT".to_owned(),
+                MEDIA_KEY_BASE + 344,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_COLOR_STANDARD".to_owned(),
+                MEDIA_KEY_BASE + 368,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_COLOR_TRANSFER".to_owned(),
+                MEDIA_KEY_BASE + 392,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_COLOR_RANGE".to_owned(),
+                MEDIA_KEY_BASE + 416,
+            ),
+            (
+                "_ZTHN2v88internal12trap_handler16TrapHandlerGuard10is_active_E".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "_ZTHN2gl20gCurrentValidContextE".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "_ZTHN3egl14gCurrentThreadE".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            ("nanf".to_owned(), TrapId::LibmNanf.stub_addr()),
+            ("expm1f".to_owned(), TrapId::LibmExpm1f.stub_addr()),
+            ("log1p".to_owned(), TrapId::LibmLog1p.stub_addr()),
+            ("log1pf".to_owned(), TrapId::LibmLog1pf.stub_addr()),
+            ("acosh".to_owned(), TrapId::LibmAcosh.stub_addr()),
+            ("acoshf".to_owned(), TrapId::LibmAcoshf.stub_addr()),
+            ("asinh".to_owned(), TrapId::LibmAsinh.stub_addr()),
+            ("asinhf".to_owned(), TrapId::LibmAsinhf.stub_addr()),
+            ("atanh".to_owned(), TrapId::LibmAtanh.stub_addr()),
+            ("atanhf".to_owned(), TrapId::LibmAtanhf.stub_addr()),
+            ("erf".to_owned(), TrapId::LibmErf.stub_addr()),
+            ("hypot".to_owned(), TrapId::LibmHypot.stub_addr()),
+            ("remainder".to_owned(), TrapId::LibmRemainder.stub_addr()),
+            ("ilogbf".to_owned(), TrapId::LibmIlogbf.stub_addr()),
+            ("powl".to_owned(), TrapId::LibmPowl.stub_addr()),
+            ("OPENSSL_memory_alloc".to_owned(), TrapId::Malloc.stub_addr()),
+            ("OPENSSL_memory_free".to_owned(), TrapId::Free.stub_addr()),
+            (
+                "OPENSSL_memory_get_size".to_owned(),
+                TrapId::OpensslMemoryGetSize.stub_addr(),
+            ),
+            (
+                "android_get_device_api_level".to_owned(),
+                TrapId::AndroidGetDeviceApiLevel.stub_addr(),
+            ),
+            (
+                "android_fdsan_create_owner_tag".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "android_fdsan_exchange_owner_tag".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "android_fdsan_close_with_tag".to_owned(),
+                TrapId::Close.stub_addr(),
+            ),
+            (
+                "__system_property_find".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "__system_property_read_callback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "__android_log_vprint".to_owned(),
+                TrapId::AndroidLogPrint.stub_addr(),
+            ),
+            ("strlcpy".to_owned(), TrapId::Strlcpy.stub_addr()),
+            ("__memchr_chk".to_owned(), TrapId::MemchrChk.stub_addr()),
+            ("__pread64_chk".to_owned(), TrapId::PreadChk.stub_addr()),
+            ("__pwrite64_chk".to_owned(), TrapId::PwriteChk.stub_addr()),
+            ("ftruncate64".to_owned(), TrapId::Ftruncate.stub_addr()),
+            ("lseek64".to_owned(), TrapId::Lseek.stub_addr()),
+            ("fdatasync".to_owned(), TrapId::Fsync.stub_addr()),
+            ("openat".to_owned(), TrapId::Openat.stub_addr()),
+            ("__openat_2".to_owned(), TrapId::Openat.stub_addr()),
+            ("creat".to_owned(), TrapId::Creat.stub_addr()),
+            ("ppoll".to_owned(), TrapId::Poll.stub_addr()),
+            ("memfd_create".to_owned(), TrapId::MemfdCreate.stub_addr()),
+            ("getrandom".to_owned(), TrapId::Getrandom.stub_addr()),
+            ("getrusage".to_owned(), TrapId::Getrusage.stub_addr()),
+            ("getrlimit".to_owned(), TrapId::Getrlimit.stub_addr()),
+            ("setrlimit".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("arc4random".to_owned(), TrapId::Arc4random.stub_addr()),
+            ("div".to_owned(), TrapId::Div.stub_addr()),
+            ("towlower".to_owned(), TrapId::TowlowerL.stub_addr()),
+            ("strtold".to_owned(), TrapId::Strtod.stub_addr()),
+            ("timegm".to_owned(), TrapId::Mktime.stub_addr()),
+            ("strptime".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("setlocale".to_owned(), TrapId::Setlocale.stub_addr()),
+            ("getprogname".to_owned(), TrapId::Getprogname.stub_addr()),
+            ("strsignal".to_owned(), TrapId::Strsignal.stub_addr()),
+            ("putchar".to_owned(), TrapId::Putchar.stub_addr()),
+            ("perror".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("rewind".to_owned(), TrapId::Rewind.stub_addr()),
+            ("setbuf".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("tmpfile".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("funopen64".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("fesetenv".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("mallopt".to_owned(), TrapId::ReturnOne.stub_addr()),
+            ("posix_madvise".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("mincore".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("sigaddset".to_owned(), TrapId::Sigaddset.stub_addr()),
+            ("sigismember".to_owned(), TrapId::Sigismember.stub_addr()),
+            ("pthread_gettid_np".to_owned(), TrapId::Gettid.stub_addr()),
+            (
+                "pthread_attr_getstacksize".to_owned(),
+                TrapId::PthreadAttrGetstacksize.stub_addr(),
+            ),
+            (
+                "pthread_mutexattr_setprotocol".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "pthread_kill".to_owned(),
+                TrapId::ReturnEnosysPos.stub_addr(),
+            ),
+            (
+                "sched_getaffinity".to_owned(),
+                TrapId::SchedGetaffinity.stub_addr(),
+            ),
+            (
+                "sched_setaffinity".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "__sched_cpucount".to_owned(),
+                TrapId::SchedCpucount.stub_addr(),
+            ),
+            ("isatty".to_owned(), TrapId::Isatty.stub_addr()),
+            ("fnmatch".to_owned(), TrapId::Fnmatch.stub_addr()),
+            ("flock".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("chmod".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            (
+                "inotify_init".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "inotify_add_watch".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "inotify_rm_watch".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            ("mkstemp".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("mkdtemp".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("setsid".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("chdir".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("kill".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("getpwuid".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("getgrgid".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "cfsetispeed".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "cfsetospeed".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            ("tcflush".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("tcdrain".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            (
+                "cfgetispeed".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "cfgetospeed".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "process_vm_readv".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            ("fdopendir".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("dirfd".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("fstatat".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("unlinkat".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("futimes".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("statfs".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("symlink".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            ("pathconf".to_owned(), TrapId::ReturnNeg1.stub_addr()),
+            ("sendfile".to_owned(), TrapId::ReturnEnosysNeg1.stub_addr()),
+            (
+                "getifaddrs".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            ("freeifaddrs".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "posix_spawn".to_owned(),
+                TrapId::ReturnEnosysPos.stub_addr(),
+            ),
+            (
+                "posix_spawnp".to_owned(),
+                TrapId::ReturnEnosysPos.stub_addr(),
+            ),
+            (
+                "android_res_nquery".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "android_res_nresult".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "ZSTD_trace_compress_begin".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ZSTD_trace_compress_end".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ZSTD_trace_decompress_begin".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ZSTD_trace_decompress_end".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            // AAudio (30)
+            (
+                "AAudio_createStreamBuilder".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_openStream".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_delete".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setChannelCount".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setChannelMask".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setDirection".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setSampleRate".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setFormat".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setUsage".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setPerformanceMode".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setFramesPerDataCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setDeviceId".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setInputPreset".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setDataCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStreamBuilder_setErrorCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_close".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_requestStart".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStream_requestStop".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStream_waitForStateChange".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStream_setBufferSizeInFrames".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStream_getTimestamp".to_owned(),
+                TrapId::ReturnAAudioUnavailable.stub_addr(),
+            ),
+            (
+                "AAudioStream_getFormat".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getChannelCount".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getDeviceId".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getFramesPerBurst".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getBufferSizeInFrames".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getFramesPerDataCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getXRunCount".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getFramesWritten".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAudioStream_getFramesRead".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            // libbinder_ndk (AIBinder / AParcel / AStatus / ANativeService)
+            ("AStatus_newOk".to_owned(), TrapId::AStatusNewOk.stub_addr()),
+            (
+                "AStatus_fromStatus".to_owned(),
+                TrapId::AStatusFromStatus.stub_addr(),
+            ),
+            ("AStatus_isOk".to_owned(), TrapId::AStatusIsOk.stub_addr()),
+            ("AStatus_delete".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "AIBinder_Class_define".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_Class_setOnDump".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_Class_setTransactionCodeToFunctionNameMap".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            ("AIBinder_new".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "AIBinder_associateClass".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_getUserData".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_isRemote".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_incStrong".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_decStrong".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_Weak_new".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_Weak_delete".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_Weak_promote".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AIBinder_prepareTransaction".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AIBinder_transact".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AIBinder_dump".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            ("AParcel_delete".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "AParcel_getDataPosition".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AParcel_setDataPosition".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readInt32".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readInt64".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readBool".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readString".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readStringArray".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readParcelableArray".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readStrongBinder".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readStatusHeader".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_readParcelFileDescriptor".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_writeInt32".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_writeInt64".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_writeString".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_writeStatusHeader".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AParcel_writeParcelFileDescriptor".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "ANativeService_setOnBindCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ANativeService_setOnUnbindCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ANativeService_setOnRebindCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ANativeService_setOnDestroyCallback".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            // ASurfaceControl / ASurfaceTransaction / ANativeWindow
+            (
+                "ANativeWindow_toSurface".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceControl_create".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceControl_createFromWindow".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceControl_release".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_create".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_delete".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_apply".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_reparent".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setOnComplete".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setOnCommit".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setBuffer".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setVisibility".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setZOrder".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setDamageRegion".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setDesiredPresentTime".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setBufferTransparency".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setBufferAlpha".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setCrop".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setPosition".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setScale".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setBufferTransform".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setBufferDataSpace".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setGeometry".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setFrameRateWithChangeStrategy".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransaction_setFrameRate".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransactionStats_getASurfaceControls".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASurfaceTransactionStats_getPreviousReleaseFenceFd".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASurfaceTransactionStats_releaseASurfaceControls".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            // AInputEvent / AMotionEvent
+            (
+                "AInputEvent_getType".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AInputEvent_getSource".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AInputEvent_release".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getAction".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getEventTime".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getDownTime".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getHistorySize".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getHistoricalEventTime".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getX".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getY".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getRawX".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getRawY".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getPointerCount".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getPointerId".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getTouchMajor".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getTouchMinor".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getPressure".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getOrientation".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getAxisValue".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getToolType".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getClassification".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getButtonState".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getMetaState".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getHistoricalTouchMajor".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getHistoricalX".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMotionEvent_getHistoricalY".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            // AHardwareBuffer / ASharedMemory / AndroidBitmap / ASystemFont / MediaNDK extras
+            (
+                "AHardwareBuffer_allocate".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_fromHardwareBuffer".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_describe".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_lock".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_lockPlanes".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_unlock".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_sendHandleToUnixSocket".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "AHardwareBuffer_recvHandleFromUnixSocket".to_owned(),
+                TrapId::ReturnNegEnosys.stub_addr(),
+            ),
+            (
+                "ASharedMemory_dupFromJava".to_owned(),
+                TrapId::ReturnEnosysNeg1.stub_addr(),
+            ),
+            (
+                "ASharedMemory_getSize".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AndroidBitmap_getInfo".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "AndroidBitmap_lockPixels".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "AndroidBitmap_unlockPixels".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASystemFontIterator_open".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASystemFontIterator_next".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASystemFontIterator_close".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            ("AFont_close".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "AFont_getFontFilePath".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            ("AFont_getWeight".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("AFont_isItalic".to_owned(), TrapId::ReturnZero.stub_addr()),
+            ("AFont_getLocale".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "AFont_getCollectionIndex".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AFont_getAxisCount".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AFont_getAxisTag".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AFont_getAxisValue".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMediaCodec_setAsyncNotifyCallback".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AMediaCodecStore_getCodecInfo".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AMediaCodecInfo_getEncoderCapabilities".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ACodecEncoderCapabilities_getSupportedLayeringSchemas".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMediaCodec_getName".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AMediaCodec_releaseName".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMediaCodec_setParameters".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AMediaCodec_getBufferFormat".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AMediaCodec_getInputFormat".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AImageReader_setImageListener".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AImageReader_acquireNextImageAsync".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AImageReader_acquireLatestImageAsync".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AImage_deleteAsync".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AImage_getCropRect".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AImage_getWidth".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
+            (
+                "AImage_getHeight".to_owned(),
+                TrapId::ReturnMediaUnsupported.stub_addr(),
+            ),
         ])
     }
 
@@ -4424,6 +5460,9 @@ impl BionicJniBridge {
         ndk_const[0x30..0x38].copy_from_slice(&TZNAME_UTC_ADDR.to_le_bytes());
         ndk_const[0x38..0x40].copy_from_slice(&TZNAME_UTC_ADDR.to_le_bytes());
         ndk_const[0x48..0x4c].copy_from_slice(&1u32.to_le_bytes()); // optind = 1
+        ndk_const[0xB0..0xB2].copy_from_slice(b"C\0");
+        ndk_const[0xB8..0xC4].copy_from_slice(b"a64_runtime\0");
+        ndk_const[0xC8..0xCF].copy_from_slice(b"Signal\0");
         let media_keys: &[(usize, &[u8])] = &[
             (0, b"bitrate\0"),
             (16, b"channel-count\0"),
@@ -4435,6 +5474,17 @@ impl BionicJniBridge {
             (128, b"sample-rate\0"),
             (144, b"stride\0"),
             (160, b"width\0"),
+            (176, b"profile\0"),
+            (200, b"level\0"),
+            (224, b"latency\0"),
+            (248, b"priority\0"),
+            (272, b"bitrate-mode\0"),
+            (296, b"ts-schema\0"),
+            (320, b"ts-layer-id\0"),
+            (344, b"slice-height\0"),
+            (368, b"color-standard\0"),
+            (392, b"color-transfer\0"),
+            (416, b"color-range\0"),
         ];
         for (off, s) in media_keys {
             ndk_const[0x100 + *off..0x100 + *off + s.len()].copy_from_slice(s);
@@ -11581,12 +12631,285 @@ impl BionicJniBridge {
                 Ok((-1i64) as u64)
             }
             TrapId::ReturnZero => Ok(0),
+            TrapId::ReturnOne => Ok(1),
             TrapId::ReturnNeg1 => Ok((-1i64) as u64),
             TrapId::ReturnMediaUnsupported => Ok(AMEDIA_ERROR_UNSUPPORTED as u64),
+            TrapId::ReturnAAudioUnavailable => Ok(AAUDIO_ERROR_UNAVAILABLE as u64),
+            TrapId::ReturnEnosysPos => Ok(u64::from(ENOSYS as u32)),
+            TrapId::ReturnNegEnosys => Ok((-i64::from(ENOSYS)) as u64),
             TrapId::ReturnEnosysNeg1 => {
                 let _ = self.set_errno(ENOSYS);
                 Ok((-1i64) as u64)
             }
+            TrapId::AndroidGetDeviceApiLevel => Ok(34),
+            TrapId::OpensslMemoryGetSize => Ok(self.arena.block_size(a0).unwrap_or(0) as u64),
+            TrapId::Strlcpy => {
+                let src = read_guest_cstr_bytes(self.arena.memory(), a1)?;
+                if a2 > 0 && a0 != 0 {
+                    let copy_n = src.len().min((a2 as usize) - 1);
+                    let mut out = Vec::with_capacity(copy_n + 1);
+                    out.extend_from_slice(&src[..copy_n]);
+                    out.push(0);
+                    self.arena.memory_mut().write(a0, &out)?;
+                }
+                Ok(src.len() as u64)
+            }
+            TrapId::MemchrChk => {
+                let n = a2;
+                let buflen = cpu.read(x(3), Width::X64);
+                if n > buflen {
+                    return Err(BridgeError::Aborted {
+                        msg: format!("__memchr_chk overflow: n={n} > buflen={buflen}"),
+                    });
+                }
+                if n == 0 {
+                    return Ok(0);
+                }
+                let target = (a1 & 0xff) as u8;
+                let cap = (n as usize).min(MAX_MEMCPY_BYTES);
+                let mut buf = vec![0u8; cap];
+                self.arena.memory().read(a0, &mut buf)?;
+                Ok(buf
+                    .iter()
+                    .position(|&b| b == target)
+                    .map_or(0, |pos| a0 + pos as u64))
+            }
+            TrapId::PwriteChk => {
+                let count = a2;
+                let offset = cpu.read(x(3), Width::X64);
+                let buflen = cpu.read(x(4), Width::X64);
+                if count > buflen {
+                    return Err(BridgeError::Aborted {
+                        msg: format!("__pwrite64_chk overflow: count={count} > buflen={buflen}"),
+                    });
+                }
+                let saved = match self.open_fds.get(&(a0 as i32)) {
+                    Some(&FdKind::Vfs { open_id }) => self.vfs_opens.get(&open_id).map(|o| (open_id, o.offset)),
+                    _ => None,
+                };
+                if let Some((oid, _)) = saved
+                    && let Some(o) = self.vfs_opens.get_mut(&oid)
+                {
+                    o.offset = offset as usize;
+                }
+                let wr = self.sys_write(a0, a1, count);
+                if let Some((oid, old_off)) = saved
+                    && let Some(o) = self.vfs_opens.get_mut(&oid)
+                {
+                    o.offset = old_off;
+                }
+                if wr < 0 {
+                    let _ = self.set_errno((-wr) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(wr as u64)
+                }
+            }
+            TrapId::Openat => {
+                let mode = cpu.read(x(3), Width::X64);
+                let rc = self.sys_openat(a0, a1, a2, mode);
+                if rc < 0 {
+                    let _ = self.set_errno((-rc) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(rc as u64)
+                }
+            }
+            TrapId::Creat => {
+                let rc = self.sys_openat(
+                    AT_FDCWD as i64 as u64,
+                    a0,
+                    O_CREAT | O_WRONLY | O_TRUNC,
+                    a1,
+                );
+                if rc < 0 {
+                    let _ = self.set_errno((-rc) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(rc as u64)
+                }
+            }
+            TrapId::MemfdCreate => {
+                let rc = self.syscall_dispatch(SYS_MEMFD_CREATE, [a0, a1, 0, 0, 0, 0]);
+                if rc < 0 {
+                    let _ = self.set_errno((-rc) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(rc as u64)
+                }
+            }
+            TrapId::Getrandom => {
+                let rc = self.sys_getrandom(a0, a1, a2);
+                if rc < 0 {
+                    let _ = self.set_errno((-rc) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(rc as u64)
+                }
+            }
+            TrapId::Getrusage => {
+                let rc = self.syscall_dispatch(SYS_GETRUSAGE, [a0, a1, 0, 0, 0, 0]);
+                if rc < 0 {
+                    let _ = self.set_errno((-rc) as i32);
+                    Ok((-1i64) as u64)
+                } else {
+                    Ok(0)
+                }
+            }
+            TrapId::Getrlimit => {
+                if a1 == 0 {
+                    let _ = self.set_errno(EFAULT);
+                    return Ok((-1i64) as u64);
+                }
+                let (cur, max) = match a0 {
+                    3 => (STACK_SIZE as u64, STACK_SIZE as u64), // RLIMIT_STACK
+                    7 => (1024u64, 4096u64),                     // RLIMIT_NOFILE
+                    _ => (0x4000_0000u64, 0x4000_0000u64),
+                };
+                self.arena.memory_mut().write_u64(a1, cur)?;
+                self.arena.memory_mut().write_u64(a1 + 8, max)?;
+                Ok(0)
+            }
+            TrapId::SchedGetaffinity => {
+                if a1 == 0 || a2 == 0 {
+                    let _ = self.set_errno(EINVAL);
+                    return Ok((-1i64) as u64);
+                }
+                let n = (a1 as usize).min(128);
+                let mut mask = vec![0u8; n];
+                mask[0] = 0x0f; // 4 virtual CPUs
+                self.arena.memory_mut().write(a2, &mask)?;
+                Ok(0)
+            }
+            TrapId::SchedCpucount => {
+                if a0 == 0 || a1 == 0 {
+                    return Ok(0);
+                }
+                let n = (a0 as usize).min(128);
+                let mut mask = vec![0u8; n];
+                self.arena.memory().read(a1, &mut mask)?;
+                let bits: u32 = mask.iter().map(|b| b.count_ones()).sum();
+                Ok(u64::from(bits))
+            }
+            TrapId::PthreadAttrGetstacksize => {
+                if a0 == 0 || a1 == 0 {
+                    return Ok(u64::from(EINVAL as u32));
+                }
+                self.arena.memory_mut().write_u64(a1, STACK_SIZE as u64)?;
+                Ok(0)
+            }
+            TrapId::Sigaddset => {
+                let sig = a1 as i32;
+                if a0 == 0 || !(1..=64).contains(&sig) {
+                    let _ = self.set_errno(EINVAL);
+                    return Ok((-1i64) as u64);
+                }
+                let cur = self.arena.memory().read_u64(a0)?;
+                self.arena
+                    .memory_mut()
+                    .write_u64(a0, cur | (1u64 << (sig - 1)))?;
+                Ok(0)
+            }
+            TrapId::Sigismember => {
+                let sig = a1 as i32;
+                if a0 == 0 || !(1..=64).contains(&sig) {
+                    let _ = self.set_errno(EINVAL);
+                    return Ok((-1i64) as u64);
+                }
+                let cur = self.arena.memory().read_u64(a0)?;
+                Ok(u64::from((cur >> (sig - 1)) & 1 != 0))
+            }
+            TrapId::Div => {
+                let num = a0 as i32;
+                let den = a1 as i32;
+                if den == 0 {
+                    return Err(BridgeError::InvalidArgument("div by zero"));
+                }
+                let q = num.wrapping_div(den) as u32 as u64;
+                let r = num.wrapping_rem(den) as u32 as u64;
+                Ok(q | (r << 32))
+            }
+            TrapId::Arc4random => {
+                self.rand_state = self
+                    .rand_state
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                Ok(u64::from(self.rand_state ^ 0x9e37_79b9))
+            }
+            TrapId::Setlocale => Ok(LOCALE_C_STR_ADDR),
+            TrapId::Getprogname => Ok(PROGNAME_STR_ADDR),
+            TrapId::Strsignal => Ok(STRSIGNAL_STR_ADDR),
+            TrapId::Putchar => {
+                let ch = (a0 & 0xff) as u8;
+                if self.stdout_buf.len() < MAX_CAPTURE_BYTES {
+                    self.stdout_buf.push(ch);
+                }
+                Ok(u64::from(ch))
+            }
+            TrapId::Rewind => {
+                if let Some(s) = self.stdio_streams.get_mut(&a0) {
+                    let fd = s.fd;
+                    s.eof = false;
+                    s.err = false;
+                    let _ = self.sys_lseek(fd as u64, 0, SEEK_SET);
+                }
+                Ok(0)
+            }
+            TrapId::Isatty => {
+                let _ = self.set_errno(ENOTTY);
+                Ok(0)
+            }
+            TrapId::Fnmatch => {
+                let pat = read_guest_cstr(self.arena.memory(), a0).unwrap_or_default();
+                let s = read_guest_cstr(self.arena.memory(), a1).unwrap_or_default();
+                Ok(u64::from(!simple_fnmatch(pat.as_bytes(), s.as_bytes())))
+            }
+            TrapId::AStatusNewOk => Ok(ASTATUS_OK_HANDLE),
+            TrapId::AStatusFromStatus => Ok(if a0 as i32 == 0 {
+                ASTATUS_OK_HANDLE
+            } else {
+                ASTATUS_ERR_HANDLE
+            }),
+            TrapId::AStatusIsOk => Ok(u64::from(a0 == ASTATUS_OK_HANDLE)),
+            TrapId::LibmNanf => Ok(u64::from(f32::NAN.to_bits())),
+            TrapId::LibmExpm1f => {
+                let x = f32::from_bits(a0 as u32) as f64;
+                Ok(u64::from((x.exp_m1() as f32).to_bits()))
+            }
+            TrapId::LibmLog1p => Ok(f64::from_bits(a0).ln_1p().to_bits()),
+            TrapId::LibmLog1pf => {
+                let x = f32::from_bits(a0 as u32) as f64;
+                Ok(u64::from((x.ln_1p() as f32).to_bits()))
+            }
+            TrapId::LibmAcosh => Ok(f64::from_bits(a0).acosh().to_bits()),
+            TrapId::LibmAcoshf => Ok(u64::from(f32::from_bits(a0 as u32).acosh().to_bits())),
+            TrapId::LibmAsinh => Ok(f64::from_bits(a0).asinh().to_bits()),
+            TrapId::LibmAsinhf => Ok(u64::from(f32::from_bits(a0 as u32).asinh().to_bits())),
+            TrapId::LibmAtanh => Ok(f64::from_bits(a0).atanh().to_bits()),
+            TrapId::LibmAtanhf => Ok(u64::from(f32::from_bits(a0 as u32).atanh().to_bits())),
+            TrapId::LibmErf => Ok(compute_erf_f64(f64::from_bits(a0)).to_bits()),
+            TrapId::LibmHypot => Ok(f64::from_bits(a0).hypot(f64::from_bits(a1)).to_bits()),
+            TrapId::LibmRemainder => {
+                let x = f64::from_bits(a0);
+                let y = f64::from_bits(a1);
+                let r = if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
+                    f64::NAN
+                } else {
+                    x - (x / y).round_ties_even() * y
+                };
+                Ok(r.to_bits())
+            }
+            TrapId::LibmIlogbf => {
+                let v = f32::from_bits(a0 as u32);
+                if v == 0.0 {
+                    Ok(i64::from(i32::MIN) as u64)
+                } else if !v.is_finite() {
+                    Ok(u64::from(i32::MAX as u32))
+                } else {
+                    Ok(i64::from(v.abs().log2().floor() as i32) as u64)
+                }
+            }
+            TrapId::LibmPowl => Ok(f64::from_bits(a0).powf(f64::from_bits(a1)).to_bits()),
             TrapId::GaiStrerror => self.intern_gl_string("Name resolution disabled in sandbox"),
             TrapId::GetaddrinfoFail => Ok((-4i64) as u64), // EAI_FAIL
             TrapId::Gethostname => {
@@ -12695,6 +14018,31 @@ fn gl_to_string_name(v: u32) -> GlesStringName {
     }
 }
 
+fn simple_fnmatch(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13223,6 +14571,202 @@ mod tests {
         assert_eq!(free_out.trap_calls, 1);
         assert_eq!(free_out.live_alloc_bytes, 0);
         assert_eq!(free_out.live_alloc_count, 0);
+    }
+
+    #[test]
+    fn wave20_chromium_bionic_ndk_and_libm_traps_work() {
+        let consumer = include_bytes!("../fixtures/arm_alloc/libconsumer.so");
+        let mut bridge = BionicJniBridge::link(&[("libconsumer.so", consumer)]).unwrap();
+        let imports = BionicJniBridge::bionic_imports();
+        let scratch = 0x5000_0000u64;
+        bridge
+            .memory_mut()
+            .map(scratch, 4096, Perms::READ_WRITE, &[])
+            .unwrap();
+
+        // OPENSSL_memory_alloc / get_size / free
+        let p = bridge
+            .call(imports["OPENSSL_memory_alloc"], &[48], 100)
+            .unwrap()
+            .x0;
+        assert_ne!(p, 0);
+        assert_eq!(
+            bridge
+                .call(imports["OPENSSL_memory_get_size"], &[p], 100)
+                .unwrap()
+                .x0,
+            48
+        );
+        assert_eq!(
+            bridge
+                .call(imports["OPENSSL_memory_get_size"], &[0], 100)
+                .unwrap()
+                .x0,
+            0
+        );
+        bridge
+            .call(imports["OPENSSL_memory_free"], &[p], 100)
+            .unwrap();
+        assert_eq!(bridge.live_alloc_count(), 0);
+
+        // strlcpy truncates with NUL and returns full source length; size 0 writes nothing.
+        bridge
+            .memory_mut()
+            .write(scratch, b"chromium\0")
+            .unwrap();
+        bridge
+            .memory_mut()
+            .write(scratch + 64, &[0xaa; 8])
+            .unwrap();
+        assert_eq!(
+            bridge
+                .call(imports["strlcpy"], &[scratch + 64, scratch, 0], 100)
+                .unwrap()
+                .x0,
+            8
+        );
+        let mut dst = [0u8; 6];
+        bridge.memory().read(scratch + 64, &mut dst).unwrap();
+        assert_eq!(dst, [0xaa; 6]);
+        assert_eq!(
+            bridge
+                .call(imports["strlcpy"], &[scratch + 64, scratch, 5], 100)
+                .unwrap()
+                .x0,
+            8
+        );
+        bridge.memory().read(scratch + 64, &mut dst[..5]).unwrap();
+        assert_eq!(&dst[..5], b"chro\0");
+
+        // __memchr_chk enforces FORTIFY bound and finds byte.
+        assert_eq!(
+            bridge
+                .call(
+                    imports["__memchr_chk"],
+                    &[scratch, u64::from(b'm'), 8, 8],
+                    100
+                )
+                .unwrap()
+                .x0,
+            scratch + 4
+        );
+        assert!(
+            bridge
+                .call(
+                    imports["__memchr_chk"],
+                    &[scratch, u64::from(b'm'), 9, 8],
+                    100
+                )
+                .is_err()
+        );
+
+        // div packs {quot, rem}; 0 divisor fails closed.
+        let div_res = bridge
+            .call(imports["div"], &[(-17i32) as u32 as u64, 5], 100)
+            .unwrap()
+            .x0;
+        assert_eq!(div_res as u32 as i32, -3);
+        assert_eq!((div_res >> 32) as u32 as i32, -2);
+        assert!(bridge.call(imports["div"], &[10, 0], 100).is_err());
+
+        // sigaddset / sigismember + invalid signal bounds
+        let sigset = scratch + 128;
+        assert_eq!(
+            bridge
+                .call(imports["sigaddset"], &[sigset, 15], 100)
+                .unwrap()
+                .x0,
+            0
+        );
+        assert_eq!(
+            bridge
+                .call(imports["sigismember"], &[sigset, 15], 100)
+                .unwrap()
+                .x0,
+            1
+        );
+        assert_eq!(
+            bridge
+                .call(imports["sigismember"], &[sigset, 2], 100)
+                .unwrap()
+                .x0,
+            0
+        );
+        assert_eq!(
+            bridge
+                .call(imports["sigaddset"], &[sigset, 99], 100)
+                .unwrap()
+                .x0 as i64,
+            -1
+        );
+
+        // fnmatch wildcard matching
+        bridge.memory_mut().write(scratch + 200, b"lib*.so\0").unwrap();
+        bridge
+            .memory_mut()
+            .write(scratch + 220, b"libchrome.so\0")
+            .unwrap();
+        assert_eq!(
+            bridge
+                .call(imports["fnmatch"], &[scratch + 200, scratch + 220, 0], 100)
+                .unwrap()
+                .x0,
+            0
+        );
+        assert_eq!(
+            bridge
+                .call(imports["fnmatch"], &[scratch + 200, scratch, 0], 100)
+                .unwrap()
+                .x0,
+            1
+        );
+
+        // AStatus + android_get_device_api_level + AAudio fail-closed
+        assert_eq!(
+            bridge
+                .call(imports["android_get_device_api_level"], &[], 100)
+                .unwrap()
+                .x0,
+            34
+        );
+        let ok_st = bridge.call(imports["AStatus_newOk"], &[], 100).unwrap().x0;
+        assert_eq!(
+            bridge.call(imports["AStatus_isOk"], &[ok_st], 100).unwrap().x0,
+            1
+        );
+        let err_st = bridge
+            .call(imports["AStatus_fromStatus"], &[(-38i32) as u32 as u64], 100)
+            .unwrap()
+            .x0;
+        assert_eq!(
+            bridge
+                .call(imports["AStatus_isOk"], &[err_st], 100)
+                .unwrap()
+                .x0,
+            0
+        );
+        assert_eq!(
+            bridge
+                .call(imports["AAudio_createStreamBuilder"], &[scratch + 300], 100)
+                .unwrap()
+                .x0 as i64,
+            -899
+        );
+
+        // libm functions: nanf, hypot, log1p
+        let nan_bits = bridge.call(imports["nanf"], &[0], 100).unwrap().x0 as u32;
+        assert!(f32::from_bits(nan_bits).is_nan());
+        let hyp = f64::from_bits(
+            bridge
+                .call(
+                    imports["hypot"],
+                    &[3.0f64.to_bits(), 4.0f64.to_bits()],
+                    100,
+                )
+                .unwrap()
+                .x0,
+        );
+        assert!((hyp - 5.0).abs() < 1e-12);
     }
 }
 

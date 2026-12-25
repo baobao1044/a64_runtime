@@ -5762,3 +5762,233 @@ fn wave19_window_resize_clamps_narrow_and_oversized_dimensions() {
     assert!((1..=512).contains(&vnh));
     assert_eq!(gpu.surface_dimensions(), Some((vnw, vnh)));
 }
+
+#[test]
+fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
+    use a64_runtime::apk_exec_probe::{ApkUiController, build_probe_ui_scene, run_apk_probe};
+    use a64_runtime::axml_layout::{InflatedNode, VISIBILITY_VISIBLE};
+
+    // 1. Real Win32 HWND message pump (WM_LBUTTONDOWN, WM_KEYDOWN typing + VK_BACK, WM_SIZE, VK_ESCAPE)
+    //    driving ApkUiController + ANGLE D3D11 framebuffer readback end-to-end.
+    {
+        let _angle_guard = lock_angle_test();
+        let btn_apk = include_bytes!("../fixtures/portable_button/portable-button-taps-v2.apk");
+        let mut ui = ApkUiController::boot(btn_apk.to_vec(), 8192, 320, 240).unwrap();
+        assert_eq!(ui.report().ui_text.as_deref(), Some("0 · Chờ <tap>&"));
+
+        if probe_angle().is_ok() {
+            let mut gpu = GuestGlesContext::new();
+            gpu.try_enable_angle().unwrap();
+            gpu.create_hidden_window_surface(320, 240).unwrap();
+            let mut q = InputEventQueue::new(32).unwrap();
+            let _ = gpu.pump_window_events(&mut q).unwrap();
+            let _ = gpu.handle_window_resize().unwrap();
+
+            let mut frame0 = Vec::new();
+            ui.render_frame(0.0, &mut frame0);
+            gpu.render_rgba8_frame(&frame0, 320, 240).unwrap();
+
+            // Find rendered Button box and post real Win32 WM_LBUTTONDOWN + WM_LBUTTONUP to HWND!
+            let tap_box = ui
+                .scene()
+                .boxes
+                .iter()
+                .skip(1)
+                .find(|b| b.bg_rgba == [34, 132, 74, 255])
+                .cloned()
+                .expect("rendered Button box");
+            let cx = (tap_box.x + tap_box.w / 2) as u16 as usize;
+            let cy = (tap_box.y + tap_box.h / 2) as u16 as usize;
+            let click_lp = ((cy << 16) | cx) as isize;
+            gpu.post_window_message(0x0201, 1, click_lp).unwrap(); // WM_LBUTTONDOWN
+            gpu.post_window_message(0x0202, 0, click_lp).unwrap(); // WM_LBUTTONUP
+            let _ = gpu.pump_window_events(&mut q).unwrap();
+            let mut click_dispatched = false;
+            while let Some(ev) = q.poll() {
+                let step = ui.handle_event(ev).unwrap();
+                click_dispatched |= step.vm_dispatched;
+            }
+            assert!(click_dispatched, "Win32 click must dispatch into live Vm");
+            assert!(
+                ui.report()
+                    .ui_text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("1 ")),
+                "expected tap count 1 in live Vm, got {:?}",
+                ui.report().ui_text
+            );
+
+            // Post real Win32 WM_SIZE (280x200) -> resize surface & UI controller -> GPU vs SW parity!
+            let size_lp = ((200usize << 16) | 280usize) as isize;
+            gpu.post_window_message(0x0005, 0, size_lp).unwrap();
+            let _ = gpu.pump_window_events(&mut q).unwrap();
+            let (nw, nh) = gpu.handle_window_resize().unwrap().expect("WM_SIZE 280x200");
+            assert_eq!((nw, nh), (280, 200));
+            ui.resize(nw, nh);
+            let mut resized_frame = Vec::new();
+            ui.render_frame(0.5, &mut resized_frame);
+            gpu.render_rgba8_frame(&resized_frame, nw, nh).unwrap();
+
+            let mut mem = GuestMemory::new();
+            mem.map(0x8_0000, resized_frame.len(), Perms::READ_WRITE, &[])
+                .unwrap();
+            gpu.read_pixels_rgba8(&mut mem, 0x8_0000, nw, nh).unwrap();
+            let mut gpu_fb = vec![0u8; resized_frame.len()];
+            mem.read(0x8_0000, &mut gpu_fb).unwrap();
+
+            let mut sw = GuestGlesContext::new();
+            sw.create_surface(nw, nh).unwrap();
+            sw.render_rgba8_frame(&resized_frame, nw, nh).unwrap();
+            sw.read_pixels_rgba8(&mut mem, 0x8_0000, nw, nh).unwrap();
+            let mut sw_fb = vec![0u8; resized_frame.len()];
+            mem.read(0x8_0000, &mut sw_fb).unwrap();
+            assert_eq!(gpu_fb, sw_fb);
+
+            // Post real Win32 WM_KEYDOWN VK_ESCAPE (0x1B) -> clean exit signal!
+            gpu.post_window_message(0x0100, 0x1B, 0).unwrap();
+            let _ = gpu.pump_window_events(&mut q).unwrap();
+            let mut saw_exit = false;
+            while let Some(ev) = q.poll() {
+                saw_exit |= ui.handle_event(ev).unwrap().exit_requested;
+            }
+            assert!(saw_exit, "VK_ESCAPE must request UI loop exit");
+        }
+    }
+
+    // 2. Real Roblox-Silicate post-onResume verification (zero duplicate Loading subtree!).
+    let roblox_path = Path::new(r"c:\Users\Admin\Downloads\Roblox-Silicate-2.750.2046-arm64.apk");
+    if roblox_path.is_file() {
+        let bytes = std::fs::read(roblox_path).unwrap();
+        let rep = run_apk_probe(&bytes, 600_000).unwrap();
+        assert!(
+            rep.stop.is_none(),
+            "Roblox stopped during onCreate/onStart/onResume: {:?}",
+            rep.stop
+        );
+        let tree = rep.ui_tree.as_ref().expect("Roblox ui_tree");
+        fn count_loading_nodes(n: &InflatedNode) -> usize {
+            usize::from(n.text.as_deref() == Some("Loading"))
+                + n.children.iter().map(count_loading_nodes).sum::<usize>()
+        }
+        assert_eq!(
+            count_loading_nodes(tree),
+            1,
+            "Loading node must appear exactly once in Roblox ui_tree"
+        );
+        let scene = build_probe_ui_scene(&rep, 512, 384);
+        let loading_boxes: Vec<_> = scene
+            .boxes
+            .iter()
+            .filter(|b| b.label == "Loading")
+            .collect();
+        let dot1_boxes: Vec<_> = scene
+            .boxes
+            .iter()
+            .filter(|b| b.label == "dotImage1")
+            .collect();
+        assert_eq!(loading_boxes.len(), 1, "boxes={:?}", scene.boxes);
+        assert_eq!(dot1_boxes.len(), 1, "boxes={:?}", scene.boxes);
+        assert_eq!(
+            loading_boxes[0].y, dot1_boxes[0].y,
+            "Loading and dotImage1 must share one horizontal LoadingBar row"
+        );
+    }
+
+    // 3. Real F-Droid Chromium post-onResume verification (GONE views filtered, top omnibox +
+    //    full browser content viewport, and live interactive omnibox typing into UrlBarApi26!).
+    let chrome_path =
+        Path::new(r"c:\Users\Admin\Downloads\org.chromium.chrome.fdroid_819506004.apk");
+    if chrome_path.is_file() {
+        let bytes = std::fs::read(chrome_path).unwrap();
+        let mut ui = ApkUiController::boot(bytes, 300_000, 512, 384).unwrap();
+        assert!(
+            ui.report().stop.is_none(),
+            "Chromium stopped during onCreate/onStart/onResume: {:?}",
+            ui.report().stop
+        );
+        assert_eq!(ui.report().layout_id, Some(0x7f0e_0171));
+        assert!(
+            !ui.report()
+                .ui_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("AI Mode"),
+            "GONE AI Mode text leaked into ui_text: {:?}",
+            ui.report().ui_text
+        );
+        let tree = ui.report().ui_tree.as_ref().expect("Chromium ui_tree");
+        assert_eq!(
+            tree.tag,
+            "org.chromium.ui.edge_to_edge.layout.EdgeToEdgeBaseLayout"
+        );
+        assert_eq!(tree.visibility, VISIBILITY_VISIBLE);
+
+        let labels: Vec<String> = ui.scene().boxes.iter().map(|b| b.label.clone()).collect();
+        for forbidden in [
+            "ar_view_holder",
+            "capture_overlay",
+            "action_bar_black_background",
+            "omnibox_back_button",
+            "location_bar_attachments",
+            "AI Mode",
+            "navigate_button",
+        ] {
+            assert!(
+                !labels.iter().any(|l| l.eq_ignore_ascii_case(forbidden)),
+                "GONE view {forbidden:?} leaked into Chromium rendered boxes: {labels:?}"
+            );
+        }
+        let url_box = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "url_bar")
+            .cloned()
+            .unwrap_or_else(|| panic!("missing url_bar in Chromium boxes: {labels:?}"));
+        let comp_box = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "compositor_view_holder")
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("missing compositor_view_holder in Chromium boxes: {labels:?}")
+            });
+        assert!(
+            url_box.y < comp_box.y && url_box.w >= 300 && comp_box.h >= 200,
+            "expected top omnibox above main compositor viewport: url={url_box:?} comp={comp_box:?}"
+        );
+
+        // Live click url_bar + type "example.org" into Chromium's live UrlBarApi26 inside Vm!
+        let _ = ui
+            .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Touch {
+                action: a64_runtime::guest_gles_bridge::TouchAction::Down,
+                pointer_id: 0,
+                x: (url_box.x + url_box.w / 2) as f32,
+                y: (url_box.y + url_box.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        for ch in "example.org".chars() {
+            let step = ui
+                .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Key {
+                    action: a64_runtime::guest_gles_bridge::KeyAction::Down,
+                    key_code: ch.to_ascii_uppercase() as u32,
+                    unicode_char: ch as u32,
+                    repeat: false,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+            assert!(step.vm_dispatched);
+        }
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "example.org"),
+            "live omnibox typing did not update Chromium url_bar box: {:?}",
+            ui.scene()
+                .boxes
+                .iter()
+                .map(|b| &b.label)
+                .collect::<Vec<_>>()
+        );
+    }
+}

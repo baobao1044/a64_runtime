@@ -7,6 +7,8 @@
 //! RELRO extents.
 
 use crate::elf::{ElfError, ElfKind, LoadSegment, PF_R, PF_W, PF_X, inspect_elf64_aarch64};
+use crate::guest_cpu::{CpuState, Reg, Reg31Role, Width};
+use crate::guest_dbt::DbtEngine;
 use crate::guest_mem::{GuestMemory, MAX_MAPPED_BYTES, MAX_REGIONS, MemError, Perms};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -110,11 +112,20 @@ const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
 const R_AARCH64_RELATIVE: u32 = 1027;
+const R_AARCH64_TLS_TPREL64: u32 = 1030;
+const R_AARCH64_TLSDESC: u32 = 1031;
+const R_AARCH64_IRELATIVE: u32 = 1032;
+
+const IFUNC_ARG_HWCAP: u64 = 1u64 << 62;
+const IFUNC_HWCAP_BASELINE: u64 = 0x03; // HWCAP_FP | HWCAP_ASIMD
+const IFUNC_BUDGET: u64 = 4096;
+const IFUNC_RETURN_SENTINEL: u64 = 0xffff_ffff_ffff_0000;
 
 // Symbol constants
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STT_TLS: u8 = 6;
 const STT_GNU_IFUNC: u8 = 10;
 const STV_DEFAULT: u8 = 0;
 const STV_PROTECTED: u8 = 3;
@@ -1711,6 +1722,89 @@ fn resolve_symbol(
     })
 }
 
+fn resolve_tls_tprel(
+    dsos: &[ParsedDso<'_>],
+    tls_info: Option<(usize, u64)>,
+    ref_dso_idx: usize,
+    sym_idx: usize,
+    addend: i64,
+) -> R<u64> {
+    let Some((tls_dso_idx, tp_off)) = tls_info else {
+        return Err(DynlinkError::InvalidTls("TLS relocation without PT_TLS"));
+    };
+    if sym_idx == 0 {
+        if tls_dso_idx != ref_dso_idx {
+            return Err(DynlinkError::InvalidTls(
+                "anonymous TLS relocation in DSO without PT_TLS",
+            ));
+        }
+        return tp_off
+            .checked_add_signed(addend)
+            .ok_or(DynlinkError::Memory(MemError::AddressOverflow));
+    }
+
+    let ref_dso = &dsos[ref_dso_idx];
+    let sym = ref_dso
+        .symbols
+        .get(sym_idx)
+        .ok_or(DynlinkError::Format("relocation symbol index out of range"))?;
+
+    if sym.bind == STB_LOCAL {
+        if sym.shndx == SHN_UNDEF {
+            return Err(DynlinkError::UnresolvedSymbol {
+                soname: ref_dso.soname.clone(),
+                name: sym.name.clone(),
+            });
+        }
+        if sym.sym_type != STT_TLS {
+            return Err(DynlinkError::InvalidTls(
+                "TLS relocation against non-STT_TLS local symbol",
+            ));
+        }
+        if tls_dso_idx != ref_dso_idx {
+            return Err(DynlinkError::InvalidTls(
+                "local TLS symbol in DSO without PT_TLS",
+            ));
+        }
+        let base_off = add(tp_off, sym.value)?;
+        return base_off
+            .checked_add_signed(addend)
+            .ok_or(DynlinkError::Memory(MemError::AddressOverflow));
+    }
+
+    if sym.name.is_empty() {
+        return Err(DynlinkError::Format("non-local symbol with empty name"));
+    }
+
+    for bind_pass in [STB_GLOBAL, STB_WEAK] {
+        for (cand_idx, d) in dsos.iter().enumerate() {
+            for cand in &d.symbols {
+                if cand.bind == bind_pass && is_exported_def(cand) && cand.name == sym.name {
+                    if cand.sym_type != STT_TLS {
+                        return Err(DynlinkError::InvalidTls(
+                            "TLS relocation against non-STT_TLS symbol",
+                        ));
+                    }
+                    if tls_dso_idx != cand_idx {
+                        return Err(DynlinkError::InvalidTls(
+                            "defined TLS symbol in DSO without PT_TLS",
+                        ));
+                    }
+                    let base_off = add(tp_off, cand.value)?;
+                    return base_off
+                        .checked_add_signed(addend)
+                        .ok_or(DynlinkError::Memory(MemError::AddressOverflow));
+                }
+            }
+        }
+    }
+
+    Err(DynlinkError::UnresolvedSymbol {
+        soname: ref_dso.soname.clone(),
+        name: sym.name.clone(),
+    })
+}
+
 /// Deterministic Kahn topological sort over `DT_NEEDED` edges.
 /// Dependencies appear before dependents; ties preserve caller input order.
 fn topo_order_dsos<'a>(
@@ -1944,24 +2038,115 @@ fn link_dsos_inner(
         }
     }
 
-    // Apply relocations across all DSOs.
+    // Map Variant I TLS block if declared (at most one PT_TLS across the linked set
+    // for local-exec / static TLS TPIDR_EL0) before applying relocations so static
+    // TLS offsets are available to R_AARCH64_TLS_TPREL64 / R_AARCH64_TLSDESC.
+    let mut tls_owner = None;
+    for (idx, p) in parsed.iter().enumerate() {
+        if let Some(t) = p.tls
+            && tls_owner.replace((idx, p.bytes, t)).is_some()
+        {
+            return Err(DynlinkError::InvalidTls(
+                "multiple DSOs with PT_TLS unsupported",
+            ));
+        }
+    }
+
+    let (tp, tls_offset, tls_template, tls_info) = if let Some((tls_dso_idx, bytes, t)) = tls_owner
+    {
+        if t.vaddr_mod_align != 0 {
+            return Err(DynlinkError::InvalidTls(
+                "PT_TLS p_vaddr not aligned to p_align",
+            ));
+        }
+        let tp_off = align_up(TCB_BYTES, t.align)?;
+        let block_len = add(tp_off, t.memsz)?;
+        let tp_addr = cursor;
+        let total_len = host_usize(block_len)?;
+        let mut init_buf = vec![0u8; total_len];
+        let tpl = file_span(bytes, t.offset, t.filesz)?;
+        let start = host_usize(tp_off)?;
+        init_buf[start..start + tpl.len()].copy_from_slice(tpl);
+        memory.map(tp_addr, total_len, Perms::READ_WRITE, &init_buf)?;
+        cursor = align_up(add(tp_addr, block_len)?, PAGE)?;
+        (
+            Some(tp_addr),
+            Some(tp_off),
+            Some(LinkedTlsTemplate {
+                bytes: tpl.into(),
+                mem_len: total_len - start,
+                tp_offset: tp_off,
+                alignment: t.align,
+            }),
+            Some((tls_dso_idx, tp_off)),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    let needs_tlsdesc_stub = parsed
+        .iter()
+        .any(|p| p.relas.iter().any(|r| r.r_type == R_AARCH64_TLSDESC));
+    let tlsdesc_stub_va = if needs_tlsdesc_stub {
+        let stub_va = cursor;
+        let mut stub = [0u8; 8];
+        // AAELF64 static TLSDESC resolver preserving all registers except X0:
+        //   ldr x0, [x0, #8]  (0xf940_0400)
+        //   ret               (0xd65f_03c0)
+        stub[0..4].copy_from_slice(&0xf940_0400u32.to_le_bytes());
+        stub[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        memory.map(stub_va, PAGE as usize, Perms::EXECUTE, &stub)?;
+        cursor = add(stub_va, PAGE)?;
+        Some(stub_va)
+    } else {
+        None
+    };
+
+    // Apply relocations across all DSOs; queue R_AARCH64_IRELATIVE resolvers
+    // until all non-IFUNC GOT/TLS slots are patched.
+    let mut irelative_jobs: Vec<(u64, u64)> = Vec::new();
     for dso_idx in 0..parsed.len() {
         let bias = parsed[dso_idx].bias;
         let rela_count = parsed[dso_idx].relas.len();
         for r_idx in 0..rela_count {
             let r = parsed[dso_idx].relas[r_idx];
             let target_va = add(bias, r.offset)?;
+            let slot_bytes: u64 = if r.r_type == R_AARCH64_TLSDESC { 16 } else { 8 };
             // Must land inside a writable, non-executable PT_LOAD of this DSO.
             let in_rw = parsed[dso_idx].loads.iter().any(|s| {
                 s.flags & PF_W != 0
                     && s.flags & PF_X == 0
                     && r.offset >= s.virtual_address
-                    && s.memory_size.saturating_sub(r.offset - s.virtual_address) >= 8
+                    && s.memory_size.saturating_sub(r.offset - s.virtual_address) >= slot_bytes
             });
             if !in_rw {
                 return Err(DynlinkError::Format(
                     "relocation target outside writable non-executable PT_LOAD",
                 ));
+            }
+            if r.r_type == R_AARCH64_TLSDESC {
+                let stub_va = tlsdesc_stub_va.expect("TLSDESC stub mapped when present");
+                let tprel = resolve_tls_tprel(&parsed, tls_info, dso_idx, r.r_sym, r.addend)?;
+                memory.write_u64(target_va, stub_va)?;
+                memory.write_u64(add(target_va, 8)?, tprel)?;
+                continue;
+            }
+            if r.r_type == R_AARCH64_IRELATIVE {
+                if r.r_sym != 0 {
+                    return Err(DynlinkError::Format(
+                        "R_AARCH64_IRELATIVE with nonzero symbol index",
+                    ));
+                }
+                let resolver_va = bias
+                    .checked_add_signed(r.addend)
+                    .ok_or(DynlinkError::Memory(MemError::AddressOverflow))?;
+                if resolver_va & 3 != 0 {
+                    return Err(DynlinkError::Format(
+                        "unaligned R_AARCH64_IRELATIVE resolver address",
+                    ));
+                }
+                irelative_jobs.push((target_va, resolver_va));
+                continue;
             }
             let val = match r.r_type {
                 R_AARCH64_RELATIVE => {
@@ -1979,6 +2164,9 @@ fn link_dsos_inner(
                         .checked_add_signed(r.addend)
                         .ok_or(DynlinkError::Memory(MemError::AddressOverflow))?
                 }
+                R_AARCH64_TLS_TPREL64 => {
+                    resolve_tls_tprel(&parsed, tls_info, dso_idx, r.r_sym, r.addend)?
+                }
                 other => {
                     return Err(DynlinkError::UnsupportedRelocation {
                         soname: parsed[dso_idx].soname.clone(),
@@ -1988,6 +2176,42 @@ fn link_dsos_inner(
             };
             memory.write_u64(target_va, val)?;
         }
+    }
+
+    if !irelative_jobs.is_empty() {
+        let scratch_va = cursor;
+        let scratch_len = (4 * PAGE) as usize;
+        let mut arg_page = [0u8; 24];
+        // Android Bionic sys/ifunc.h __ifunc_arg_t { _size=24, _hwcap, _hwcap2=0 }
+        arg_page[0..8].copy_from_slice(&24u64.to_le_bytes());
+        arg_page[8..16].copy_from_slice(&IFUNC_HWCAP_BASELINE.to_le_bytes());
+        memory.map(scratch_va, scratch_len, Perms::READ_WRITE, &arg_page)?;
+        let sp_reg = Reg::new(31, Reg31Role::StackPointer).expect("valid SP");
+        let x0_reg = Reg::new(0, Reg31Role::Zero).expect("valid X0");
+        let x1_reg = Reg::new(1, Reg31Role::Zero).expect("valid X1");
+        let x30_reg = Reg::new(30, Reg31Role::Zero).expect("valid X30");
+        let stack_top = add(scratch_va, scratch_len as u64 - 64)?;
+        let mut dbt = DbtEngine::new();
+        for (target_va, resolver_va) in irelative_jobs {
+            let mut cpu = CpuState::default();
+            cpu.set_pc(resolver_va)
+                .map_err(|_| DynlinkError::Format("invalid R_AARCH64_IRELATIVE PC"))?;
+            cpu.set_thread_pointer(tp.unwrap_or(0));
+            cpu.write(sp_reg, Width::X64, stack_top);
+            cpu.write(x0_reg, Width::X64, IFUNC_HWCAP_BASELINE | IFUNC_ARG_HWCAP);
+            cpu.write(x1_reg, Width::X64, scratch_va);
+            cpu.write(x30_reg, Width::X64, IFUNC_RETURN_SENTINEL);
+            let report = dbt
+                .run(&mut cpu, &mut memory, IFUNC_RETURN_SENTINEL, IFUNC_BUDGET)
+                .map_err(|_| DynlinkError::Format("R_AARCH64_IRELATIVE resolver faulted"))?;
+            if report.x0 == 0 || report.x0 & 3 != 0 {
+                return Err(DynlinkError::Format(
+                    "R_AARCH64_IRELATIVE resolver returned invalid address",
+                ));
+            }
+            memory.write_u64(target_va, report.x0)?;
+        }
+        memory.unmap_exact(scratch_va, scratch_len)?;
     }
 
     // Collect DT_INIT_ARRAY entries (after relocations have patched pointers),
@@ -2072,48 +2296,6 @@ fn link_dsos_inner(
         });
     }
 
-    // Map Variant I TLS block if declared (at most one PT_TLS across the linked set
-    // for local-exec / static TLS TPIDR_EL0).
-    let mut tls_owner = None;
-    for p in &parsed {
-        if let Some(t) = p.tls
-            && tls_owner.replace((p.bytes, t)).is_some()
-        {
-            return Err(DynlinkError::InvalidTls(
-                "multiple DSOs with PT_TLS unsupported",
-            ));
-        }
-    }
-
-    let (tp, tls_offset, tls_template) = if let Some((bytes, t)) = tls_owner {
-        if t.vaddr_mod_align != 0 {
-            return Err(DynlinkError::InvalidTls(
-                "PT_TLS p_vaddr not aligned to p_align",
-            ));
-        }
-        let tp_off = align_up(TCB_BYTES, t.align)?;
-        let block_len = add(tp_off, t.memsz)?;
-        let tp_addr = cursor;
-        let total_len = host_usize(block_len)?;
-        let mut init_buf = vec![0u8; total_len];
-        let tpl = file_span(bytes, t.offset, t.filesz)?;
-        let start = host_usize(tp_off)?;
-        init_buf[start..start + tpl.len()].copy_from_slice(tpl);
-        memory.map(tp_addr, total_len, Perms::READ_WRITE, &init_buf)?;
-        (
-            Some(tp_addr),
-            Some(tp_off),
-            Some(LinkedTlsTemplate {
-                bytes: tpl.into(),
-                mem_len: total_len - start,
-                tp_offset: tp_off,
-                alignment: t.align,
-            }),
-        )
-    } else {
-        (None, None, None)
-    };
-
     // Export table: preserve first global definition (or first weak if no global)
     // in DSO load order, plus per-DSO maps.
     let mut exports = BTreeMap::new();
@@ -2121,7 +2303,7 @@ fn link_dsos_inner(
     for p in &parsed {
         let mut per_dso = BTreeMap::new();
         for sym in &p.symbols {
-            if is_exported_def(sym) && sym.sym_type != STT_GNU_IFUNC {
+            if is_exported_def(sym) && sym.sym_type != STT_GNU_IFUNC && sym.sym_type != STT_TLS {
                 let addr = def_address(p.bias, sym)?;
                 per_dso.entry(sym.name.clone()).or_insert(addr);
             }
@@ -2132,7 +2314,11 @@ fn link_dsos_inner(
     for bind_pass in [STB_GLOBAL, STB_WEAK] {
         for p in &parsed {
             for sym in &p.symbols {
-                if sym.bind == bind_pass && is_exported_def(sym) && sym.sym_type != STT_GNU_IFUNC {
+                if sym.bind == bind_pass
+                    && is_exported_def(sym)
+                    && sym.sym_type != STT_GNU_IFUNC
+                    && sym.sym_type != STT_TLS
+                {
                     let addr = def_address(p.bias, sym)?;
                     exports.entry(sym.name.clone()).or_insert(addr);
                 }
@@ -2537,5 +2723,133 @@ mod tests {
         assert!(parse_relr_table(&bytes, &loads, 0x0200, 8, 8, &mut Vec::new()).is_err());
         // Non-8 entsz must fail closed.
         assert!(parse_relr_table(&bytes, &loads, 0x0100, 16, 4, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn tlsdesc_and_tprel64_relocations_resolve_and_execute_preserving_registers() {
+        use crate::guest_cpu::{CpuState, Reg, Reg31Role, Width};
+        use crate::guest_dbt::DbtEngine;
+
+        let imports = BTreeMap::from([
+            ("host_malloc".to_owned(), 0x1fff_0000),
+            ("ext_data".to_owned(), 0x5000_0100),
+        ]);
+
+        // 1. TLSDESC without PT_TLS must fail closed.
+        let mut no_tls = build_synthetic_dso(false, None, false, None);
+        write_rela(&mut no_tls, 0x0600 + 48, 0x3030, 0, R_AARCH64_TLSDESC, 0);
+        assert!(matches!(
+            link_dsos(&[("libnotls.so", &no_tls)], &imports),
+            Err(DynlinkError::InvalidTls(_))
+        ));
+
+        // 2. TLSDESC crossing the end of RW PT_LOAD (only 8 bytes left at 0x3ff8) must fail closed.
+        let mut short_rw = build_synthetic_dso(false, None, true, None);
+        write_rela(&mut short_rw, 0x0600 + 48, 0x3ff8, 0, R_AARCH64_TLSDESC, 0);
+        assert!(matches!(
+            link_dsos(&[("libshort.so", &short_rw)], &imports),
+            Err(DynlinkError::Format(_))
+        ));
+
+        // 3. Valid anonymous R_AARCH64_TLSDESC (at 0x3040, addend = 0) + R_AARCH64_TLS_TPREL64 (at 0x3050, addend = 0).
+        let mut dso = build_synthetic_dso(false, None, true, None);
+        write_rela(&mut dso, 0x0600 + 24, 0x3050, 0, R_AARCH64_TLS_TPREL64, 0);
+        write_rela(&mut dso, 0x0600 + 48, 0x3040, 0, R_AARCH64_TLSDESC, 0);
+
+        // Guest function at VA 0x2000 (file 0x1000), entered with X0 = bias + 0x3040 (GOT tlsdesc pair):
+        //   mov  x19, x30          (0xaa1e_03f3)
+        //   ldr  x1, [x0]          (0xf940_0001)
+        //   blr  x1                (0xd63f_0020)
+        //   mrs  x4, tpidr_el0     (0xd53b_d044)
+        //   ldr  w0, [x4, x0]      (0xb860_6880)
+        //   mov  x30, x19          (0xaa13_03fe)
+        //   ret                    (0xd65f_03c0)
+        put32(&mut dso, 0x1000, 0xaa1e_03f3);
+        put32(&mut dso, 0x1004, 0xf940_0001);
+        put32(&mut dso, 0x1008, 0xd63f_0020);
+        put32(&mut dso, 0x100c, 0xd53b_d044);
+        put32(&mut dso, 0x1010, 0xb860_6880);
+        put32(&mut dso, 0x1014, 0xaa13_03fe);
+        put32(&mut dso, 0x1018, RET_X30);
+
+        let mut linked = link_dsos(&[("libtlsdesc.so", &dso)], &imports).unwrap();
+        let bias = linked.dsos[0].load_bias;
+        let tp = linked.thread_pointer().unwrap();
+        let tp_off = linked.tls_offset.unwrap();
+        assert_eq!(tp_off, 32);
+        assert_eq!(linked.memory.read_u64(bias + 0x3050).unwrap(), tp_off);
+        assert_eq!(linked.memory.read_u64(bias + 0x3048).unwrap(), tp_off);
+
+        let mut cpu = CpuState::default();
+        cpu.set_pc(bias + 0x2000).unwrap();
+        cpu.set_thread_pointer(tp);
+        let x0 = Reg::new(0, Reg31Role::Zero).unwrap();
+        let x2 = Reg::new(2, Reg31Role::Zero).unwrap();
+        let x3 = Reg::new(3, Reg31Role::Zero).unwrap();
+        let x30 = Reg::new(30, Reg31Role::Zero).unwrap();
+        cpu.write(x0, Width::X64, bias + 0x3040);
+        cpu.write(x2, Width::X64, 0xcafe_babe_1122_3344);
+        cpu.write(x3, Width::X64, 0xfeed_face_5566_7788);
+        cpu.write(x30, Width::X64, 0x7000_0000);
+
+        let mut dbt = DbtEngine::new();
+        let report = dbt
+            .run(&mut cpu, &mut linked.memory, 0x7000_0000, 64)
+            .unwrap();
+        assert_eq!(report.x0, 0x1234_5678);
+        assert_eq!(cpu.read(x0, Width::X64), 0x1234_5678);
+        // AAELF64 TLSDESC resolver must preserve caller registers X2/X3!
+        assert_eq!(cpu.read(x2, Width::X64), 0xcafe_babe_1122_3344);
+        assert_eq!(cpu.read(x3, Width::X64), 0xfeed_face_5566_7788);
+    }
+
+    #[test]
+    fn irelative_ifunc_resolver_executes_with_bionic_ifunc_arg_and_unmaps_scratch() {
+        let imports = BTreeMap::from([
+            ("host_malloc".to_owned(), 0x1fff_0000),
+            ("ext_data".to_owned(), 0x5000_0100),
+        ]);
+
+        // Nonzero r_sym on R_AARCH64_IRELATIVE must fail closed.
+        let mut bad_sym = build_synthetic_dso(false, None, false, None);
+        write_rela(&mut bad_sym, 0x0600 + 48, 0x3018, 1, R_AARCH64_IRELATIVE, 0x2000);
+        assert!(matches!(
+            link_dsos(&[("libbadirel.so", &bad_sym)], &imports),
+            Err(DynlinkError::Format(_))
+        ));
+
+        // Valid Bionic-style IFUNC resolver at VA 0x2010 (file 0x1010) inspecting
+        // _IFUNC_ARG_HWCAP (bit 62 of X0) and __ifunc_arg_t->_size (24 at [X1, #0])
+        // and selecting target VA 0x2000:
+        //   bti  c                 (0xd503_245f)
+        //   tbz  x0, #62, +0x10    (0xb6f0_0080) -> fail path returning 0
+        //   ldr  x8, [x1]          (0xf940_0028)
+        //   cmp  x8, #24           (0xf100_611f)
+        //   b.ne +0x08             (0x5400_0041) -> fail path returning 0
+        //   adr  x0, -0x24         (0x10ff_fee0) -> VA 0x2000 (from PC=0x2024)
+        //   ret                    (0xd65f_03c0)
+        //   movz x0, #0            (0xd280_0000)
+        //   ret                    (0xd65f_03c0)
+        let baseline_dso = build_synthetic_dso(false, None, false, None);
+        let baseline_linked = link_dsos(&[("libbase.so", &baseline_dso)], &imports).unwrap();
+
+        let mut dso = baseline_dso;
+        put32(&mut dso, 0x1010, 0xd503_245f);
+        put32(&mut dso, 0x1014, 0xb6f0_0080);
+        put32(&mut dso, 0x1018, 0xf940_0028);
+        put32(&mut dso, 0x101c, 0xf100_611f);
+        put32(&mut dso, 0x1020, 0x5400_0041);
+        put32(&mut dso, 0x1024, 0x10ff_fee0);
+        put32(&mut dso, 0x1028, RET_X30);
+        put32(&mut dso, 0x102c, 0xd280_0000);
+        put32(&mut dso, 0x1030, RET_X30);
+        write_rela(&mut dso, 0x0600 + 48, 0x3018, 0, R_AARCH64_IRELATIVE, 0x2010);
+
+        let linked = link_dsos(&[("libirel.so", &dso)], &imports).unwrap();
+        let bias = linked.dsos[0].load_bias;
+        assert_eq!(linked.memory.read_u64(bias + 0x3018).unwrap(), bias + 0x2000);
+        // Temporary IFUNC scratch/stack mapping must be completely unmapped after link!
+        assert_eq!(linked.memory.region_count(), baseline_linked.memory.region_count());
+        assert_eq!(linked.memory.mapped_bytes(), baseline_linked.memory.mapped_bytes());
     }
 }

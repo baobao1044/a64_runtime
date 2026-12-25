@@ -135,6 +135,13 @@ impl GuestArena {
     pub fn allocated_count(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+    pub fn block_size(&self, addr: u64) -> Option<usize> {
+        self.blocks
+            .iter()
+            .flatten()
+            .find(|&&(base, _)| base == addr)
+            .map(|&(_, len)| len)
+    }
 }
 
 #[cfg(test)]

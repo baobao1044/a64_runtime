@@ -28,9 +28,80 @@ const MAX_ARRAYS: usize = 4_096;
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_COLLECTION_ITEMS: usize = 1_024;
 const MAX_STRING_BYTES: usize = 65_536;
-pub const MAX_FUEL: u64 = 500_000;
+pub const MAX_FUEL: u64 = 1_000_000;
 const ACC_NATIVE: u32 = 0x0100;
 const ACC_ABSTRACT: u32 = 0x0400;
+
+/// Decode an RFC 8878 Zstandard frame containing Raw_Block (`0`) and/or RLE_Block (`1`)
+/// blocks, returning `(decoded_bytes, consumed_input_bytes)`. Compressed_Block (`2`)
+/// or malformed headers return `Err(())` so callers fail closed without fabricating bytes.
+fn decode_zstd_raw_or_rle_frame(src: &[u8]) -> Result<(Vec<u8>, usize), ()> {
+    if src.len() < 6 || src[0..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+        return Err(());
+    }
+    let fhd = src[4];
+    if fhd & 0x18 != 0 {
+        return Err(());
+    }
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd >> 5) & 1 != 0;
+    let content_checksum = (fhd >> 2) & 1 != 0;
+    let dict_id_len = match fhd & 3 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let window_len = usize::from(!single_segment);
+    let fcs_len = match fcs_flag {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let mut pos = 5usize
+        .checked_add(window_len + dict_id_len + fcs_len)
+        .filter(|&p| p <= src.len())
+        .ok_or(())?;
+    let mut out = Vec::new();
+    loop {
+        if pos + 3 > src.len() {
+            return Err(());
+        }
+        let bh =
+            u32::from(src[pos]) | (u32::from(src[pos + 1]) << 8) | (u32::from(src[pos + 2]) << 16);
+        pos += 3;
+        let last_block = (bh & 1) != 0;
+        let block_type = (bh >> 1) & 3;
+        let block_size = (bh >> 3) as usize;
+        if out.len().saturating_add(block_size) > MAX_ARRAY_LEN {
+            return Err(());
+        }
+        match block_type {
+            0 => {
+                let end = pos.checked_add(block_size).filter(|&e| e <= src.len()).ok_or(())?;
+                out.extend_from_slice(&src[pos..end]);
+                pos = end;
+            }
+            1 => {
+                if pos >= src.len() {
+                    return Err(());
+                }
+                let byte = src[pos];
+                pos += 1;
+                out.resize(out.len() + block_size, byte);
+            }
+            _ => return Err(()),
+        }
+        if last_block {
+            break;
+        }
+    }
+    if content_checksum {
+        pos = pos.checked_add(4).filter(|&e| e <= src.len()).ok_or(())?;
+    }
+    Ok((out, pos))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeStop {
@@ -699,44 +770,56 @@ fn class_desc_for_tag(tag: &str) -> String {
     }
 }
 
-fn node_at_path_mut<'t>(
-    mut node: &'t mut axml_layout::InflatedNode,
-    path: &[usize],
-) -> Option<&'t mut axml_layout::InflatedNode> {
-    for &idx in path {
-        node = node.children.get_mut(idx)?;
-    }
-    Some(node)
-}
-
-fn replace_node_by_id_mut(
-    node: &mut axml_layout::InflatedNode,
-    target_id: u32,
-    replacement: axml_layout::InflatedNode,
-) -> Result<(), axml_layout::InflatedNode> {
-    if node.id == Some(target_id) {
-        *node = replacement;
-        return Ok(());
-    }
-    let mut cur = replacement;
-    for child in &mut node.children {
-        match replace_node_by_id_mut(child, target_id, cur) {
-            Ok(()) => return Ok(()),
-            Err(unmatched) => cur = unmatched,
-        }
-    }
-    Err(cur)
+fn tag_from_class_desc(desc: &str) -> String {
+    let dotted = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .map_or_else(|| desc.to_owned(), |s| s.replace('/', "."));
+    dotted
+        .strip_prefix("android.widget.")
+        .or_else(|| dotted.strip_prefix("android.view."))
+        .map_or(dotted.clone(), str::to_owned)
 }
 
 #[derive(Clone)]
 struct HeapObj {
     class: String,
     view: ViewKind,
+    view_tag: Option<String>,
+    visibility: u8,
     text: Option<String>,
+    hint: Option<String>,
+    orientation: Option<String>,
+    layout_width: Option<String>,
+    layout_height: Option<String>,
     listener: Option<usize>,
+    text_watchers: Vec<usize>,
+    editor_action_listener: Option<usize>,
     attached: bool,
-    tree_path: Option<Vec<usize>>,
     fields: HashMap<(String, String), Value>,
+}
+
+impl HeapObj {
+    fn plain(class: impl Into<String>, fields: HashMap<(String, String), Value>) -> Self {
+        let cls = class.into();
+        let view = view_kind_for_class(&cls);
+        Self {
+            class: cls,
+            view,
+            view_tag: None,
+            visibility: axml_layout::VISIBILITY_VISIBLE,
+            text: None,
+            hint: None,
+            orientation: None,
+            layout_width: None,
+            layout_height: None,
+            listener: None,
+            text_watchers: Vec::new(),
+            editor_action_listener: None,
+            attached: false,
+            fields,
+        }
+    }
 }
 
 const MAX_REGEX_LEN: usize = 1_024;
@@ -1485,6 +1568,8 @@ struct Vm<'a> {
     content_resolver_obj: Option<usize>,
     window_obj: Option<usize>,
     decor_view_obj: Option<usize>,
+    decor_content_obj: Option<usize>,
+    content_root_obj: Option<usize>,
     layout_inflater_obj: Option<usize>,
     inflated_views: HashMap<usize, (u32, String, axml_layout::InflatedNode)>,
     view_children: HashMap<usize, Vec<usize>>,
@@ -1549,30 +1634,14 @@ impl<'a> Vm<'a> {
             ("Ljava/lang/Boolean;".to_owned(), "value".to_owned()),
             Value::Int(1),
         );
-        heap.push(HeapObj {
-            class: "Ljava/lang/Boolean;".to_owned(),
-            view: ViewKind::None,
-            text: None,
-            listener: None,
-            attached: false,
-            tree_path: None,
-            fields: true_fields,
-        });
+        heap.push(HeapObj::plain("Ljava/lang/Boolean;", true_fields));
         let boolean_false_obj = heap.len();
         let mut false_fields = HashMap::new();
         false_fields.insert(
             ("Ljava/lang/Boolean;".to_owned(), "value".to_owned()),
             Value::Int(0),
         );
-        heap.push(HeapObj {
-            class: "Ljava/lang/Boolean;".to_owned(),
-            view: ViewKind::None,
-            text: None,
-            listener: None,
-            attached: false,
-            tree_path: None,
-            fields: false_fields,
-        });
+        heap.push(HeapObj::plain("Ljava/lang/Boolean;", false_fields));
         statics.insert(
             ("Ljava/lang/Boolean;".to_owned(), "TRUE".to_owned()),
             Value::Obj(boolean_true_obj),
@@ -1603,15 +1672,7 @@ impl<'a> Vm<'a> {
                 ("Ljava/util/concurrent/TimeUnit;".to_owned(), "nanos".into()),
                 Value::Wide(mult),
             );
-            heap.push(HeapObj {
-                class: "Ljava/util/concurrent/TimeUnit;".to_owned(),
-                view: ViewKind::None,
-                text: None,
-                listener: None,
-                attached: false,
-                tree_path: None,
-                fields,
-            });
+            heap.push(HeapObj::plain("Ljava/util/concurrent/TimeUnit;", fields));
             statics.insert(
                 ("Ljava/util/concurrent/TimeUnit;".to_owned(), tu_name.into()),
                 Value::Obj(tid),
@@ -1683,15 +1744,10 @@ impl<'a> Vm<'a> {
         let mut executors = HashMap::new();
         for field in ["THREAD_POOL_EXECUTOR", "SERIAL_EXECUTOR"] {
             let eid = heap.len();
-            heap.push(HeapObj {
-                class: "Ljava/util/concurrent/ThreadPoolExecutor;".to_owned(),
-                view: ViewKind::None,
-                text: None,
-                listener: None,
-                attached: false,
-                tree_path: None,
-                fields: HashMap::new(),
-            });
+            heap.push(HeapObj::plain(
+                "Ljava/util/concurrent/ThreadPoolExecutor;",
+                HashMap::new(),
+            ));
             executors.insert(eid, false);
             statics.insert(
                 ("Landroid/os/AsyncTask;".to_owned(), field.to_owned()),
@@ -1721,15 +1777,7 @@ impl<'a> Vm<'a> {
             ),
         ] {
             let sid = heap.len();
-            heap.push(HeapObj {
-                class: obj_cls.to_owned(),
-                view: ViewKind::None,
-                text: None,
-                listener: None,
-                attached: false,
-                tree_path: None,
-                fields: HashMap::new(),
-            });
+            heap.push(HeapObj::plain(obj_cls, HashMap::new()));
             statics.insert(
                 (cls_desc.to_owned(), field_name.to_owned()),
                 Value::Obj(sid),
@@ -1775,6 +1823,8 @@ impl<'a> Vm<'a> {
             content_resolver_obj: None,
             window_obj: None,
             decor_view_obj: None,
+            decor_content_obj: None,
+            content_root_obj: None,
             layout_inflater_obj: None,
             inflated_views: HashMap::new(),
             view_children: HashMap::new(),
@@ -1814,15 +1864,6 @@ impl<'a> Vm<'a> {
             self.calls_omitted += 1;
         }
         self.calls_tail.push_back(entry);
-    }
-
-    fn take_calls(&mut self) -> Vec<String> {
-        let mut out = std::mem::take(&mut self.calls_head);
-        if self.calls_omitted > 0 {
-            out.push(format!("... ({} calls omitted) ...", self.calls_omitted));
-        }
-        out.extend(self.calls_tail.drain(..));
-        out
     }
 
     fn ensure_clinit(
@@ -1884,15 +1925,7 @@ impl<'a> Vm<'a> {
             return err("probe heap limit reached");
         }
         let id = self.heap.len();
-        self.heap.push(HeapObj {
-            class: class.to_owned(),
-            view: view_kind_for_class(class),
-            text: None,
-            listener: None,
-            attached: false,
-            tree_path: None,
-            fields: HashMap::new(),
-        });
+        self.heap.push(HeapObj::plain(class, HashMap::new()));
         Ok(id)
     }
 
@@ -1900,7 +1933,6 @@ impl<'a> Vm<'a> {
         &mut self,
         node: &axml_layout::InflatedNode,
         parent_obj: Option<usize>,
-        tree_path: &mut Vec<usize>,
         seen_ids: &mut std::collections::HashSet<u32>,
         custom_views: &mut Vec<(usize, String)>,
     ) -> Result<usize, ProbeError> {
@@ -1929,27 +1961,162 @@ impl<'a> Vm<'a> {
         self.heap.push(HeapObj {
             class: cls_desc.clone(),
             view: view_kind_for_tag(&node.tag),
+            view_tag: Some(node.tag.clone()),
+            visibility: node.visibility,
             text: node.text.clone(),
+            hint: node.hint.clone(),
+            orientation: node.orientation.clone(),
+            layout_width: node.layout_width.clone(),
+            layout_height: node.layout_height.clone(),
             listener: None,
-            attached: true,
-            tree_path: Some(tree_path.clone()),
+            text_watchers: Vec::new(),
+            editor_action_listener: None,
+            attached: false,
             fields,
         });
         if is_custom {
             custom_views.push((obj_id, cls_desc));
         }
         let mut child_ids = Vec::with_capacity(node.children.len());
-        for (idx, child) in node.children.iter().enumerate() {
-            tree_path.push(idx);
-            let res =
-                self.alloc_inflated_tree(child, Some(obj_id), tree_path, seen_ids, custom_views);
-            tree_path.pop();
+        for child in &node.children {
+            let res = self.alloc_inflated_tree(child, Some(obj_id), seen_ids, custom_views);
             child_ids.push(res?);
         }
         if !child_ids.is_empty() {
             self.view_children.insert(obj_id, child_ids);
         }
         Ok(obj_id)
+    }
+
+    fn mark_subtree_attached(&mut self, root_id: usize, attached: bool) {
+        let mut stack = vec![root_id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) {
+                continue;
+            }
+            if let Some(obj) = self.heap.get_mut(oid) {
+                obj.attached = attached;
+            }
+            if let Some(cids) = self.view_children.get(&oid) {
+                stack.extend(cids.iter().copied());
+            }
+        }
+    }
+
+    fn materialize_view_node(
+        &self,
+        obj_id: usize,
+        depth: usize,
+        visited: &mut std::collections::HashSet<usize>,
+    ) -> Option<axml_layout::InflatedNode> {
+        if depth > 64 || !visited.insert(obj_id) {
+            return None;
+        }
+        let obj = self.heap.get(obj_id)?;
+        let tag = obj
+            .view_tag
+            .clone()
+            .unwrap_or_else(|| tag_from_class_desc(&obj.class));
+        let id = obj
+            .fields
+            .get(&("Landroid/view/View;".to_owned(), "id".into()))
+            .map(Value::as_i32)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let mut children = Vec::new();
+        if let Some(cids) = self.view_children.get(&obj_id) {
+            for &cid in cids {
+                if let Some(cnode) = self.materialize_view_node(cid, depth + 1, visited) {
+                    if cnode.tag == "merge" {
+                        children.extend(cnode.children);
+                    } else {
+                        children.push(cnode);
+                    }
+                }
+            }
+        }
+        Some(axml_layout::InflatedNode {
+            tag,
+            id,
+            view_obj: Some(obj_id),
+            text: obj.text.clone(),
+            hint: obj.hint.clone(),
+            orientation: obj.orientation.clone(),
+            layout_width: obj.layout_width.clone(),
+            layout_height: obj.layout_height.clone(),
+            visibility: obj.visibility,
+            children,
+        })
+    }
+
+    fn refresh_ui_tree(&mut self) {
+        let Some(root_id) = self.content_root_obj else {
+            return;
+        };
+        let mut visited = std::collections::HashSet::new();
+        if let Some(tree) = self.materialize_view_node(root_id, 0, &mut visited) {
+            let texts = tree.collect_texts();
+            if !texts.is_empty() {
+                self.ui_text = Some(texts.join("\n"));
+            } else if self.inflated_views.contains_key(&root_id) {
+                self.ui_text = None;
+            }
+            self.ui_tree = Some(tree);
+        }
+    }
+
+    fn set_content_root(&mut self, root_id: usize) {
+        self.content_root_obj = Some(root_id);
+        self.mark_subtree_attached(root_id, true);
+        if let Some(content_frame) = self.decor_content_obj
+            && content_frame != root_id
+        {
+            if let Some(robj) = self.heap.get_mut(root_id) {
+                robj.fields.insert(
+                    ("Landroid/view/View;".to_owned(), "parent".into()),
+                    Value::Obj(content_frame),
+                );
+            }
+            self.view_children.insert(content_frame, vec![root_id]);
+        }
+        self.refresh_ui_tree();
+    }
+
+    fn is_decor_content_target(&self, pid: usize) -> bool {
+        Some(pid) == self.decor_content_obj
+            || Some(pid) == self.decor_view_obj
+            || self
+                .heap
+                .get(pid)
+                .and_then(|o| o.fields.get(&("Landroid/view/View;".to_owned(), "id".into())))
+                .map(Value::as_i32)
+                == Some(0x0102_0002)
+    }
+
+    fn find_view_in_subtree(&self, root_id: usize, target_res_id: u32) -> Option<usize> {
+        let mut stack = vec![root_id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) {
+                continue;
+            }
+            if let Some(obj) = self.heap.get(oid)
+                && obj
+                    .fields
+                    .get(&("Landroid/view/View;".to_owned(), "id".into()))
+                    .map(Value::as_i32)
+                    == Some(target_res_id as i32)
+            {
+                return Some(oid);
+            }
+            if let Some(cids) = self.view_children.get(&oid) {
+                for &cid in cids.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        None
     }
 
     fn ensure_window(&mut self) -> Result<usize, ProbeError> {
@@ -1987,6 +2154,7 @@ impl<'a> Vm<'a> {
         }
         self.view_children.insert(id, vec![content_id]);
         self.id_map.entry(0x0102_0002).or_insert(content_id);
+        self.decor_content_obj = Some(content_id);
         self.decor_view_obj = Some(id);
         Ok(id)
     }
@@ -2100,7 +2268,22 @@ impl<'a> Vm<'a> {
             | "Landroid/view/ActionMode;"
             | "Ljavax/net/ssl/SSLSocketFactory;"
             | "Ljava/util/logging/Handler;"
+            | "Ljava/io/InputStream;"
+            | "Ljava/io/OutputStream;"
+            | "Ljava/nio/Buffer;"
+            | "Ljava/util/concurrent/CompletableFuture;"
             | "Ljava/lang/Enum;" => Some("Ljava/lang/Object;"),
+            "Ljava/io/ByteArrayInputStream;"
+            | "Ljava/io/FilterInputStream;"
+            | "Ljava/io/DataInputStream;" => {
+                Some("Ljava/io/InputStream;")
+            }
+            "Ljava/io/ByteArrayOutputStream;"
+            | "Ljava/io/FilterOutputStream;"
+            | "Ljava/io/DataOutputStream;" => {
+                Some("Ljava/io/OutputStream;")
+            }
+            "Ljava/nio/ByteBuffer;" => Some("Ljava/nio/Buffer;"),
             "Ljavax/net/ssl/X509TrustManager;" => Some("Ljavax/net/ssl/TrustManager;"),
             "Ljavax/net/ssl/SSLException;" => Some("Ljava/io/IOException;"),
             "Ljavax/net/ssl/SSLPeerUnverifiedException;"
@@ -3258,6 +3441,11 @@ impl<'a> Vm<'a> {
             Value::Obj(id) => self.heap.get(*id).map_or_else(
                 || "null".into(),
                 |o| {
+                    if o.view == ViewKind::None
+                        && let Some(t) = &o.text
+                    {
+                        return t.clone();
+                    }
                     if o.class == "Ljava/io/File;"
                         && let Some(Value::Str(p)) = o
                             .fields
@@ -9186,22 +9374,13 @@ impl<'a> Vm<'a> {
             }
         };
         let mut attached = false;
-        let mut tree_path = None;
         if let Some(obj) = self.heap.get_mut(id) {
             obj.text = Some(text.clone());
             attached = obj.attached;
-            tree_path = obj.tree_path.clone();
         }
         if attached {
-            if let Some(path) = tree_path
-                && let Some(tree) = self.ui_tree.as_mut()
-                && let Some(node) = node_at_path_mut(tree, &path)
-            {
-                node.text = Some(text.clone());
-            }
-            if let Some(tree) = self.ui_tree.as_ref() {
-                let joined = tree.collect_texts().join("\n");
-                self.ui_text = (!joined.is_empty()).then_some(joined);
+            if self.content_root_obj.is_some() {
+                self.refresh_ui_tree();
             } else {
                 self.ui_text = Some(text.clone());
             }
@@ -9311,7 +9490,7 @@ impl<'a> Vm<'a> {
                     }
                 };
                 let archive = self.archive;
-                let (mut tree, stubs) =
+                let (tree, stubs) =
                     match axml_layout::inflate_layout_with_includes(&xml, Some(table), |inc_id| {
                         let inc_res = match validated_res {
                             Some(Ok(v)) => v.resolve_layout_path(inc_id),
@@ -9341,17 +9520,14 @@ impl<'a> Vm<'a> {
                     };
                 if clear_ids {
                     self.id_map.clear();
+                    if let Some(cid) = self.decor_content_obj {
+                        self.id_map.insert(0x0102_0002, cid);
+                    }
                 }
-                let mut tree_path = Vec::new();
                 let mut seen_ids = std::collections::HashSet::new();
                 let mut custom_views = Vec::new();
-                let root_id = self.alloc_inflated_tree(
-                    &tree,
-                    None,
-                    &mut tree_path,
-                    &mut seen_ids,
-                    &mut custom_views,
-                )?;
+                let root_id =
+                    self.alloc_inflated_tree(&tree, None, &mut seen_ids, &mut custom_views)?;
                 for stub in stubs {
                     if let Some(&stub_obj) = self.id_map.get(&stub.stub_id)
                         && let Some(sobj) = self.heap.get_mut(stub_obj)
@@ -9450,22 +9626,15 @@ impl<'a> Vm<'a> {
                                 other => return Ok(Err(other)),
                             }
                         }
-                        if let Some((_, _, sub_tree)) = self.inflated_views.get(&vid).cloned()
-                            && let Some(tp) = self.heap.get(vid).and_then(|o| o.tree_path.clone())
-                            && let Some(target_node) = node_at_path_mut(&mut tree, &tp)
-                            && target_node.children.is_empty()
-                        {
-                            if sub_tree.tag == "merge" {
-                                target_node.children = sub_tree.children;
-                            } else {
-                                target_node.children.push(sub_tree);
-                            }
-                        }
                     }
                 }
+                let mut mat_visited = std::collections::HashSet::new();
+                let live_tree = self
+                    .materialize_view_node(root_id, 0, &mut mat_visited)
+                    .unwrap_or(tree);
                 self.inflated_views
-                    .insert(root_id, (id, path.clone(), tree.clone()));
-                Ok(Ok(Some((root_id, path, tree))))
+                    .insert(root_id, (id, path.clone(), live_tree.clone()));
+                Ok(Ok(Some((root_id, path, live_tree))))
             }
             Err(arsc_label::ArscLabelError::NotFound) => Ok(Ok(None)),
             Err(e) => {
@@ -9487,22 +9656,13 @@ impl<'a> Vm<'a> {
         caller_pc: usize,
         args: &[Value],
     ) -> CallOutcome {
-        let Some(Value::Obj(id)) = args.get(1) else {
+        let Some(&Value::Obj(id)) = args.get(1) else {
             self.stop_at(caller_class, caller_method, caller_pc, "null content View");
             return CallOutcome::Stopped;
         };
-        if let Some(obj) = self.heap.get_mut(*id) {
-            obj.attached = true;
-        }
-        if let Some((res_id, path, tree)) = self.inflated_views.get(id).cloned() {
+        if let Some((res_id, path, _)) = self.inflated_views.get(&id).cloned() {
             self.layout_id = Some(res_id);
-            if self.ui_text.is_none() {
-                let joined = tree.collect_texts().join("\n");
-                if !joined.is_empty() {
-                    self.ui_text = Some(joined);
-                }
-            }
-            self.ui_tree = Some(tree);
+            self.set_content_root(id);
             self.record_call(format!(
                 "ui setContentView(View layout={res_id:#010x} path={path:?})"
             ));
@@ -9510,8 +9670,9 @@ impl<'a> Vm<'a> {
         }
         let text = self
             .heap
-            .get(*id)
+            .get(id)
             .and_then(|o| (o.view != ViewKind::None).then(|| o.text.clone()).flatten());
+        self.set_content_root(id);
         if let Some(t) = text {
             self.ui_text = Some(t.clone());
             self.record_call(format!("ui setContentView(View text={t:?})"));
@@ -9539,20 +9700,16 @@ impl<'a> Vm<'a> {
             true,
             depth,
         )? {
-            Ok(Some((_root_id, path, tree))) => {
-                if self.ui_text.is_none() {
-                    let joined = tree.collect_texts().join("\n");
-                    if !joined.is_empty() {
-                        self.ui_text = Some(joined);
-                    }
-                }
-                self.ui_tree = Some(tree);
+            Ok(Some((root_id, path, _tree))) => {
+                self.set_content_root(root_id);
                 self.record_call(format!(
                     "ui setContentView(layout={id:#010x} path={path:?})"
                 ));
                 Ok(CallOutcome::Returned(None))
             }
             Ok(None) => {
+                self.content_root_obj = None;
+                self.ui_tree = None;
                 self.record_call(format!("ui setContentView(layout={id:#010x})"));
                 Ok(CallOutcome::Returned(None))
             }
@@ -9562,7 +9719,18 @@ impl<'a> Vm<'a> {
 
     fn handle_find_view_by_id(&mut self, args: &[Value]) -> CallOutcome {
         let id = args.get(1).map_or(0, Value::as_i32) as u32;
-        if let Some(&obj_id) = self.id_map.get(&id) {
+        let scoped = args
+            .first()
+            .and_then(|v| match v {
+                Value::Obj(oid) => self
+                    .heap
+                    .get(*oid)
+                    .filter(|o| o.view != ViewKind::None)
+                    .map(|_| *oid),
+                _ => None,
+            })
+            .and_then(|recv_oid| self.find_view_in_subtree(recv_oid, id));
+        if let Some(obj_id) = scoped.or_else(|| self.id_map.get(&id).copied()) {
             self.record_call(format!("ui findViewById({id:#010x}) -> obj#{obj_id}"));
             CallOutcome::Returned(Some(Value::Obj(obj_id)))
         } else {
@@ -9823,14 +9991,68 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/widget/TextView;", "setText", "(Ljava/lang/CharSequence;)V")
-            | ("Landroid/widget/Button;", "setText", "(Ljava/lang/CharSequence;)V") => {
+            (
+                "Landroid/widget/TextView;"
+                | "Landroid/widget/Button;"
+                | "Landroid/widget/EditText;",
+                "setText",
+                "(Ljava/lang/CharSequence;)V"
+                | "(Ljava/lang/CharSequence;Landroid/widget/TextView$BufferType;)V",
+            ) => {
                 return Ok(Some(self.handle_set_text(
                     caller_class,
                     caller_method,
                     caller_pc,
                     args,
                 )));
+            }
+            (
+                "Landroid/widget/TextView;"
+                | "Landroid/widget/Button;"
+                | "Landroid/widget/EditText;",
+                "setText",
+                "(I)V" | "(ILandroid/widget/TextView$BufferType;)V",
+            ) => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                let resolved = self
+                    .resolve_arsc_string(rid)
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| format!("res_{rid:08x}"));
+                let synth = [
+                    args.first().cloned().unwrap_or(Value::Null),
+                    Value::Str(resolved),
+                ];
+                return Ok(Some(self.handle_set_text(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    &synth,
+                )));
+            }
+            (
+                "Landroid/widget/TextView;" | "Landroid/widget/EditText;",
+                "getText",
+                "()Ljava/lang/CharSequence;" | "()Landroid/text/Editable;",
+            ) => {
+                let (txt, want_editable) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(oid) => self.heap.get(*oid),
+                        _ => None,
+                    })
+                    .map_or((String::new(), false), |o| {
+                        let editable = sig.proto == "()Landroid/text/Editable;"
+                            || self.is_assignable_to(&o.class, "Landroid/widget/EditText;");
+                        (o.text.clone().unwrap_or_default(), editable)
+                    });
+                if want_editable {
+                    let sid = self.alloc("Landroid/text/SpannableStringBuilder;")?;
+                    if let Some(sobj) = self.heap.get_mut(sid) {
+                        sobj.text = Some(txt);
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(txt)))));
             }
             (
                 "Landroid/view/View;" | "Landroid/widget/TextView;" | "Landroid/widget/Button;",
@@ -9935,42 +10157,14 @@ impl<'a> Vm<'a> {
                     depth,
                 )? {
                     Ok(Some((view_id, path, tree))) => {
-                        let is_content_target = attach
-                            && matches!(
-                                root_arg,
-                                Value::Obj(pid)
-                                    if self.id_map.get(&0x0102_0002) == Some(&pid)
-                                        || self.decor_view_obj == Some(pid)
-                            );
-                        let prev_is_appcompat_chrome = self.layout_id.is_some_and(|prev_id| {
-                            self.resolve_arsc_layout_path(prev_id)
-                                .and_then(Result::ok)
-                                .is_some_and(|p| p.contains("abc_screen_") || p.contains("wrapper"))
-                        });
-                        let prev_is_thin_wrapper = self
-                            .ui_tree
-                            .as_ref()
-                            .is_some_and(|t| attach && t.children.len() <= 2);
-                        if self.ui_tree.is_none()
-                            || is_content_target
-                            || prev_is_appcompat_chrome
-                            || prev_is_thin_wrapper
-                        {
-                            self.layout_id = Some(res_id);
-                            let joined = tree.collect_texts().join("\n");
-                            if !joined.is_empty() {
-                                self.ui_text = Some(joined);
-                            }
-                            self.ui_tree = Some(tree.clone());
-                        } else if attach
-                            && let Some(existing) = self.ui_tree.as_mut()
-                            && existing.children.len() < 32
-                        {
-                            existing.children.push(tree.clone());
-                        }
                         self.record_call(format!(
                             "ui LayoutInflater.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
                         ));
+                        let prev_is_appcompat_chrome = self.layout_id.is_some_and(|prev_id| {
+                            self.resolve_arsc_layout_path(prev_id)
+                                .and_then(Result::ok)
+                                .is_some_and(|p| p.contains("abc_screen_"))
+                        });
                         if attach && let Value::Obj(parent_id) = root_arg {
                             if tree.tag == "merge" {
                                 let merged =
@@ -10001,8 +10195,32 @@ impl<'a> Vm<'a> {
                                     entry.push(view_id);
                                 }
                             }
+                            let parent_attached =
+                                self.heap.get(parent_id).is_some_and(|o| o.attached);
+                            if parent_attached {
+                                self.mark_subtree_attached(parent_id, true);
+                            }
+                            let is_content_target = self.is_decor_content_target(parent_id);
+                            if self.content_root_obj.is_none()
+                                || is_content_target
+                                || prev_is_appcompat_chrome
+                            {
+                                self.layout_id = Some(res_id);
+                                let new_root = if tree.tag == "merge" {
+                                    parent_id
+                                } else {
+                                    view_id
+                                };
+                                self.set_content_root(new_root);
+                            } else if parent_attached {
+                                self.refresh_ui_tree();
+                            }
                             self.inflated_views.insert(parent_id, (res_id, path, tree));
                             return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
+                        }
+                        if self.content_root_obj.is_none() || prev_is_appcompat_chrome {
+                            self.layout_id = Some(res_id);
+                            self.set_content_root(view_id);
                         }
                         if let Value::Obj(parent_id) = root_arg
                             && let Some(vobj) = self.heap.get_mut(view_id)
@@ -10184,26 +10402,21 @@ impl<'a> Vm<'a> {
                                     entry.push(view_id);
                                 }
                             }
-                            if self.id_map.get(&0x0102_0002) == Some(&parent_id)
-                                || self.decor_view_obj == Some(parent_id)
-                            {
+                            let parent_attached =
+                                self.heap.get(parent_id).is_some_and(|o| o.attached);
+                            if parent_attached {
+                                self.mark_subtree_attached(parent_id, true);
+                            }
+                            if self.is_decor_content_target(parent_id) {
                                 self.layout_id = Some(res_id);
-                                let joined = tree.collect_texts().join("\n");
-                                if !joined.is_empty() {
-                                    self.ui_text = Some(joined);
-                                }
-                                self.ui_tree = Some(tree.clone());
-                            } else if let Some(existing) = self.ui_tree.as_mut()
-                                && let Some(tp) =
-                                    self.heap.get(parent_id).and_then(|o| o.tree_path.clone())
-                                && let Some(target_node) = node_at_path_mut(existing, &tp)
-                                && target_node.children.is_empty()
-                            {
-                                if tree.tag == "merge" {
-                                    target_node.children = tree.children.clone();
+                                let new_root = if tree.tag == "merge" {
+                                    parent_id
                                 } else {
-                                    target_node.children.push(tree.clone());
-                                }
+                                    view_id
+                                };
+                                self.set_content_root(new_root);
+                            } else if parent_attached {
+                                self.refresh_ui_tree();
                             }
                             self.inflated_views
                                 .insert(parent_id, (res_id, path.clone(), tree));
@@ -10212,13 +10425,9 @@ impl<'a> Vm<'a> {
                             ));
                             return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
                         }
-                        if self.ui_tree.is_none() {
+                        if self.content_root_obj.is_none() {
                             self.layout_id = Some(res_id);
-                            let joined = tree.collect_texts().join("\n");
-                            if !joined.is_empty() {
-                                self.ui_text = Some(joined);
-                            }
-                            self.ui_tree = Some(tree);
+                            self.set_content_root(view_id);
                         }
                         self.record_call(format!(
                             "ui View.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
@@ -10437,6 +10646,7 @@ impl<'a> Vm<'a> {
                         depth,
                     )? {
                         Ok(Some((vid, path, mut tree))) => {
+                            let _ = stub_res_id;
                             if inflated_id > 0 {
                                 tree.id = Some(inflated_id as u32);
                                 if let Some(vobj) = self.heap.get_mut(vid) {
@@ -10463,33 +10673,26 @@ impl<'a> Vm<'a> {
                                 {
                                     list.push(vid);
                                 }
-                            }
-                            if stub_res_id != 0 {
-                                for (_, _, iv_tree) in self.inflated_views.values_mut() {
-                                    let _ =
-                                        replace_node_by_id_mut(iv_tree, stub_res_id, tree.clone());
+                                if self.heap.get(pid).is_some_and(|o| o.attached) {
+                                    self.mark_subtree_attached(vid, true);
                                 }
+                            }
+                            if let Some(soid) = stub_oid
+                                && let Some(sobj) = self.heap.get_mut(soid)
+                            {
+                                sobj.attached = false;
                             }
                             self.inflated_views
-                                .insert(vid, (res_id, path.clone(), tree.clone()));
-                            if let Some(existing) = self.ui_tree.as_mut() {
-                                let rem = if stub_res_id != 0 {
-                                    replace_node_by_id_mut(existing, stub_res_id, tree)
-                                } else {
-                                    Err(tree)
-                                };
-                                if let Err(unmatched) = rem
-                                    && existing.children.len() < 32
-                                {
-                                    existing.children.push(unmatched);
+                                .insert(vid, (res_id, path.clone(), tree));
+                            if self.content_root_obj.is_some() {
+                                if self.content_root_obj == stub_oid {
+                                    self.content_root_obj = Some(vid);
+                                    self.mark_subtree_attached(vid, true);
                                 }
-                                let joined = existing.collect_texts().join("\n");
-                                if !joined.is_empty() {
-                                    self.ui_text = Some(joined);
-                                }
+                                self.refresh_ui_tree();
                             } else {
                                 self.layout_id = Some(res_id);
-                                self.ui_tree = Some(tree);
+                                self.set_content_root(vid);
                             }
                             self.record_call(format!(
                                 "ui ViewStub.inflate(layout={res_id:#010x} path={path:?}) -> obj#{vid}"
@@ -10596,10 +10799,19 @@ impl<'a> Vm<'a> {
                     .unwrap_or(Value::Null);
                 return Ok(Some(CallOutcome::Returned(Some(tag))));
             }
+            ("Landroid/view/View;", "getVisibility", "()I") => {
+                let vis = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(oid) => self.heap.get(*oid),
+                        _ => None,
+                    })
+                    .map_or(0, |o| i32::from(o.visibility));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(vis)))));
+            }
             (
                 "Landroid/view/View;",
-                "getVisibility"
-                | "getWindowSystemUiVisibility"
+                "getWindowSystemUiVisibility"
                 | "getSystemUiVisibility"
                 | "getLayoutDirection"
                 | "getWidth"
@@ -10753,10 +10965,28 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
+            ("Landroid/view/View;", "setVisibility", "(I)V") => {
+                if let Some(&Value::Obj(vid)) = args.first() {
+                    let raw = args.get(1).map_or(0, Value::as_i32);
+                    let vis = match raw {
+                        4 => axml_layout::VISIBILITY_INVISIBLE,
+                        8 => axml_layout::VISIBILITY_GONE,
+                        _ => axml_layout::VISIBILITY_VISIBLE,
+                    };
+                    let mut attached = false;
+                    if let Some(vobj) = self.heap.get_mut(vid) {
+                        vobj.visibility = vis;
+                        attached = vobj.attached;
+                    }
+                    if attached {
+                        self.refresh_ui_tree();
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             (
                 "Landroid/view/View;",
-                "setVisibility"
-                | "setLayoutDirection"
+                "setLayoutDirection"
                 | "setForeground"
                 | "dispatchConfigurationChanged"
                 | "setAlpha"
@@ -10837,9 +11067,12 @@ impl<'a> Vm<'a> {
                 _,
             ) => {
                 if let Some(&Value::Obj(pid)) = args.first() {
+                    let parent_attached = self.heap.get(pid).is_some_and(|o| o.attached);
                     match sig.name.as_str() {
                         "addView" => {
-                            if let Some(&Value::Obj(cid)) = args.get(1) {
+                            if let Some(&Value::Obj(cid)) = args.get(1)
+                                && pid != cid
+                            {
                                 if let Some(cobj) = self.heap.get_mut(cid) {
                                     cobj.fields.insert(
                                         ("Landroid/view/View;".to_owned(), "parent".into()),
@@ -10859,69 +11092,67 @@ impl<'a> Vm<'a> {
                                         list.push(cid);
                                     }
                                 }
+                                if parent_attached {
+                                    self.mark_subtree_attached(cid, true);
+                                }
+                                let is_content_parent = self.is_decor_content_target(pid);
+                                if is_content_parent {
+                                    if let Some(&(res_id, _, _)) = self.inflated_views.get(&cid) {
+                                        self.layout_id = Some(res_id);
+                                    }
+                                    self.set_content_root(cid);
+                                } else if self.content_root_obj.is_none()
+                                    && self.inflated_views.contains_key(&cid)
+                                {
+                                    if let Some(&(res_id, _, _)) = self.inflated_views.get(&cid) {
+                                        self.layout_id = Some(res_id);
+                                    }
+                                    self.set_content_root(pid);
+                                } else if parent_attached {
+                                    self.refresh_ui_tree();
+                                }
                             }
                         }
                         "removeView" | "removeViewInLayout" => {
-                            if let Some(&Value::Obj(cid)) = args.get(1)
-                                && let Some(list) = self.view_children.get_mut(&pid)
-                            {
-                                list.retain(|&x| x != cid);
+                            if let Some(&Value::Obj(cid)) = args.get(1) {
+                                if let Some(list) = self.view_children.get_mut(&pid) {
+                                    list.retain(|&x| x != cid);
+                                }
+                                self.mark_subtree_attached(cid, false);
+                                if parent_attached {
+                                    self.refresh_ui_tree();
+                                }
                             }
                         }
                         "removeViewAt" => {
                             let idx = args.get(1).map_or(-1, Value::as_i32);
-                            if let Ok(i) = usize::try_from(idx)
-                                && let Some(list) = self.view_children.get_mut(&pid)
-                                && i < list.len()
-                            {
-                                list.remove(i);
+                            let removed = usize::try_from(idx).ok().and_then(|i| {
+                                self.view_children
+                                    .get_mut(&pid)
+                                    .filter(|list| i < list.len())
+                                    .map(|list| list.remove(i))
+                            });
+                            if let Some(cid) = removed {
+                                self.mark_subtree_attached(cid, false);
+                                if parent_attached {
+                                    self.refresh_ui_tree();
+                                }
                             }
                         }
                         "removeAllViews" | "removeAllViewsInLayout" => {
-                            if let Some(list) = self.view_children.get_mut(&pid) {
-                                list.clear();
+                            let removed = self
+                                .view_children
+                                .get_mut(&pid)
+                                .map(std::mem::take)
+                                .unwrap_or_default();
+                            for cid in removed {
+                                self.mark_subtree_attached(cid, false);
+                            }
+                            if parent_attached {
+                                self.refresh_ui_tree();
                             }
                         }
                         _ => {}
-                    }
-                }
-                if sig.name == "addView"
-                    && let Some(Value::Obj(child_id)) = args.get(1)
-                    && let Some((res_id, path, tree)) = self.inflated_views.get(child_id).cloned()
-                {
-                    if let Some(&Value::Obj(pid)) = args.first()
-                        && pid != *child_id
-                    {
-                        if let Some((p_res, p_path, p_tree)) = self.inflated_views.get_mut(&pid) {
-                            if tree.children.len() > p_tree.children.len() {
-                                *p_res = res_id;
-                                *p_path = path.clone();
-                            }
-                            if p_tree.children.len() < 64 {
-                                if tree.tag == "merge" {
-                                    p_tree.children.extend(tree.children.clone());
-                                } else {
-                                    p_tree.children.push(tree.clone());
-                                }
-                            }
-                        } else {
-                            self.inflated_views
-                                .insert(pid, (res_id, path.clone(), tree.clone()));
-                        }
-                    }
-                    let is_content_parent = matches!(
-                        args.first(),
-                        Some(Value::Obj(pid))
-                            if self.id_map.get(&0x0102_0002) == Some(pid)
-                                || self.decor_view_obj == Some(*pid)
-                    );
-                    if self.ui_tree.is_none() || is_content_parent {
-                        self.layout_id = Some(res_id);
-                        let joined = tree.collect_texts().join("\n");
-                        if !joined.is_empty() {
-                            self.ui_text = Some(joined);
-                        }
-                        self.ui_tree = Some(tree);
                     }
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
@@ -11123,12 +11354,22 @@ impl<'a> Vm<'a> {
                 "addContentView",
                 "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
             ) => {
-                if let Some(Value::Obj(vid)) = args.get(1)
-                    && let Some((res_id, _path, tree)) = self.inflated_views.get(vid).cloned()
-                    && self.ui_tree.is_none()
-                {
-                    self.layout_id = Some(res_id);
-                    self.ui_tree = Some(tree);
+                if let Some(&Value::Obj(vid)) = args.get(1) {
+                    if self.content_root_obj.is_none() {
+                        if let Some(&(res_id, _, _)) = self.inflated_views.get(&vid) {
+                            self.layout_id = Some(res_id);
+                        }
+                        self.set_content_root(vid);
+                    } else if let Some(root_id) = self.content_root_obj
+                        && root_id != vid
+                    {
+                        let list = self.view_children.entry(root_id).or_default();
+                        if list.len() < MAX_COLLECTION_ITEMS && !list.contains(&vid) {
+                            list.push(vid);
+                        }
+                        self.mark_subtree_attached(vid, true);
+                        self.refresh_ui_tree();
+                    }
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -13520,8 +13761,161 @@ impl<'a> Vm<'a> {
                 let formatted = self.format_java_string(&fmt_str, &fargs)?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(formatted)))));
             }
+            ("Ljava/lang/String;", "<init>", proto) => {
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    return Ok(Some(CallOutcome::Returned(None)));
+                };
+                let decode_bytes = |bytes: &[u8], cs: Option<&Value>, vm: &Self| -> String {
+                    let cs_name = cs
+                        .map(|v| vm.value_to_java_string(v).to_ascii_uppercase())
+                        .unwrap_or_else(|| "UTF-8".into());
+                    match cs_name.as_str() {
+                        "ISO-8859-1" | "ISO8859-1" | "LATIN1" | "US-ASCII" | "ASCII" => {
+                            bytes.iter().map(|&b| char::from(b)).collect()
+                        }
+                        "UTF-16BE" | "UTF16BE" => {
+                            let units: Vec<u16> = bytes
+                                .chunks_exact(2)
+                                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        }
+                        "UTF-16LE" | "UTF16LE" => {
+                            let units: Vec<u16> = bytes
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        }
+                        _ => String::from_utf8_lossy(bytes).into_owned(),
+                    }
+                };
+                let constructed = match proto {
+                    "()V" => String::new(),
+                    "(Ljava/lang/String;)V"
+                    | "(Ljava/lang/StringBuilder;)V"
+                    | "(Ljava/lang/StringBuffer;)V" => {
+                        let Some(src) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        if src.is_null_ref() {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        self.value_to_java_string(src)
+                    }
+                    "([B)V"
+                    | "([BLjava/nio/charset/Charset;)V"
+                    | "([BLjava/lang/String;)V" => {
+                        let Some(Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(byte[] null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let raw: Vec<u8> = self.arrays[*aid]
+                            .items
+                            .iter()
+                            .map(|v| v.as_i32() as u8)
+                            .collect();
+                        decode_bytes(&raw, args.get(2), self)
+                    }
+                    "([BII)V"
+                    | "([BIILjava/nio/charset/Charset;)V"
+                    | "([BIILjava/lang/String;)V" => {
+                        let Some(Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(byte[] null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let off = args.get(2).map_or(0, Value::as_i32);
+                        let cnt = args.get(3).map_or(0, Value::as_i32);
+                        let items = &self.arrays[*aid].items;
+                        if off < 0
+                            || cnt < 0
+                            || (off as usize)
+                                .checked_add(cnt as usize)
+                                .is_none_or(|end| end > items.len())
+                        {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/StringIndexOutOfBoundsException;",
+                                &format!("offset={off} count={cnt}"),
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let raw: Vec<u8> = items[off as usize..(off + cnt) as usize]
+                            .iter()
+                            .map(|v| v.as_i32() as u8)
+                            .collect();
+                        decode_bytes(&raw, args.get(4), self)
+                    }
+                    "([C)V" => {
+                        let Some(Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(char[] null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let units: Vec<u16> = self.arrays[*aid]
+                            .items
+                            .iter()
+                            .map(|v| v.as_i32() as u16)
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    }
+                    "([CII)V" => {
+                        let Some(Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "String.<init>(char[] null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let off = args.get(2).map_or(0, Value::as_i32);
+                        let cnt = args.get(3).map_or(0, Value::as_i32);
+                        let items = &self.arrays[*aid].items;
+                        if off < 0
+                            || cnt < 0
+                            || (off as usize)
+                                .checked_add(cnt as usize)
+                                .is_none_or(|end| end > items.len())
+                        {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/StringIndexOutOfBoundsException;",
+                                &format!("offset={off} count={cnt}"),
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let units: Vec<u16> = items[off as usize..(off + cnt) as usize]
+                            .iter()
+                            .map(|v| v.as_i32() as u16)
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    }
+                    _ => return Ok(None),
+                };
+                if constructed.len() > MAX_STRING_BYTES {
+                    return err("String.<init> exceeds limit");
+                }
+                if let Some(obj) = self.heap.get_mut(oid) {
+                    obj.text = Some(constructed);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Ljava/lang/String;", "getBytes", "()[B")
-            | ("Ljava/lang/String;", "getBytes", "(Ljava/nio/charset/Charset;)[B") => {
+            | ("Ljava/lang/String;", "getBytes", "(Ljava/nio/charset/Charset;)[B")
+            | ("Ljava/lang/String;", "getBytes", "(Ljava/lang/String;)[B") => {
                 let Some(Value::Str(s)) = args.first() else {
                     let exc = self.alloc_exception(
                         "Ljava/lang/NullPointerException;",
@@ -13536,6 +13930,133 @@ impl<'a> Vm<'a> {
                     .map(|&b| Value::Int(i32::from(b as i8)))
                     .collect();
                 return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljava/nio/charset/Charset;",
+                "forName",
+                "(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+            ) => {
+                let Some(Value::Str(raw)) = args.first().cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IllegalArgumentException;",
+                        "Charset.forName(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let canon = match raw.trim().to_ascii_uppercase().as_str() {
+                    "UTF-8" | "UTF8" => "UTF-8".to_owned(),
+                    "UTF-16" | "UTF16" => "UTF-16".to_owned(),
+                    "UTF-16BE" | "UTF16BE" => "UTF-16BE".to_owned(),
+                    "UTF-16LE" | "UTF16LE" => "UTF-16LE".to_owned(),
+                    "UTF-32" | "UTF32" => "UTF-32".to_owned(),
+                    "UTF-32BE" | "UTF32BE" => "UTF-32BE".to_owned(),
+                    "UTF-32LE" | "UTF32LE" => "UTF-32LE".to_owned(),
+                    "US-ASCII" | "ASCII" => "US-ASCII".to_owned(),
+                    "ISO-8859-1" | "ISO8859-1" | "LATIN1" => "ISO-8859-1".to_owned(),
+                    other => other.to_owned(),
+                };
+                let cid = self.alloc("Ljava/nio/charset/Charset;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    obj.text = Some(canon.clone());
+                    obj.fields.insert(
+                        ("Ljava/nio/charset/Charset;".into(), "name".into()),
+                        Value::Str(canon),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Ljava/nio/charset/Charset;",
+                "defaultCharset",
+                "()Ljava/nio/charset/Charset;",
+            ) => {
+                let cid = self.alloc("Ljava/nio/charset/Charset;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    obj.text = Some("UTF-8".into());
+                    obj.fields.insert(
+                        ("Ljava/nio/charset/Charset;".into(), "name".into()),
+                        Value::Str("UTF-8".into()),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Ljava/nio/charset/Charset;", "isSupported", "(Ljava/lang/String;)Z") => {
+                let ok = matches!(args.first(), Some(Value::Str(s)) if !s.is_empty());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+            }
+            (
+                "Ljava/nio/charset/Charset;",
+                "name" | "displayName",
+                "()Ljava/lang/String;",
+            ) => {
+                let name = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id)?.fields.get(&(
+                            "Ljava/nio/charset/Charset;".into(),
+                            "name".into(),
+                        )),
+                        _ => None,
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "UTF-8".into());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(name)))));
+            }
+            (
+                "Ljava/text/Normalizer;",
+                "normalize",
+                "(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Ljava/lang/String;",
+            ) => {
+                let Some(src) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Normalizer.normalize(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if src.is_null_ref() || args.get(1).is_none_or(Value::is_null_ref) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Normalizer.normalize(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(src);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            (
+                "Ljava/text/Normalizer;",
+                "isNormalized",
+                "(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Z",
+            ) => {
+                if args.first().is_none_or(Value::is_null_ref)
+                    || args.get(1).is_none_or(Value::is_null_ref)
+                {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Normalizer.isNormalized(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Ljava/net/IDN;",
+                "toASCII" | "toUnicode",
+                "(Ljava/lang/String;)Ljava/lang/String;"
+                | "(Ljava/lang/String;I)Ljava/lang/String;",
+            ) => {
+                let Some(Value::Str(s)) = args.first().cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "IDN(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
             }
             ("Ljava/lang/String;", "toCharArray", "()[C") => {
                 let Some(Value::Str(s)) = args.first() else {
@@ -13642,6 +14163,61 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(
                     a.abs().to_bits() as i32,
                 )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "max", "(JJ)J") => {
+                let a = arg_wide(args, 0) as i64;
+                let b = arg_wide(args, 2) as i64;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    a.max(b) as u64
+                )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "min", "(JJ)J") => {
+                let a = arg_wide(args, 0) as i64;
+                let b = arg_wide(args, 2) as i64;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    a.min(b) as u64
+                )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "abs", "(J)J") => {
+                let a = arg_wide(args, 0) as i64;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    a.wrapping_abs() as u64,
+                )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "max", "(DD)D") => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                let b = f64::from_bits(arg_wide(args, 2));
+                let r = if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.max(b)
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r.to_bits())))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "min", "(DD)D") => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                let b = f64::from_bits(arg_wide(args, 2));
+                let r = if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.min(b)
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r.to_bits())))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "abs", "(D)D") => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    a.abs().to_bits(),
+                )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "round", "(D)J") => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                let r = if a.is_nan() {
+                    0i64
+                } else {
+                    (a + 0.5).floor() as i64
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r as u64)))));
             }
             ("Ljava/lang/Math;", "round", "(F)I") => {
                 let a = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
@@ -14432,12 +15008,23 @@ impl<'a> Vm<'a> {
                 let exc = self.alloc_exception("Ljava/lang/ClassNotFoundException;", dotted)?;
                 return Ok(Some(CallOutcome::Thrown(exc)));
             }
-            ("Ljava/lang/ClassLoader;", "getResource", "(Ljava/lang/String;)Ljava/net/URL;")
+            (
+                "Ljava/lang/ClassLoader;" | "Ljava/lang/Class;",
+                "getResource",
+                "(Ljava/lang/String;)Ljava/net/URL;",
+            )
             | (
-                "Ljava/lang/ClassLoader;",
+                "Ljava/lang/ClassLoader;" | "Ljava/lang/Class;",
                 "getResourceAsStream",
                 "(Ljava/lang/String;)Ljava/io/InputStream;",
             ) => {
+                if args.first().is_none_or(Value::is_null_ref) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "getResource on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
             ("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
@@ -16240,31 +16827,49 @@ impl<'a> Vm<'a> {
                 let ms = 1_000u64.saturating_add(self.steps);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms)))));
             }
-            ("Ljava/lang/System;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;") => {
-                let Some(Value::Str(_)) = args.first() else {
+            ("Ljava/lang/System;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;")
+            | (
+                "Ljava/lang/System;",
+                "getProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            ) => {
+                let Some(Value::Str(key)) = args.first() else {
                     let exc = self.alloc_exception(
                         "Ljava/lang/NullPointerException;",
                         "System.getProperty(null)",
                     )?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
-                // Honest absence: never spoof host OS properties.
-                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
-            }
-            (
-                "Ljava/lang/System;",
-                "getProperty",
-                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            ) => {
-                let Some(Value::Str(_)) = args.first() else {
+                if key.is_empty() {
                     let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "System.getProperty(null, def)",
+                        "Ljava/lang/IllegalArgumentException;",
+                        "System.getProperty(\"\")",
                     )?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                // Fixed Android ART guest properties only; never expose host OS properties.
+                let fixed = match key.as_str() {
+                    "java.vm.name" => Some("Dalvik"),
+                    "java.vm.vendor" | "java.vendor" => Some("The Android Project"),
+                    "java.vm.version" => Some("2.1.0"),
+                    "java.specification.version" | "java.vm.specification.version" => Some("0.9"),
+                    "os.name" => Some("Linux"),
+                    "os.arch" => Some("aarch64"),
+                    "file.separator" => Some("/"),
+                    "path.separator" => Some(":"),
+                    "line.separator" => Some("\n"),
+                    "file.encoding" => Some("UTF-8"),
+                    "java.io.tmpdir" => Some("/data/local/tmp"),
+                    _ => None,
                 };
-                let def = args.get(1).cloned().unwrap_or(Value::Null);
-                return Ok(Some(CallOutcome::Returned(Some(def))));
+                let val = if let Some(v) = fixed {
+                    Value::Str(v.to_owned())
+                } else if sig.proto == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" {
+                    args.get(1).cloned().unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                return Ok(Some(CallOutcome::Returned(Some(val))));
             }
             (
                 "Ljava/util/concurrent/TimeUnit;",
@@ -17410,6 +18015,233 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
+            (
+                "Ljava/util/concurrent/locks/ReentrantLock;"
+                | "Ljava/util/concurrent/locks/Lock;",
+                "newCondition",
+                "()Ljava/util/concurrent/locks/Condition;",
+            ) => {
+                let cid = self.alloc("Ljava/util/concurrent/locks/Condition;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Ljava/util/concurrent/locks/Condition;",
+                "signal" | "signalAll" | "await" | "awaitUninterruptibly",
+                "()V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/Condition;",
+                "await",
+                "(JLjava/util/concurrent/TimeUnit;)Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Ljava/util/concurrent/locks/Condition;",
+                "awaitNanos",
+                "(J)J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Landroid/util/CloseGuard;" | "Ldalvik/system/CloseGuard;",
+                "<init>" | "open" | "close" | "warnIfOpen",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/CloseGuard;" | "Ldalvik/system/CloseGuard;",
+                "get",
+                "()Landroid/util/CloseGuard;" | "()Ldalvik/system/CloseGuard;",
+            ) => {
+                let cid = self.alloc(&sig.class)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Ljava/time/Duration;",
+                "ofNanos" | "ofMillis" | "ofSeconds" | "ofMinutes" | "ofHours" | "ofDays",
+                "(J)Ljava/time/Duration;" | "(JJ)Ljava/time/Duration;",
+            ) => {
+                let v = arg_wide(args, 0) as i64;
+                let (secs, nanos): (i64, i32) = match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("ofNanos", _) => (v.div_euclid(1_000_000_000), v.rem_euclid(1_000_000_000) as i32),
+                    ("ofMillis", _) => (
+                        v.div_euclid(1_000),
+                        (v.rem_euclid(1_000) as i32) * 1_000_000,
+                    ),
+                    ("ofSeconds", "(J)Ljava/time/Duration;") => (v, 0),
+                    ("ofSeconds", "(JJ)Ljava/time/Duration;") => {
+                        let adj = arg_wide(args, 2) as i64;
+                        (
+                            v.saturating_add(adj.div_euclid(1_000_000_000)),
+                            adj.rem_euclid(1_000_000_000) as i32,
+                        )
+                    }
+                    ("ofMinutes", _) => (v.saturating_mul(60), 0),
+                    ("ofHours", _) => (v.saturating_mul(3_600), 0),
+                    ("ofDays", _) => (v.saturating_mul(86_400), 0),
+                    _ => (0, 0),
+                };
+                let did = self.alloc("Ljava/time/Duration;")?;
+                if let Some(o) = self.heap.get_mut(did) {
+                    let c = "Ljava/time/Duration;".to_owned();
+                    o.fields
+                        .insert((c.clone(), "seconds".into()), Value::Wide(secs as u64));
+                    o.fields
+                        .insert((c, "nanos".into()), Value::Int(nanos));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Ljava/time/Duration;",
+                "toMillis" | "toNanos" | "toSeconds" | "getSeconds" | "getNano" | "isZero"
+                | "isNegative" | "compareTo",
+                _,
+            ) => {
+                let Some(&Value::Obj(did)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Duration null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Ljava/time/Duration;".to_owned();
+                let secs = self.heap[did]
+                    .fields
+                    .get(&(c.clone(), "seconds".into()))
+                    .map_or(0i64, |v| match v {
+                        Value::Wide(w) => *w as i64,
+                        _ => i64::from(v.as_i32()),
+                    });
+                let nanos = self.heap[did]
+                    .fields
+                    .get(&(c.clone(), "nanos".into()))
+                    .map_or(0, Value::as_i32);
+                match sig.name.as_str() {
+                    "toMillis" => {
+                        let ms = secs
+                            .saturating_mul(1_000)
+                            .saturating_add(i64::from(nanos / 1_000_000));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms as u64)))));
+                    }
+                    "toNanos" => {
+                        let ns = secs
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(i64::from(nanos));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ns as u64)))));
+                    }
+                    "toSeconds" | "getSeconds" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(secs as u64)))));
+                    }
+                    "getNano" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(nanos)))));
+                    }
+                    "isZero" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            secs == 0 && nanos == 0,
+                        ))))));
+                    }
+                    "isNegative" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            secs < 0,
+                        ))))));
+                    }
+                    "compareTo" => {
+                        let Some(&Value::Obj(oid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "Duration.compareTo(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let o_secs = self.heap[oid]
+                            .fields
+                            .get(&(c.clone(), "seconds".into()))
+                            .map_or(0i64, |v| match v {
+                                Value::Wide(w) => *w as i64,
+                                _ => i64::from(v.as_i32()),
+                            });
+                        let o_nanos = self.heap[oid]
+                            .fields
+                            .get(&(c, "nanos".into()))
+                            .map_or(0, Value::as_i32);
+                        let cmp = match (secs, nanos).cmp(&(o_secs, o_nanos)) {
+                            std::cmp::Ordering::Less => -1,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        };
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(cmp)))));
+                    }
+                    _ => {}
+                }
+            }
+            (
+                "Ljava/time/Instant;",
+                "now" | "ofEpochMilli" | "ofEpochSecond",
+                _,
+            ) => {
+                let ms: i64 = match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("now", _) => (1_000u64.saturating_add(self.steps)) as i64,
+                    ("ofEpochMilli", _) => arg_wide(args, 0) as i64,
+                    ("ofEpochSecond", "(J)Ljava/time/Instant;") => {
+                        (arg_wide(args, 0) as i64).saturating_mul(1_000)
+                    }
+                    ("ofEpochSecond", "(JJ)Ljava/time/Instant;") => (arg_wide(args, 0) as i64)
+                        .saturating_mul(1_000)
+                        .saturating_add((arg_wide(args, 2) as i64) / 1_000_000),
+                    _ => 0,
+                };
+                let iid = self.alloc("Ljava/time/Instant;")?;
+                if let Some(o) = self.heap.get_mut(iid) {
+                    o.fields.insert(
+                        ("Ljava/time/Instant;".into(), "ms".into()),
+                        Value::Wide(ms as u64),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Ljava/time/Instant;",
+                "toEpochMilli" | "getEpochSecond" | "getNano" | "hashCode",
+                _,
+            ) => {
+                let Some(&Value::Obj(iid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Instant null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let ms = self.heap[iid]
+                    .fields
+                    .get(&("Ljava/time/Instant;".into(), "ms".into()))
+                    .map_or(0i64, |v| match v {
+                        Value::Wide(w) => *w as i64,
+                        _ => i64::from(v.as_i32()),
+                    });
+                match sig.name.as_str() {
+                    "toEpochMilli" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms as u64)))));
+                    }
+                    "getEpochSecond" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                            ms.div_euclid(1_000) as u64,
+                        )))));
+                    }
+                    "getNano" => {
+                        let ns = (ms.rem_euclid(1_000) as i32) * 1_000_000;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(ns)))));
+                    }
+                    "hashCode" => {
+                        let h = ((ms ^ (ms >> 32)) as i32).wrapping_mul(31);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(h)))));
+                    }
+                    _ => {}
+                }
+            }
             ("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "<init>", "()V" | "(Z)V") => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -18104,6 +18936,25 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/app/job/JobInfo$Builder;", _, _)
                 if sig.proto.ends_with("Landroid/app/job/JobInfo$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/app/job/JobInfo$TriggerContentUri;", "<init>", _)
+            | ("Landroid/net/NetworkRequest$Builder;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/net/NetworkRequest$Builder;",
+                "build",
+                "()Landroid/net/NetworkRequest;",
+            ) => {
+                let nid = self.alloc("Landroid/net/NetworkRequest;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(nid)))));
+            }
+            ("Landroid/net/NetworkRequest$Builder;", _, _)
+                if sig
+                    .proto
+                    .ends_with("Landroid/net/NetworkRequest$Builder;") =>
             {
                 return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
@@ -19524,13 +20375,77 @@ impl<'a> Vm<'a> {
             }
             (
                 "Landroid/widget/TextView;",
-                "addTextChangedListener"
-                | "setCompoundDrawablesRelativeWithIntrinsicBounds"
+                "addTextChangedListener",
+                "(Landroid/text/TextWatcher;)V",
+            ) => {
+                if let (Some(&Value::Obj(vid)), Some(&Value::Obj(wid))) =
+                    (args.first(), args.get(1))
+                    && let Some(obj) = self.heap.get_mut(vid)
+                    && obj.text_watchers.len() < 16
+                    && !obj.text_watchers.contains(&wid)
+                {
+                    obj.text_watchers.push(wid);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "removeTextChangedListener",
+                "(Landroid/text/TextWatcher;)V",
+            ) => {
+                if let (Some(&Value::Obj(vid)), Some(&Value::Obj(wid))) =
+                    (args.first(), args.get(1))
+                    && let Some(obj) = self.heap.get_mut(vid)
+                {
+                    obj.text_watchers.retain(|&x| x != wid);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "setOnEditorActionListener",
+                "(Landroid/widget/TextView$OnEditorActionListener;)V",
+            ) => {
+                if let Some(&Value::Obj(vid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(vid)
+                {
+                    obj.editor_action_listener = match args.get(1) {
+                        Some(Value::Obj(lid)) => Some(*lid),
+                        _ => None,
+                    };
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/widget/TextView;", "setHint", "(Ljava/lang/CharSequence;)V" | "(I)V") => {
+                if let Some(&Value::Obj(vid)) = args.first() {
+                    let hint_val = if sig.proto == "(I)V" {
+                        let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                        self.resolve_arsc_string(rid).and_then(Result::ok)
+                    } else {
+                        match args.get(1) {
+                            Some(v) if v.is_null_ref() => None,
+                            Some(v) => Some(self.value_to_java_string(v)),
+                            None => None,
+                        }
+                    };
+                    let mut attached = false;
+                    if let Some(obj) = self.heap.get_mut(vid) {
+                        obj.hint = hint_val;
+                        attached = obj.attached;
+                    }
+                    if attached {
+                        self.refresh_ui_tree();
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "setCompoundDrawablesRelativeWithIntrinsicBounds"
                 | "setCompoundDrawablesWithIntrinsicBounds"
                 | "setElegantTextHeight"
                 | "setFilters"
                 | "setFontFeatureSettings"
-                | "setHint"
                 | "setInputType"
                 | "setKeyListener"
                 | "setMaxEms"
@@ -19538,7 +20453,6 @@ impl<'a> Vm<'a> {
                 | "setMinEms"
                 | "setMinWidth"
                 | "setMovementMethod"
-                | "setOnEditorActionListener"
                 | "setPaintFlags"
                 | "setPrivateImeOptions"
                 | "setRawInputType"
@@ -20220,6 +21134,32 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
+            ("Landroid/view/View;", "performClick", "()Z") => {
+                if let Some(&Value::Obj(vid)) = args.first()
+                    && let Some(lid) = self.heap.get(vid).and_then(|o| o.listener)
+                {
+                    let osig = MethodSig {
+                        class: "Landroid/view/View$OnClickListener;".into(),
+                        name: "onClick".into(),
+                        proto: "(Landroid/view/View;)V".into(),
+                    };
+                    return match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &osig,
+                        &[Value::Obj(lid), Value::Obj(vid)],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(_) => {
+                            Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))))
+                        }
+                        other => Ok(Some(other)),
+                    };
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
             (
                 "Landroid/view/View;",
                 "dispatchDragEvent"
@@ -20230,7 +21170,6 @@ impl<'a> Vm<'a> {
                 | "isInLayout"
                 | "isLayoutRequested"
                 | "onHoverEvent"
-                | "performClick"
                 | "performLongClick"
                 | "showContextMenu"
                 | "verifyDrawable"
@@ -20304,9 +21243,75 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/widget/PopupWindow;", "getContentView", "()Landroid/view/View;")
-            | ("Landroid/widget/TextView;", "getEditableText" | "getHint", _) => {
+            ("Landroid/widget/PopupWindow;", "getContentView", "()Landroid/view/View;") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/widget/TextView;", "getHint", "()Ljava/lang/CharSequence;") => {
+                let h = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(oid) => self.heap.get(*oid),
+                        _ => None,
+                    })
+                    .and_then(|o| o.hint.clone())
+                    .map_or(Value::Null, Value::Str);
+                return Ok(Some(CallOutcome::Returned(Some(h))));
+            }
+            ("Landroid/widget/TextView;", "getEditableText", "()Landroid/text/Editable;") => {
+                let txt = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(oid) => self.heap.get(*oid),
+                        _ => None,
+                    })
+                    .and_then(|o| o.text.clone());
+                if let Some(s) = txt {
+                    let sid = self.alloc("Landroid/text/SpannableStringBuilder;")?;
+                    if let Some(sobj) = self.heap.get_mut(sid) {
+                        sobj.text = Some(s);
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/text/Editable;" | "Landroid/text/SpannableStringBuilder;",
+                "setFilters" | "clear" | "clearSpans",
+                _,
+            ) => {
+                if (sig.name == "clear")
+                    && let Some(&Value::Obj(oid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(oid)
+                {
+                    obj.text = Some(String::new());
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/text/Editable;" | "Landroid/text/SpannableStringBuilder;",
+                "append",
+                "(Ljava/lang/CharSequence;)Landroid/text/Editable;"
+                | "(C)Landroid/text/Editable;"
+                | "(Ljava/lang/CharSequence;)Landroid/text/SpannableStringBuilder;"
+                | "(C)Landroid/text/SpannableStringBuilder;",
+            ) => {
+                if let Some(&Value::Obj(oid)) = args.first() {
+                    let extra = if sig.proto.starts_with("(C)") {
+                        char::from_u32(args.get(1).map_or(0, Value::as_i32) as u32)
+                            .map_or_else(String::new, |c| c.to_string())
+                    } else {
+                        args.get(1)
+                            .map_or_else(String::new, |v| self.value_to_java_string(v))
+                    };
+                    if let Some(obj) = self.heap.get_mut(oid) {
+                        let mut cur = obj.text.take().unwrap_or_default();
+                        if cur.len() + extra.len() <= MAX_STRING_BYTES {
+                            cur.push_str(&extra);
+                        }
+                        obj.text = Some(cur);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
             (
                 "Landroid/widget/TextView;",
@@ -22718,8 +23723,26 @@ impl<'a> Vm<'a> {
             ("Landroid/app/ActivityManager;", "isLowMemoryKillReportSupported", "()Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
+            ("Landroid/widget/LinearLayout;", "setOrientation", "(I)V") => {
+                if let Some(&Value::Obj(vid)) = args.first() {
+                    let orient = if args.get(1).map_or(0, Value::as_i32) == 0 {
+                        "horizontal"
+                    } else {
+                        "vertical"
+                    };
+                    let mut attached = false;
+                    if let Some(obj) = self.heap.get_mut(vid) {
+                        obj.orientation = Some(orient.to_owned());
+                        attached = obj.attached;
+                    }
+                    if attached {
+                        self.refresh_ui_tree();
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Landroid/system/Os;", "setenv", _)
-            | ("Landroid/widget/LinearLayout;", "setOrientation" | "setGravity", _)
+            | ("Landroid/widget/LinearLayout;", "setGravity", _)
             | (
                 "Landroid/widget/ProgressBar;",
                 "setMax" | "setMin" | "setProgress" | "setIndeterminate",
@@ -22736,6 +23759,1354 @@ impl<'a> Vm<'a> {
                 "()V",
             ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/io/InputStream;" | "Ljava/io/OutputStream;", "<init>", "()V")
+            | ("Ljava/io/OutputStream;", "flush", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/DataOutputStream;",
+                "<init>",
+                "(Ljava/io/OutputStream;)V",
+            ) => {
+                if let Some(&Value::Obj(oid)) = args.first()
+                    && let Some(o) = self.heap.get_mut(oid)
+                {
+                    let c = "Ljava/io/DataOutputStream;".to_owned();
+                    let out = args.get(1).cloned().unwrap_or(Value::Null);
+                    o.fields.insert((c.clone(), "out".into()), out);
+                    o.fields.insert((c, "written".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/DataOutputStream;",
+                "write"
+                | "writeBoolean"
+                | "writeByte"
+                | "writeShort"
+                | "writeChar"
+                | "writeInt"
+                | "writeLong"
+                | "writeFloat"
+                | "writeDouble"
+                | "writeUTF"
+                | "flush"
+                | "close"
+                | "size",
+                _,
+            ) => {
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "DataOutputStream null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Ljava/io/DataOutputStream;".to_owned();
+                let (out_val, written) = {
+                    let o = &self.heap[oid];
+                    (
+                        o.fields
+                            .get(&(c.clone(), "out".into()))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        o.fields
+                            .get(&(c.clone(), "written".into()))
+                            .map_or(0, Value::as_i32),
+                    )
+                };
+                if sig.name == "flush" || sig.name == "close" {
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                if sig.name == "size" {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(written)))));
+                }
+                let mut bytes: Vec<u8> = Vec::new();
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("write", "(I)V") | ("writeByte", "(I)V") => {
+                        bytes.push(args.get(1).map_or(0, Value::as_i32) as u8);
+                    }
+                    ("writeBoolean", "(Z)V") => {
+                        bytes.push(u8::from(args.get(1).map_or(0, Value::as_i32) != 0));
+                    }
+                    ("writeShort" | "writeChar", "(I)V") => {
+                        let v = args.get(1).map_or(0, Value::as_i32) as u16;
+                        bytes.extend_from_slice(&v.to_be_bytes());
+                    }
+                    ("writeInt" | "writeFloat", "(I)V" | "(F)V") => {
+                        let v = args.get(1).map_or(0, Value::as_i32) as u32;
+                        bytes.extend_from_slice(&v.to_be_bytes());
+                    }
+                    ("writeLong" | "writeDouble", "(J)V" | "(D)V") => {
+                        let v = arg_wide(args, 1);
+                        bytes.extend_from_slice(&v.to_be_bytes());
+                    }
+                    ("writeUTF", "(Ljava/lang/String;)V") => {
+                        let Some(Value::Str(s)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "DataOutputStream.writeUTF(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let raw = s.as_bytes();
+                        if raw.len() > u16::MAX as usize {
+                            let exc = self.alloc_exception(
+                                "Ljava/io/IOException;",
+                                "UTFDataFormatException: string too long",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        bytes.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+                        bytes.extend_from_slice(raw);
+                    }
+                    ("write", "([B)V" | "([BII)V") => {
+                        let Some(&Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "DataOutputStream.write(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let arr_len = self.arrays[aid].items.len() as i32;
+                        let (off, len) = if sig.proto == "([BII)V" {
+                            (
+                                args.get(2).map_or(0, Value::as_i32),
+                                args.get(3).map_or(0, Value::as_i32),
+                            )
+                        } else {
+                            (0, arr_len)
+                        };
+                        if off < 0 || len < 0 || off > arr_len - len {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "DataOutputStream.write bounds",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        bytes.extend(
+                            self.arrays[aid].items[off as usize..(off + len) as usize]
+                                .iter()
+                                .map(|v| v.as_i32() as u8),
+                        );
+                    }
+                    _ => return Ok(None),
+                }
+                if let Value::Obj(out_oid) = out_val
+                    && self
+                        .heap
+                        .get(out_oid)
+                        .is_some_and(|o| o.class == "Ljava/io/ByteArrayOutputStream;")
+                {
+                    let buf = self.lists.entry(out_oid).or_default();
+                    if buf.len() + bytes.len() > MAX_STRING_BYTES {
+                        return err("ByteArrayOutputStream exceeds limit");
+                    }
+                    buf.extend(bytes.iter().map(|&b| Value::Int(i32::from(b as i8))));
+                }
+                if let Some(o) = self.heap.get_mut(oid) {
+                    o.fields.insert(
+                        (c, "written".into()),
+                        Value::Int(written.saturating_add(bytes.len() as i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/DataInputStream;",
+                "<init>",
+                "(Ljava/io/InputStream;)V",
+            ) => {
+                if let Some(&Value::Obj(oid)) = args.first()
+                    && let Some(o) = self.heap.get_mut(oid)
+                {
+                    let inner = args.get(1).cloned().unwrap_or(Value::Null);
+                    o.fields
+                        .insert(("Ljava/io/DataInputStream;".into(), "in".into()), inner);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/DataInputStream;",
+                "readBoolean"
+                | "readByte"
+                | "readUnsignedByte"
+                | "readShort"
+                | "readUnsignedShort"
+                | "readInt"
+                | "readLong"
+                | "readFloat"
+                | "readDouble"
+                | "readUTF"
+                | "close",
+                _,
+            ) => {
+                if sig.name == "close" {
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "DataInputStream null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let inner_oid = match self
+                    .heap
+                    .get(oid)
+                    .and_then(|o| o.fields.get(&("Ljava/io/DataInputStream;".into(), "in".into())))
+                {
+                    Some(Value::Obj(id)) => *id,
+                    _ => {
+                        let exc = self.alloc_exception(
+                            "Ljava/io/IOException;",
+                            "DataInputStream closed",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                };
+                let bc = "Ljava/io/ByteArrayInputStream;".to_owned();
+                let read_n = |vm: &mut Self, n: usize| -> Result<Option<Vec<u8>>, ProbeError> {
+                    let o = &vm.heap[inner_oid];
+                    let Some(Value::Arr(aid)) = o.fields.get(&(bc.clone(), "buf".into())) else {
+                        return Ok(None);
+                    };
+                    let aid = *aid;
+                    let pos = o
+                        .fields
+                        .get(&(bc.clone(), "pos".into()))
+                        .map_or(0, Value::as_i32) as usize;
+                    let end = o
+                        .fields
+                        .get(&(bc.clone(), "end".into()))
+                        .map_or(0, Value::as_i32) as usize;
+                    if pos + n > end || pos + n > vm.arrays[aid].items.len() {
+                        return Ok(None);
+                    }
+                    let out: Vec<u8> = vm.arrays[aid].items[pos..pos + n]
+                        .iter()
+                        .map(|v| v.as_i32() as u8)
+                        .collect();
+                    if let Some(mo) = vm.heap.get_mut(inner_oid) {
+                        mo.fields
+                            .insert((bc.clone(), "pos".into()), Value::Int((pos + n) as i32));
+                    }
+                    Ok(Some(out))
+                };
+                let need = match sig.name.as_str() {
+                    "readBoolean" | "readByte" | "readUnsignedByte" => 1,
+                    "readShort" | "readUnsignedShort" | "readUTF" => 2,
+                    "readInt" | "readFloat" => 4,
+                    "readLong" | "readDouble" => 8,
+                    _ => return Ok(None),
+                };
+                let Some(head) = read_n(self, need)? else {
+                    let exc = self.alloc_exception("Ljava/io/IOException;", "EOFException")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let val = match sig.name.as_str() {
+                    "readBoolean" => Value::Int(i32::from(head[0] != 0)),
+                    "readByte" => Value::Int(i32::from(head[0] as i8)),
+                    "readUnsignedByte" => Value::Int(i32::from(head[0])),
+                    "readShort" => Value::Int(i32::from(i16::from_be_bytes([head[0], head[1]]))),
+                    "readUnsignedShort" => {
+                        Value::Int(i32::from(u16::from_be_bytes([head[0], head[1]])))
+                    }
+                    "readInt" | "readFloat" => Value::Int(i32::from_be_bytes([
+                        head[0], head[1], head[2], head[3],
+                    ])),
+                    "readLong" | "readDouble" => Value::Wide(u64::from_be_bytes([
+                        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+                    ])),
+                    "readUTF" => {
+                        let ulen = u16::from_be_bytes([head[0], head[1]]) as usize;
+                        let Some(body) = read_n(self, ulen)? else {
+                            let exc =
+                                self.alloc_exception("Ljava/io/IOException;", "EOFException")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        Value::Str(String::from_utf8_lossy(&body).into_owned())
+                    }
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(val))));
+            }
+            (
+                "Ljava/io/FilterInputStream;",
+                "<init>",
+                "(Ljava/io/InputStream;)V",
+            ) => {
+                if let Some(&Value::Obj(oid)) = args.first() {
+                    let inner = args.get(1).cloned().unwrap_or(Value::Null);
+                    if let Some(obj) = self.heap.get_mut(oid) {
+                        obj.fields.insert(
+                            ("Ljava/io/FilterInputStream;".into(), "in".into()),
+                            inner,
+                        );
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/ByteArrayInputStream;",
+                "<init>",
+                "([B)V" | "([BII)V",
+            ) => {
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    return Ok(Some(CallOutcome::Returned(None)));
+                };
+                let Some(&Value::Arr(aid)) = args.get(1) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "ByteArrayInputStream(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let arr_len = self.arrays[aid].items.len() as i32;
+                let (pos, end) = if sig.proto == "([BII)V" {
+                    let off = args.get(2).map_or(0, Value::as_i32);
+                    let cnt = args.get(3).map_or(0, Value::as_i32);
+                    if off < 0 {
+                        (0, 0)
+                    } else {
+                        let start = off.min(arr_len);
+                        let end = start.saturating_add(cnt.max(0)).min(arr_len);
+                        (start, end)
+                    }
+                } else {
+                    (0, arr_len)
+                };
+                if let Some(obj) = self.heap.get_mut(oid) {
+                    let c = "Ljava/io/ByteArrayInputStream;".to_owned();
+                    obj.fields.insert((c.clone(), "buf".into()), Value::Arr(aid));
+                    obj.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
+                    obj.fields.insert((c.clone(), "end".into()), Value::Int(end));
+                    obj.fields.insert((c, "mark".into()), Value::Int(pos));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/ByteArrayInputStream;"
+                | "Ljava/io/FilterInputStream;"
+                | "Ljava/io/InputStream;",
+                "read" | "available" | "skip" | "mark" | "reset" | "markSupported",
+                _,
+            ) => {
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "InputStream null receiver",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(dyn_cls) = self.heap.get(oid).map(|o| o.class.clone()) else {
+                    return Ok(None);
+                };
+                // Let DEX subclasses (e.g. ZstdInputStream) run their own virtual overrides!
+                if dyn_cls != sig.class
+                    && self.class_owner.contains_key(&dyn_cls)
+                    && self
+                        .resolve_virtual(&dyn_cls, &sig.name, &sig.proto)?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+                if dyn_cls == "Ljava/io/ByteArrayInputStream;" {
+                    let c = "Ljava/io/ByteArrayInputStream;".to_owned();
+                    let (aid_opt, mut pos, end, mark) = {
+                        let o = &self.heap[oid];
+                        let aid = match o.fields.get(&(c.clone(), "buf".into())) {
+                            Some(Value::Arr(a)) => Some(*a),
+                            _ => None,
+                        };
+                        let pos = o
+                            .fields
+                            .get(&(c.clone(), "pos".into()))
+                            .map_or(0, Value::as_i32);
+                        let end = o
+                            .fields
+                            .get(&(c.clone(), "end".into()))
+                            .map_or(0, Value::as_i32);
+                        let mark = o
+                            .fields
+                            .get(&(c.clone(), "mark".into()))
+                            .map_or(0, Value::as_i32);
+                        (aid, pos, end, mark)
+                    };
+                    match (sig.name.as_str(), sig.proto.as_str()) {
+                        ("available", "()I") => {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                                (end - pos).max(0),
+                            )))));
+                        }
+                        ("markSupported", "()Z") => {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                        }
+                        ("mark", "(I)V") => {
+                            if let Some(o) = self.heap.get_mut(oid) {
+                                o.fields.insert((c, "mark".into()), Value::Int(pos));
+                            }
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        ("reset", "()V") => {
+                            if let Some(o) = self.heap.get_mut(oid) {
+                                o.fields.insert((c, "pos".into()), Value::Int(mark));
+                            }
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        ("skip", "(J)J") => {
+                            let req = (arg_wide(args, 1) as i64).max(0);
+                            let avail = i64::from((end - pos).max(0));
+                            let k = req.min(avail) as i32;
+                            pos += k;
+                            if let Some(o) = self.heap.get_mut(oid) {
+                                o.fields.insert((c, "pos".into()), Value::Int(pos));
+                            }
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                                (k as i64) as u64,
+                            )))));
+                        }
+                        ("read", "()I") => {
+                            let Some(aid) = aid_opt else {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+                            };
+                            if pos >= end || (pos as usize) >= self.arrays[aid].items.len() {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+                            }
+                            let b = self.arrays[aid].items[pos as usize].as_i32() & 0xff;
+                            pos += 1;
+                            if let Some(o) = self.heap.get_mut(oid) {
+                                o.fields.insert((c, "pos".into()), Value::Int(pos));
+                            }
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(b)))));
+                        }
+                        ("read", "([B)I" | "([BII)I") => {
+                            let Some(&Value::Arr(dst_aid)) = args.get(1) else {
+                                let exc = self.alloc_exception(
+                                    "Ljava/lang/NullPointerException;",
+                                    "InputStream.read(null)",
+                                )?;
+                                return Ok(Some(CallOutcome::Thrown(exc)));
+                            };
+                            let dst_len = self.arrays[dst_aid].items.len() as i32;
+                            let (off, len) = if sig.proto == "([BII)I" {
+                                (
+                                    args.get(2).map_or(0, Value::as_i32),
+                                    args.get(3).map_or(0, Value::as_i32),
+                                )
+                            } else {
+                                (0, dst_len)
+                            };
+                            if off < 0 || len < 0 || off > dst_len - len {
+                                let exc = self.alloc_exception(
+                                    "Ljava/lang/IndexOutOfBoundsException;",
+                                    "ByteArrayInputStream.read bounds",
+                                )?;
+                                return Ok(Some(CallOutcome::Thrown(exc)));
+                            }
+                            if len == 0 {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                            }
+                            let Some(src_aid) = aid_opt else {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+                            };
+                            if pos >= end {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+                            }
+                            let n = len.min(end - pos) as usize;
+                            let slice: Vec<Value> = self.arrays[src_aid].items
+                                [pos as usize..pos as usize + n]
+                                .to_vec();
+                            self.arrays[dst_aid].items[off as usize..off as usize + n]
+                                .clone_from_slice(&slice);
+                            pos += n as i32;
+                            if let Some(o) = self.heap.get_mut(oid) {
+                                o.fields.insert((c, "pos".into()), Value::Int(pos));
+                            }
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(n as i32)))));
+                        }
+                        _ => {}
+                    }
+                }
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("available", "()I") | ("markSupported", "()Z") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                    }
+                    ("mark", "(I)V") => return Ok(Some(CallOutcome::Returned(None))),
+                    ("skip", "(J)J") => return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0))))),
+                    ("read", "()I") => return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1))))),
+                    ("read", "([B)I" | "([BII)I") => {
+                        let len = if sig.proto == "([BII)I" {
+                            args.get(3).map_or(0, Value::as_i32)
+                        } else {
+                            args.get(1)
+                                .and_then(|v| match v {
+                                    Value::Arr(a) => Some(self.arrays[*a].items.len() as i32),
+                                    _ => None,
+                                })
+                                .unwrap_or(0)
+                        };
+                        let r = if len == 0 { 0 } else { -1 };
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(r)))));
+                    }
+                    _ => {}
+                }
+            }
+            ("Ljava/io/ByteArrayOutputStream;", "<init>", "()V" | "(I)V") => {
+                if let Some(&Value::Obj(oid)) = args.first() {
+                    self.lists.insert(oid, Vec::new());
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/io/ByteArrayOutputStream;",
+                "write" | "size" | "reset" | "toByteArray" | "toString",
+                _,
+            ) => {
+                let Some(&Value::Obj(oid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "ByteArrayOutputStream null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("write", "(I)V") => {
+                        let b = args.get(1).map_or(0, Value::as_i32) as i8;
+                        let buf = self.lists.entry(oid).or_default();
+                        if buf.len() >= MAX_STRING_BYTES {
+                            return err("ByteArrayOutputStream exceeds limit");
+                        }
+                        buf.push(Value::Int(i32::from(b)));
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("write", "([B)V" | "([BII)V") => {
+                        let Some(&Value::Arr(aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "ByteArrayOutputStream.write(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let arr_len = self.arrays[aid].items.len() as i32;
+                        let (off, len) = if sig.proto == "([BII)V" {
+                            (
+                                args.get(2).map_or(0, Value::as_i32),
+                                args.get(3).map_or(0, Value::as_i32),
+                            )
+                        } else {
+                            (0, arr_len)
+                        };
+                        if off < 0 || len < 0 || off > arr_len - len {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteArrayOutputStream.write bounds",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let chunk =
+                            self.arrays[aid].items[off as usize..(off + len) as usize].to_vec();
+                        let buf = self.lists.entry(oid).or_default();
+                        if buf.len() + chunk.len() > MAX_STRING_BYTES {
+                            return err("ByteArrayOutputStream exceeds limit");
+                        }
+                        buf.extend(chunk);
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("size", "()I") => {
+                        let sz = self.lists.get(&oid).map_or(0, Vec::len) as i32;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(sz)))));
+                    }
+                    ("reset", "()V") => {
+                        if let Some(buf) = self.lists.get_mut(&oid) {
+                            buf.clear();
+                        }
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    ("toByteArray", "()[B") => {
+                        let items = self.lists.get(&oid).cloned().unwrap_or_default();
+                        let aid = self.alloc_array("[B", items.len())?;
+                        self.arrays[aid].items = items;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                    }
+                    ("toString", "()Ljava/lang/String;" | "(Ljava/lang/String;)Ljava/lang/String;") => {
+                        let raw: Vec<u8> = self
+                            .lists
+                            .get(&oid)
+                            .map(|items| items.iter().map(|v| v.as_i32() as u8).collect())
+                            .unwrap_or_default();
+                        let s = String::from_utf8_lossy(&raw).into_owned();
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+                    }
+                    _ => {}
+                }
+            }
+            ("Ljava/nio/ByteOrder;", "nativeOrder", "()Ljava/nio/ByteOrder;") => {
+                let bo = self.alloc("Ljava/nio/ByteOrder;")?;
+                if let Some(o) = self.heap.get_mut(bo) {
+                    o.text = Some("LITTLE_ENDIAN".into());
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bo)))));
+            }
+            (
+                "Ljava/nio/ByteBuffer;",
+                "allocate" | "allocateDirect",
+                "(I)Ljava/nio/ByteBuffer;",
+            ) => {
+                let cap = args.first().map_or(0, Value::as_i32);
+                if cap < 0 {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IllegalArgumentException;",
+                        "ByteBuffer.allocate(<0)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let aid = self.alloc_array("[B", cap as usize)?;
+                let bid = self.alloc("Ljava/nio/ByteBuffer;")?;
+                let c = "Ljava/nio/ByteBuffer;".to_owned();
+                let direct = i32::from(sig.name == "allocateDirect");
+                if let Some(o) = self.heap.get_mut(bid) {
+                    o.fields.insert((c.clone(), "arr".into()), Value::Arr(aid));
+                    o.fields.insert((c.clone(), "pos".into()), Value::Int(0));
+                    o.fields.insert((c.clone(), "limit".into()), Value::Int(cap));
+                    o.fields.insert((c.clone(), "cap".into()), Value::Int(cap));
+                    o.fields
+                        .insert((c.clone(), "direct".into()), Value::Int(direct));
+                    o.fields.insert((c, "le".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            (
+                "Ljava/nio/ByteBuffer;",
+                "wrap",
+                "([B)Ljava/nio/ByteBuffer;" | "([BII)Ljava/nio/ByteBuffer;",
+            ) => {
+                let Some(&Value::Arr(aid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "ByteBuffer.wrap(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cap = self.arrays[aid].items.len() as i32;
+                let (pos, lim) = if sig.proto == "([BII)Ljava/nio/ByteBuffer;" {
+                    let off = args.get(1).map_or(0, Value::as_i32);
+                    let len = args.get(2).map_or(0, Value::as_i32);
+                    if off < 0 || len < 0 || off > cap - len {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            "ByteBuffer.wrap bounds",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    (off, off + len)
+                } else {
+                    (0, cap)
+                };
+                let bid = self.alloc("Ljava/nio/ByteBuffer;")?;
+                let c = "Ljava/nio/ByteBuffer;".to_owned();
+                if let Some(o) = self.heap.get_mut(bid) {
+                    o.fields.insert((c.clone(), "arr".into()), Value::Arr(aid));
+                    o.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
+                    o.fields.insert((c.clone(), "limit".into()), Value::Int(lim));
+                    o.fields.insert((c.clone(), "cap".into()), Value::Int(cap));
+                    o.fields.insert((c.clone(), "direct".into()), Value::Int(0));
+                    o.fields.insert((c, "le".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            (
+                "Ljava/nio/ByteBuffer;" | "Ljava/nio/Buffer;",
+                "hasArray" | "array" | "arrayOffset" | "isDirect" | "capacity" | "position"
+                | "limit" | "remaining" | "hasRemaining" | "clear" | "flip" | "rewind"
+                | "order" | "get" | "put" | "getInt" | "putInt" | "getLong" | "putLong"
+                | "getShort" | "putShort" | "duplicate" | "slice" | "asReadOnlyBuffer",
+                _,
+            ) => {
+                let Some(&Value::Obj(bid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "ByteBuffer null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Ljava/nio/ByteBuffer;".to_owned();
+                let (aid_opt, mut pos, mut lim, cap, direct, le) = {
+                    let o = &self.heap[bid];
+                    let aid = match o.fields.get(&(c.clone(), "arr".into())) {
+                        Some(Value::Arr(a)) => Some(*a),
+                        _ => None,
+                    };
+                    let pos = o
+                        .fields
+                        .get(&(c.clone(), "pos".into()))
+                        .map_or(0, Value::as_i32);
+                    let lim = o
+                        .fields
+                        .get(&(c.clone(), "limit".into()))
+                        .map_or(0, Value::as_i32);
+                    let cap = o
+                        .fields
+                        .get(&(c.clone(), "cap".into()))
+                        .map_or(0, Value::as_i32);
+                    let direct = o
+                        .fields
+                        .get(&(c.clone(), "direct".into()))
+                        .map_or(0, Value::as_i32);
+                    let le = o
+                        .fields
+                        .get(&(c.clone(), "le".into()))
+                        .map_or(0, Value::as_i32);
+                    (aid, pos, lim, cap, direct, le)
+                };
+                match (sig.name.as_str(), sig.proto.as_str()) {
+                    ("hasArray", "()Z") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            aid_opt.is_some() && direct == 0,
+                        ))))));
+                    }
+                    ("array", "()[B") => {
+                        let Some(aid) = aid_opt else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/UnsupportedOperationException;",
+                                "ByteBuffer.array()",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                    }
+                    ("arrayOffset", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                    }
+                    ("isDirect", "()Z") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(direct)))));
+                    }
+                    ("capacity", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(cap)))));
+                    }
+                    ("position", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(pos)))));
+                    }
+                    ("position", "(I)Ljava/nio/Buffer;" | "(I)Ljava/nio/ByteBuffer;") => {
+                        let np = args.get(1).map_or(0, Value::as_i32);
+                        if np < 0 || np > lim {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                "Buffer.position",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields.insert((c, "pos".into()), Value::Int(np));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("limit", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(lim)))));
+                    }
+                    ("limit", "(I)Ljava/nio/Buffer;" | "(I)Ljava/nio/ByteBuffer;") => {
+                        let nl = args.get(1).map_or(0, Value::as_i32);
+                        if nl < 0 || nl > cap {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                "Buffer.limit",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields.insert((c.clone(), "limit".into()), Value::Int(nl));
+                            if pos > nl {
+                                o.fields.insert((c, "pos".into()), Value::Int(nl));
+                            }
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("remaining", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                            (lim - pos).max(0),
+                        )))));
+                    }
+                    ("hasRemaining", "()Z") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            pos < lim,
+                        ))))));
+                    }
+                    ("clear", "()Ljava/nio/Buffer;" | "()Ljava/nio/ByteBuffer;") => {
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields.insert((c.clone(), "pos".into()), Value::Int(0));
+                            o.fields.insert((c, "limit".into()), Value::Int(cap));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("flip", "()Ljava/nio/Buffer;" | "()Ljava/nio/ByteBuffer;") => {
+                        lim = pos;
+                        pos = 0;
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
+                            o.fields.insert((c, "limit".into()), Value::Int(lim));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("rewind", "()Ljava/nio/Buffer;" | "()Ljava/nio/ByteBuffer;") => {
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields.insert((c, "pos".into()), Value::Int(0));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;") => {
+                        let is_le = args
+                            .get(1)
+                            .map(|v| self.value_to_java_string(v).contains("LITTLE"))
+                            .unwrap_or(false);
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields
+                                .insert((c, "le".into()), Value::Int(i32::from(is_le)));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("order", "()Ljava/nio/ByteOrder;") => {
+                        let bo = self.alloc("Ljava/nio/ByteOrder;")?;
+                        if let Some(o) = self.heap.get_mut(bo) {
+                            o.text = Some(
+                                if le != 0 {
+                                    "LITTLE_ENDIAN"
+                                } else {
+                                    "BIG_ENDIAN"
+                                }
+                                .into(),
+                            );
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bo)))));
+                    }
+                    (
+                        "duplicate" | "slice" | "asReadOnlyBuffer",
+                        "()Ljava/nio/ByteBuffer;",
+                    ) => {
+                        let nb = self.alloc("Ljava/nio/ByteBuffer;")?;
+                        if let Some(o) = self.heap.get_mut(nb) {
+                            if let Some(aid) = aid_opt {
+                                o.fields.insert((c.clone(), "arr".into()), Value::Arr(aid));
+                            }
+                            o.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
+                            o.fields
+                                .insert((c.clone(), "limit".into()), Value::Int(lim));
+                            o.fields.insert((c.clone(), "cap".into()), Value::Int(cap));
+                            o.fields
+                                .insert((c.clone(), "direct".into()), Value::Int(direct));
+                            o.fields.insert((c, "le".into()), Value::Int(le));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(nb)))));
+                    }
+                    ("get", "()B") => {
+                        let Some(aid) = aid_opt else {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        };
+                        if pos >= lim {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.get",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let v = self.arrays[aid].items[pos as usize].as_i32() as i8;
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields
+                                .insert((c, "pos".into()), Value::Int(pos + 1));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
+                    }
+                    ("get", "(I)B") => {
+                        let idx = args.get(1).map_or(0, Value::as_i32);
+                        let Some(aid) = aid_opt else {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        };
+                        if idx < 0 || idx >= lim {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.get(i)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        let v = self.arrays[aid].items[idx as usize].as_i32() as i8;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
+                    }
+                    ("get", "([B)Ljava/nio/ByteBuffer;" | "([BII)Ljava/nio/ByteBuffer;") => {
+                        let Some(&Value::Arr(dst_aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "ByteBuffer.get(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let dst_len = self.arrays[dst_aid].items.len() as i32;
+                        let (off, len) = if sig.proto == "([BII)Ljava/nio/ByteBuffer;" {
+                            (
+                                args.get(2).map_or(0, Value::as_i32),
+                                args.get(3).map_or(0, Value::as_i32),
+                            )
+                        } else {
+                            (0, dst_len)
+                        };
+                        if off < 0 || len < 0 || off > dst_len - len || len > lim - pos {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.get([B) bounds",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(src_aid) = aid_opt {
+                            let slice = self.arrays[src_aid].items
+                                [pos as usize..(pos + len) as usize]
+                                .to_vec();
+                            self.arrays[dst_aid].items[off as usize..(off + len) as usize]
+                                .clone_from_slice(&slice);
+                        }
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields
+                                .insert((c, "pos".into()), Value::Int(pos + len));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("put", "(B)Ljava/nio/ByteBuffer;") => {
+                        let v = args.get(1).map_or(0, Value::as_i32) as i8;
+                        if pos >= lim {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.put",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(aid) = aid_opt {
+                            self.arrays[aid].items[pos as usize] = Value::Int(i32::from(v));
+                        }
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields
+                                .insert((c, "pos".into()), Value::Int(pos + 1));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("put", "(IB)Ljava/nio/ByteBuffer;") => {
+                        let idx = args.get(1).map_or(0, Value::as_i32);
+                        let v = args.get(2).map_or(0, Value::as_i32) as i8;
+                        if idx < 0 || idx >= lim {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.put(i,b)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(aid) = aid_opt {
+                            self.arrays[aid].items[idx as usize] = Value::Int(i32::from(v));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    ("put", "([B)Ljava/nio/ByteBuffer;" | "([BII)Ljava/nio/ByteBuffer;") => {
+                        let Some(&Value::Arr(src_aid)) = args.get(1) else {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "ByteBuffer.put(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        };
+                        let src_len = self.arrays[src_aid].items.len() as i32;
+                        let (off, len) = if sig.proto == "([BII)Ljava/nio/ByteBuffer;" {
+                            (
+                                args.get(2).map_or(0, Value::as_i32),
+                                args.get(3).map_or(0, Value::as_i32),
+                            )
+                        } else {
+                            (0, src_len)
+                        };
+                        if off < 0 || len < 0 || off > src_len - len || len > lim - pos {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "ByteBuffer.put([B) bounds",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if let Some(dst_aid) = aid_opt {
+                            let slice = self.arrays[src_aid].items
+                                [off as usize..(off + len) as usize]
+                                .to_vec();
+                            self.arrays[dst_aid].items[pos as usize..(pos + len) as usize]
+                                .clone_from_slice(&slice);
+                        }
+                        if let Some(o) = self.heap.get_mut(bid) {
+                            o.fields
+                                .insert((c, "pos".into()), Value::Int(pos + len));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+                    }
+                    _ => {}
+                }
+            }
+            (
+                "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;",
+                "recommendedDInSize" | "recommendedDOutSize",
+                "()J",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(4096)))));
+            }
+            (
+                "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;",
+                "createDStream",
+                "()J",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(1)))));
+            }
+            (
+                "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;",
+                "initDStream" | "freeDStream",
+                "(J)I",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;",
+                "decompressStream",
+                "(J[BI[BI)I",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                let (
+                    Some(&Value::Obj(zis_id)),
+                    Some(&Value::Arr(dst_aid)),
+                    Some(dst_sz_v),
+                    Some(&Value::Arr(src_aid)),
+                    Some(src_sz_v),
+                ) = (
+                    args.first(),
+                    args.get(3),
+                    args.get(4),
+                    args.get(5),
+                    args.get(6),
+                )
+                else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(-20)))));
+                };
+                let zc = "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;".to_owned();
+                let src_pos = self.heap[zis_id]
+                    .fields
+                    .get(&(zc.clone(), "srcPos".into()))
+                    .map_or(0usize, |v| match v {
+                        Value::Wide(w) => *w as usize,
+                        _ => v.as_i32().max(0) as usize,
+                    });
+                let dst_pos = self.heap[zis_id]
+                    .fields
+                    .get(&(zc.clone(), "dstPos".into()))
+                    .map_or(0usize, |v| match v {
+                        Value::Wide(w) => *w as usize,
+                        _ => v.as_i32().max(0) as usize,
+                    });
+                let src_end = (src_sz_v.as_i32().max(0) as usize)
+                    .min(self.arrays[src_aid].items.len());
+                let dst_end = (dst_sz_v.as_i32().max(0) as usize)
+                    .min(self.arrays[dst_aid].items.len());
+                if src_pos > src_end || dst_pos > dst_end {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(-20)))));
+                }
+                let raw_src: Vec<u8> = self.arrays[src_aid].items[src_pos..src_end]
+                    .iter()
+                    .map(|v| v.as_i32() as u8)
+                    .collect();
+                let Ok((decoded, consumed)) = decode_zstd_raw_or_rle_frame(&raw_src) else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(-20)))));
+                };
+                if dst_pos + decoded.len() > dst_end {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(-20)))));
+                }
+                for (i, &b) in decoded.iter().enumerate() {
+                    self.arrays[dst_aid].items[dst_pos + i] = Value::Int(i32::from(b as i8));
+                }
+                if let Some(o) = self.heap.get_mut(zis_id) {
+                    o.fields.insert(
+                        (zc.clone(), "srcPos".into()),
+                        Value::Wide((src_pos + consumed) as u64),
+                    );
+                    o.fields.insert(
+                        (zc.clone(), "dstPos".into()),
+                        Value::Wide((dst_pos + decoded.len()) as u64),
+                    );
+                    o.fields
+                        .insert((zc, "frameFinished".into()), Value::Int(1));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Lcom/github/luben/zstd/Zstd;", "isError", "(J)Z")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
+                let err_flag = i32::from((arg_wide(args, 0) as i64) < 0);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(err_flag)))));
+            }
+            ("Lcom/github/luben/zstd/Zstd;", "errNoError", "()J")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            ("Lcom/github/luben/zstd/Zstd;", name, "()J")
+                if name.starts_with("err")
+                    && archive_has_entry(
+                        self.archive,
+                        b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so",
+                    ) =>
+            {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    (-20i64) as u64,
+                )))));
+            }
+            ("Lcom/github/luben/zstd/Zstd;", "getErrorCode", "(J)J")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(arg_wide(
+                    args, 0,
+                ))))));
+            }
+            (
+                "Lcom/github/luben/zstd/Zstd;",
+                "getErrorName",
+                "(J)Ljava/lang/String;",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "zstd error".into(),
+                )))));
+            }
+            (
+                "Lcom/github/luben/zstd/Zstd;",
+                "loadDictDecompress" | "loadDictCompress",
+                "(J[BI)I",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                // args: [stream_lo, stream_hi, dict_arr, dict_size]
+                let dict_sz = args.get(3).map_or(0, Value::as_i32);
+                let code = if dict_sz <= 0 { 0 } else { -20 };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(code)))));
+            }
+            (
+                "Lcom/github/luben/zstd/Zstd;",
+                "setRefMultipleDDicts",
+                "(JZ)I",
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/concurrent/CompletableFuture;", "<init>", "()V") => {
+                if let Some(&Value::Obj(fid)) = args.first()
+                    && let Some(o) = self.heap.get_mut(fid)
+                {
+                    let c = "Ljava/util/concurrent/CompletableFuture;".to_owned();
+                    o.fields.insert((c.clone(), "done".into()), Value::Int(0));
+                    o.fields.insert((c, "val".into()), Value::Null);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/CompletableFuture;",
+                "completedFuture",
+                "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;",
+            ) => {
+                let fid = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
+                let val = args.first().cloned().unwrap_or(Value::Null);
+                if let Some(o) = self.heap.get_mut(fid) {
+                    let c = "Ljava/util/concurrent/CompletableFuture;".to_owned();
+                    o.fields.insert((c.clone(), "done".into()), Value::Int(1));
+                    o.fields.insert((c, "val".into()), val);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Ljava/util/concurrent/CompletableFuture;",
+                "allOf",
+                "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;",
+            ) => {
+                let Some(&Value::Arr(aid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CompletableFuture.allOf(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Ljava/util/concurrent/CompletableFuture;".to_owned();
+                let all_done = self.arrays[aid].items.iter().all(|item| match item {
+                    Value::Obj(id) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| o.fields.get(&(c.clone(), "done".into())))
+                        .is_some_and(|v| v.as_i32() != 0),
+                    _ => false,
+                });
+                let fid = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
+                if let Some(o) = self.heap.get_mut(fid) {
+                    o.fields
+                        .insert((c.clone(), "done".into()), Value::Int(i32::from(all_done)));
+                    o.fields.insert((c, "val".into()), Value::Null);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Ljava/util/concurrent/CompletableFuture;"
+                | "Ljava/util/concurrent/CompletionStage;",
+                "complete"
+                | "completeExceptionally"
+                | "cancel"
+                | "isDone"
+                | "isCancelled"
+                | "isCompletedExceptionally"
+                | "get"
+                | "join"
+                | "thenAccept"
+                | "thenRun"
+                | "thenApply"
+                | "handle"
+                | "whenComplete"
+                | "exceptionally",
+                _,
+            ) => {
+                let Some(&Value::Obj(fid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CompletableFuture null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Ljava/util/concurrent/CompletableFuture;".to_owned();
+                let (done, val, exc_opt) = {
+                    let o = &self.heap[fid];
+                    let done = o
+                        .fields
+                        .get(&(c.clone(), "done".into()))
+                        .map_or(0, Value::as_i32);
+                    let val = o
+                        .fields
+                        .get(&(c.clone(), "val".into()))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let exc = o.fields.get(&(c.clone(), "exc".into())).cloned();
+                    (done, val, exc)
+                };
+                match sig.name.as_str() {
+                    "isDone" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            done != 0,
+                        ))))));
+                    }
+                    "isCancelled" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            done == 2,
+                        ))))));
+                    }
+                    "isCompletedExceptionally" => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            exc_opt.is_some() || done == 2,
+                        ))))));
+                    }
+                    "complete" => {
+                        if done != 0 {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        }
+                        let v = args.get(1).cloned().unwrap_or(Value::Null);
+                        if let Some(o) = self.heap.get_mut(fid) {
+                            o.fields.insert((c.clone(), "done".into()), Value::Int(1));
+                            o.fields.insert((c, "val".into()), v);
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    "completeExceptionally" => {
+                        if args.get(1).is_none_or(Value::is_null_ref) {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "completeExceptionally(null)",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if done != 0 {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        }
+                        let ex = args[1].clone();
+                        if let Some(o) = self.heap.get_mut(fid) {
+                            o.fields.insert((c.clone(), "done".into()), Value::Int(1));
+                            o.fields.insert((c, "exc".into()), ex);
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    "cancel" => {
+                        if done != 0 {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                        }
+                        if let Some(o) = self.heap.get_mut(fid) {
+                            o.fields.insert((c, "done".into()), Value::Int(2));
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    "get" | "join" => {
+                        return Ok(Some(CallOutcome::Returned(Some(val))));
+                    }
+                    "thenAccept" => {
+                        if done == 1
+                            && exc_opt.is_none()
+                            && let Some(Value::Obj(cb_id)) = args.get(1)
+                        {
+                            let cb_sig = MethodSig {
+                                class: "Ljava/util/function/Consumer;".into(),
+                                name: "accept".into(),
+                                proto: "(Ljava/lang/Object;)V".into(),
+                            };
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x72,
+                                &cb_sig,
+                                &[Value::Obj(*cb_id), val],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(_) => {}
+                                other => return Ok(Some(other)),
+                            }
+                        }
+                        let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
+                        if let Some(o) = self.heap.get_mut(next_id) {
+                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields.insert((c, "val".into()), Value::Null);
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
+                    }
+                    "thenRun" => {
+                        if done == 1
+                            && exc_opt.is_none()
+                            && let Some(Value::Obj(cb_id)) = args.get(1)
+                        {
+                            let cb_sig = MethodSig {
+                                class: "Ljava/lang/Runnable;".into(),
+                                name: "run".into(),
+                                proto: "()V".into(),
+                            };
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x72,
+                                &cb_sig,
+                                &[Value::Obj(*cb_id)],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(_) => {}
+                                other => return Ok(Some(other)),
+                            }
+                        }
+                        let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
+                        if let Some(o) = self.heap.get_mut(next_id) {
+                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields.insert((c, "val".into()), Value::Null);
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
+                    }
+                    _ => {
+                        let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
+                        if let Some(o) = self.heap.get_mut(next_id) {
+                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields.insert((c, "val".into()), val);
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
+                    }
+                }
             }
             ("Ljava/io/RandomAccessFile;", "<init>", _) => {
                 let exc = self.alloc_exception(
@@ -24934,6 +27305,51 @@ impl<'a> Vm<'a> {
                 let id = self.alloc("Ljava/util/UUID;")?;
                 let hi = 0x550e_8400_e29b_41d4u64 ^ self.steps;
                 let lo = 0xa716_4466_5544_0000u64.wrapping_add(id as u64);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    let c = "Ljava/util/UUID;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "msb".into()), Value::Wide(hi));
+                    obj.fields.insert((c, "lsb".into()), Value::Wide(lo));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Ljava/util/UUID;",
+                "fromString",
+                "(Ljava/lang/String;)Ljava/util/UUID;",
+            ) => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "UUID.fromString(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let parts: Vec<&str> = s.split('-').collect();
+                if parts.len() != 5 {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IllegalArgumentException;",
+                        "Invalid UUID string",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let parse_hex = |p: &str| u64::from_str_radix(p, 16).ok();
+                let (Some(p0), Some(p1), Some(p2), Some(p3), Some(p4)) = (
+                    parse_hex(parts[0]),
+                    parse_hex(parts[1]),
+                    parse_hex(parts[2]),
+                    parse_hex(parts[3]),
+                    parse_hex(parts[4]),
+                ) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IllegalArgumentException;",
+                        "Invalid UUID hex",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let hi = (p0 << 32) | ((p1 & 0xffff) << 16) | (p2 & 0xffff);
+                let lo = ((p3 & 0xffff) << 48) | (p4 & 0xffff_ffff_ffff);
+                let id = self.alloc("Ljava/util/UUID;")?;
                 if let Some(obj) = self.heap.get_mut(id) {
                     let c = "Ljava/util/UUID;".to_owned();
                     obj.fields
@@ -28308,6 +30724,27 @@ impl<'a> Vm<'a> {
             )? {
                 return Ok(result);
             }
+            if target_class.starts_with("Lcom/roblox/")
+                && archive_has_entry(self.archive, b"lib/arm64-v8a/libroblox.so")
+            {
+                let short_cls = class_simple_name(&target_class);
+                self.record_call(format!(
+                    "hook {short_cls}.{}{} [native-stub]",
+                    sig.name, sig.proto
+                ));
+                let ret = if sig.proto.ends_with(")V") {
+                    None
+                } else if sig.proto.ends_with(")Z") || sig.proto.ends_with(")I") {
+                    Some(Value::Int(0))
+                } else if sig.proto.ends_with(")J") {
+                    Some(Value::Wide(0))
+                } else if sig.proto.ends_with(")Ljava/lang/String;") {
+                    Some(Value::Str(String::new()))
+                } else {
+                    Some(Value::Null)
+                };
+                return Ok(CallOutcome::Returned(ret));
+            }
             self.stop_at(
                 caller_class,
                 caller_method,
@@ -29678,6 +32115,32 @@ impl<'a> Vm<'a> {
                             ("Ljava/lang/Float;", "TYPE") => Value::Class("F".into()),
                             ("Ljava/lang/Double;", "TYPE") => Value::Class("D".into()),
                             ("Ljava/lang/Void;", "TYPE") => Value::Class("V".into()),
+                            ("Ljava/time/Duration;", "ZERO") => {
+                                let did = self.alloc("Ljava/time/Duration;")?;
+                                if let Some(o) = self.heap.get_mut(did) {
+                                    let c = "Ljava/time/Duration;".to_owned();
+                                    o.fields.insert((c.clone(), "seconds".into()), Value::Wide(0));
+                                    o.fields.insert((c, "nanos".into()), Value::Int(0));
+                                }
+                                Value::Obj(did)
+                            }
+                            ("Ljava/time/Instant;", "EPOCH") => {
+                                let iid = self.alloc("Ljava/time/Instant;")?;
+                                if let Some(o) = self.heap.get_mut(iid) {
+                                    o.fields.insert(
+                                        ("Ljava/time/Instant;".into(), "ms".into()),
+                                        Value::Wide(0),
+                                    );
+                                }
+                                Value::Obj(iid)
+                            }
+                            ("Ljava/nio/ByteOrder;", "BIG_ENDIAN" | "LITTLE_ENDIAN") => {
+                                let bid = self.alloc("Ljava/nio/ByteOrder;")?;
+                                if let Some(o) = self.heap.get_mut(bid) {
+                                    o.text = Some(sig.name.clone());
+                                }
+                                Value::Obj(bid)
+                            }
                             ("Ljava/nio/charset/StandardCharsets;", name) => {
                                 let cid = self.alloc("Ljava/nio/charset/Charset;")?;
                                 if let Some(obj) = self.heap.get_mut(cid) {
@@ -29825,6 +32288,17 @@ impl<'a> Vm<'a> {
                     }
                     match self.invoke(class, &label, pc, op, &sig, &args, depth)? {
                         CallOutcome::Returned(res) => {
+                            if sig.class == "Ljava/lang/String;"
+                                && sig.name == "<init>"
+                                && let Some(Value::Obj(oid)) = args.first()
+                                && let Some(s) = self.heap.get(*oid).and_then(|o| o.text.clone())
+                            {
+                                for slot in &mut regs {
+                                    if matches!(*slot, Value::Obj(id) if id == *oid) {
+                                        *slot = Value::Str(s.clone());
+                                    }
+                                }
+                            }
                             last_result = res;
                             pc += 3;
                         }
@@ -29858,6 +32332,17 @@ impl<'a> Vm<'a> {
                     let args = slice.to_vec();
                     match self.invoke(class, &label, pc, op, &sig, &args, depth)? {
                         CallOutcome::Returned(res) => {
+                            if sig.class == "Ljava/lang/String;"
+                                && sig.name == "<init>"
+                                && let Some(Value::Obj(oid)) = args.first()
+                                && let Some(s) = self.heap.get(*oid).and_then(|o| o.text.clone())
+                            {
+                                for slot in &mut regs {
+                                    if matches!(*slot, Value::Obj(id) if id == *oid) {
+                                        *slot = Value::Str(s.clone());
+                                    }
+                                }
+                            }
                             last_result = res;
                             pc += 3;
                         }
@@ -30208,6 +32693,1457 @@ impl<'a> Vm<'a> {
         self.stop_at(class, &label, pc, "fell off end of method bytecode");
         Ok(CallOutcome::Stopped)
     }
+
+    fn snapshot_calls(&self) -> Vec<String> {
+        let mut out = self.calls_head.clone();
+        if self.calls_omitted > 0 {
+            out.push(format!("... ({} calls omitted) ...", self.calls_omitted));
+        }
+        out.extend(self.calls_tail.iter().cloned());
+        out
+    }
+
+    fn build_report(
+        &self,
+        launcher: &str,
+        dex_units: usize,
+        launcher_unit: u32,
+        super_chain: &[String],
+    ) -> ProbeReport {
+        let mut id_names = HashMap::new();
+        if let (Some(tree), Some(Ok(v))) = (self.ui_tree.as_ref(), self.validated_arsc()) {
+            fn collect_id_names(
+                node: &axml_layout::InflatedNode,
+                v: &arsc_label::ValidatedArsc<'_>,
+                out: &mut HashMap<u32, String>,
+            ) {
+                if let Some(id) = node.id
+                    && out.len() < 512
+                    && !out.contains_key(&id)
+                    && let Some(name) = v.resolve_entry_name(id)
+                {
+                    out.insert(id, name);
+                }
+                for child in &node.children {
+                    collect_id_names(child, v, out);
+                }
+            }
+            collect_id_names(tree, &v, &mut id_names);
+        }
+        ProbeReport {
+            package: self.package.clone(),
+            launcher: launcher.to_owned(),
+            dex_units,
+            launcher_unit,
+            super_chain: super_chain.to_vec(),
+            executed_steps: self.steps,
+            calls: self.snapshot_calls(),
+            ui_text: self.ui_text.clone(),
+            ui_tree: self.ui_tree.clone(),
+            id_names,
+            layout_id: self.layout_id,
+            stop: self.stop.clone(),
+        }
+    }
+
+    fn prepare_interactive_turn(&mut self, step_fuel: u64) {
+        let grant = step_fuel.clamp(1, MAX_FUEL);
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.reason.contains("instruction budget"))
+        {
+            self.stop = None;
+        }
+        self.fuel = self.steps.saturating_add(grant);
+    }
+
+    fn pump_ui_runnables(&mut self) -> Result<(), ProbeError> {
+        let rsig = MethodSig {
+            class: "Ljava/lang/Runnable;".into(),
+            name: "run".into(),
+            proto: "()V".into(),
+        };
+        for _ in 0..32 {
+            if self.stop.is_some() || self.pending_runnables.is_empty() {
+                break;
+            }
+            let r = self.pending_runnables.remove(0);
+            match self.invoke("<ui-loop>", "pump", 0, 0x72, &rsig, &[r], 0)? {
+                CallOutcome::Returned(_) => {}
+                CallOutcome::Thrown(exc) => {
+                    let desc = self
+                        .value_class_desc(&exc)
+                        .unwrap_or_else(|| "exception".into());
+                    self.stop_at(
+                        "<ui-loop>",
+                        "Runnable.run()V",
+                        0,
+                        format!("unhandled exception {desc}"),
+                    );
+                    break;
+                }
+                CallOutcome::Stopped => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn find_first_editable_view(&self) -> Option<usize> {
+        let root = self.content_root_obj?;
+        let mut stack = vec![root];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) {
+                continue;
+            }
+            if let Some(obj) = self.heap.get(oid)
+                && obj.visibility != axml_layout::VISIBILITY_GONE
+            {
+                let short = obj
+                    .view_tag
+                    .as_deref()
+                    .unwrap_or(&obj.class)
+                    .rsplit(['.', '/'])
+                    .next()
+                    .unwrap_or("");
+                if short.contains("EditText")
+                    || short.contains("UrlBar")
+                    || self.is_assignable_to(&obj.class, "Landroid/widget/EditText;")
+                {
+                    return Some(oid);
+                }
+                if let Some(cids) = self.view_children.get(&oid) {
+                    for &cid in cids.iter().rev() {
+                        stack.push(cid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn dispatch_live_click(
+        &mut self,
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        step_fuel: u64,
+    ) -> Result<bool, ProbeError> {
+        let start_oid = view_obj
+            .filter(|&id| id < self.heap.len())
+            .or_else(|| res_id.and_then(|rid| self.id_map.get(&rid).copied()));
+        let Some(mut cur_oid) = start_oid else {
+            return Ok(false);
+        };
+        let mut chosen = None;
+        for _ in 0..8 {
+            let Some(obj) = self.heap.get(cur_oid) else {
+                break;
+            };
+            let cls = obj.class.clone();
+            let listener = obj.listener;
+            let parent = obj
+                .fields
+                .get(&("Landroid/view/View;".to_owned(), "parent".into()))
+                .and_then(|v| match v {
+                    Value::Obj(pid) => Some(*pid),
+                    _ => None,
+                });
+            if let Some(lid) = listener {
+                chosen = Some((cur_oid, Some(lid), cls));
+                break;
+            }
+            if self.resolve_virtual(&cls, "performClick", "()Z")?.is_some() {
+                chosen = Some((cur_oid, None, cls));
+                break;
+            }
+            if let Some(pid) = parent
+                && pid != cur_oid
+            {
+                cur_oid = pid;
+            } else {
+                break;
+            }
+        }
+        let Some((target_oid, listener_opt, target_cls)) = chosen else {
+            return Ok(false);
+        };
+        self.prepare_interactive_turn(step_fuel);
+        self.record_call(format!("ui dispatchClick(obj#{target_oid})"));
+        let outcome = if let Some(lid) = listener_opt {
+            let osig = MethodSig {
+                class: "Landroid/view/View$OnClickListener;".into(),
+                name: "onClick".into(),
+                proto: "(Landroid/view/View;)V".into(),
+            };
+            self.invoke(
+                "<ui-event>",
+                "dispatchClick",
+                0,
+                0x72,
+                &osig,
+                &[Value::Obj(lid), Value::Obj(target_oid)],
+                0,
+            )?
+        } else {
+            let psig = MethodSig {
+                class: target_cls.clone(),
+                name: "performClick".into(),
+                proto: "()Z".into(),
+            };
+            self.invoke(
+                "<ui-event>",
+                "dispatchClick",
+                0,
+                0x6e,
+                &psig,
+                &[Value::Obj(target_oid)],
+                0,
+            )?
+        };
+        if let CallOutcome::Thrown(exc) = outcome {
+            let desc = self
+                .value_class_desc(&exc)
+                .unwrap_or_else(|| "exception".into());
+            self.stop_at(
+                &target_cls,
+                "onClick(Landroid/view/View;)V",
+                0,
+                format!("unhandled exception {desc}"),
+            );
+        }
+        self.pump_ui_runnables()?;
+        self.refresh_ui_tree();
+        Ok(true)
+    }
+
+    fn dispatch_live_text(
+        &mut self,
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        text: String,
+        submit: bool,
+        step_fuel: u64,
+    ) -> Result<bool, ProbeError> {
+        let target = view_obj
+            .filter(|&id| id < self.heap.len())
+            .or_else(|| res_id.and_then(|rid| self.id_map.get(&rid).copied()))
+            .or_else(|| self.find_first_editable_view());
+        let Some(oid) = target else {
+            return Ok(false);
+        };
+        let (old_text, watchers, editor_listener, cls) = {
+            let Some(obj) = self.heap.get_mut(oid) else {
+                return Ok(false);
+            };
+            let prev = obj.text.clone().unwrap_or_default();
+            obj.text = Some(text.clone());
+            (
+                prev,
+                obj.text_watchers.clone(),
+                obj.editor_action_listener,
+                obj.class.clone(),
+            )
+        };
+        self.prepare_interactive_turn(step_fuel);
+        self.record_call(format!(
+            "ui inputText(obj#{oid}, {text:?}, submit={submit})"
+        ));
+        let old_len = old_text.encode_utf16().count() as i32;
+        let new_len = text.encode_utf16().count() as i32;
+        for wid in watchers {
+            if self.stop.is_some() {
+                break;
+            }
+            for (mname, s_arg, a2, a3) in [
+                ("beforeTextChanged", old_text.clone(), old_len, new_len),
+                ("onTextChanged", text.clone(), old_len, new_len),
+            ] {
+                let sig = MethodSig {
+                    class: "Landroid/text/TextWatcher;".into(),
+                    name: mname.into(),
+                    proto: "(Ljava/lang/CharSequence;III)V".into(),
+                };
+                if let CallOutcome::Thrown(exc) = self.invoke(
+                    "<ui-event>",
+                    "dispatchText",
+                    0,
+                    0x72,
+                    &sig,
+                    &[
+                        Value::Obj(wid),
+                        Value::Str(s_arg),
+                        Value::Int(0),
+                        Value::Int(a2),
+                        Value::Int(a3),
+                    ],
+                    0,
+                )? {
+                    let desc = self
+                        .value_class_desc(&exc)
+                        .unwrap_or_else(|| "exception".into());
+                    self.stop_at(
+                        &cls,
+                        mname,
+                        0,
+                        format!("unhandled exception {desc}"),
+                    );
+                    break;
+                }
+            }
+            if self.stop.is_none() {
+                let ed_id = self.alloc("Landroid/text/SpannableStringBuilder;")?;
+                if let Some(eobj) = self.heap.get_mut(ed_id) {
+                    eobj.text = Some(text.clone());
+                }
+                let asig = MethodSig {
+                    class: "Landroid/text/TextWatcher;".into(),
+                    name: "afterTextChanged".into(),
+                    proto: "(Landroid/text/Editable;)V".into(),
+                };
+                if let CallOutcome::Thrown(exc) = self.invoke(
+                    "<ui-event>",
+                    "dispatchText",
+                    0,
+                    0x72,
+                    &asig,
+                    &[Value::Obj(wid), Value::Obj(ed_id)],
+                    0,
+                )? {
+                    let desc = self
+                        .value_class_desc(&exc)
+                        .unwrap_or_else(|| "exception".into());
+                    self.stop_at(
+                        &cls,
+                        "afterTextChanged",
+                        0,
+                        format!("unhandled exception {desc}"),
+                    );
+                }
+            }
+        }
+        if submit
+            && self.stop.is_none()
+            && let Some(elid) = editor_listener
+        {
+            let esig = MethodSig {
+                class: "Landroid/widget/TextView$OnEditorActionListener;".into(),
+                name: "onEditorAction".into(),
+                proto: "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z".into(),
+            };
+            if let CallOutcome::Thrown(exc) = self.invoke(
+                "<ui-event>",
+                "dispatchEditorAction",
+                0,
+                0x72,
+                &esig,
+                &[
+                    Value::Obj(elid),
+                    Value::Obj(oid),
+                    Value::Int(6),
+                    Value::Null,
+                ],
+                0,
+            )? {
+                let desc = self
+                    .value_class_desc(&exc)
+                    .unwrap_or_else(|| "exception".into());
+                self.stop_at(
+                    &cls,
+                    "onEditorAction",
+                    0,
+                    format!("unhandled exception {desc}"),
+                );
+            }
+        }
+        self.pump_ui_runnables()?;
+        self.refresh_ui_tree();
+        Ok(true)
+    }
+}
+
+enum SessionCmd {
+    ClickView {
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        step_fuel: u64,
+        reply: std::sync::mpsc::SyncSender<Result<(bool, ProbeReport), ProbeError>>,
+    },
+    InputText {
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        text: String,
+        submit: bool,
+        step_fuel: u64,
+        reply: std::sync::mpsc::SyncSender<Result<(bool, ProbeReport), ProbeError>>,
+    },
+}
+
+/// Live interactive Dalvik `Vm` UI session that retains the initialized `Application`
+/// and `Activity` across `onCreate -> onStart -> onResume` and dispatches live widget
+/// clicks and keyboard text input directly into the guest `Vm`.
+pub struct ProbeSession {
+    cmd_tx: Option<std::sync::mpsc::SyncSender<SessionCmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    report: ProbeReport,
+}
+
+impl ProbeSession {
+    pub fn boot(archive: Vec<u8>, fuel: u64) -> Result<Self, ProbeError> {
+        let (init_tx, init_rx) =
+            std::sync::mpsc::sync_channel::<Result<ProbeReport, ProbeError>>(1);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<SessionCmd>(1);
+        let worker = std::thread::Builder::new()
+            .name("a64-apk-ui-session".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let boot_res = (|| -> Result<(), ProbeError> {
+                    if fuel == 0 || fuel > MAX_FUEL {
+                        return err("fuel must be between 1 and 1000000");
+                    }
+                    let set = DexSet::load(&archive)
+                        .map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
+                    let mut images = Vec::with_capacity(set.units().len());
+                    for unit in set.units() {
+                        images.push(DexImage::parse(unit.ordinal, unit.bytes.as_ref())?);
+                    }
+                    let resources = apk::read_optional_resource_table(&archive)
+                        .map_err(|e| ProbeError(format!("resources.arsc: {e}")))?;
+                    let (mut vm, launcher, launcher_unit, super_chain) = boot_vm_lifecycle(
+                        &archive,
+                        &images,
+                        resources,
+                        fuel,
+                        ProbeConfig::default(),
+                    )?;
+                    let initial =
+                        vm.build_report(&launcher, images.len(), launcher_unit, &super_chain);
+                    if init_tx.send(Ok(initial)).is_err() {
+                        return Ok(());
+                    }
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            SessionCmd::ClickView {
+                                view_obj,
+                                res_id,
+                                step_fuel,
+                                reply,
+                            } => {
+                                let res = vm.dispatch_live_click(view_obj, res_id, step_fuel).map(
+                                    |handled| {
+                                        (
+                                            handled,
+                                            vm.build_report(
+                                                &launcher,
+                                                images.len(),
+                                                launcher_unit,
+                                                &super_chain,
+                                            ),
+                                        )
+                                    },
+                                );
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::InputText {
+                                view_obj,
+                                res_id,
+                                text,
+                                submit,
+                                step_fuel,
+                                reply,
+                            } => {
+                                let res = vm
+                                    .dispatch_live_text(view_obj, res_id, text, submit, step_fuel)
+                                    .map(|handled| {
+                                        (
+                                            handled,
+                                            vm.build_report(
+                                                &launcher,
+                                                images.len(),
+                                                launcher_unit,
+                                                &super_chain,
+                                            ),
+                                        )
+                                    });
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = boot_res {
+                    let _ = init_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| ProbeError(format!("session worker spawn: {e}")))?;
+        let report = init_rx
+            .recv()
+            .map_err(|_| ProbeError("session worker panicked during boot".into()))??;
+        Ok(Self {
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+            report,
+        })
+    }
+
+    pub fn report(&self) -> &ProbeReport {
+        &self.report
+    }
+
+    pub fn click_view(
+        &mut self,
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        step_fuel: u64,
+    ) -> Result<bool, ProbeError> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| ProbeError("session closed".into()))?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(SessionCmd::ClickView {
+            view_obj,
+            res_id,
+            step_fuel,
+            reply: reply_tx,
+        })
+        .map_err(|_| ProbeError("session worker terminated".into()))?;
+        let (handled, updated) = reply_rx
+            .recv()
+            .map_err(|_| ProbeError("session worker panicked during click".into()))??;
+        self.report = updated;
+        Ok(handled)
+    }
+
+    pub fn input_text(
+        &mut self,
+        view_obj: Option<usize>,
+        res_id: Option<u32>,
+        text: impl Into<String>,
+        submit: bool,
+        step_fuel: u64,
+    ) -> Result<bool, ProbeError> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| ProbeError("session closed".into()))?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(SessionCmd::InputText {
+            view_obj,
+            res_id,
+            text: text.into(),
+            submit,
+            step_fuel,
+            reply: reply_tx,
+        })
+        .map_err(|_| ProbeError("session worker terminated".into()))?;
+        let (handled, updated) = reply_rx
+            .recv()
+            .map_err(|_| ProbeError("session worker panicked during text input".into()))??;
+        self.report = updated;
+        Ok(handled)
+    }
+}
+
+impl Drop for ProbeSession {
+    fn drop(&mut self) {
+        self.cmd_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiHitTarget {
+    pub view_obj: Option<usize>,
+    pub res_id: Option<u32>,
+    pub raw_text: String,
+    pub editable: bool,
+    pub is_leaf: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeUiScene {
+    pub boxes: Vec<crate::guest_gles_bridge::UiBox>,
+    pub targets: Vec<UiHitTarget>,
+    pub spinner: (i32, i32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiStepOutcome {
+    pub scene_changed: bool,
+    pub vm_dispatched: bool,
+    pub exit_requested: bool,
+}
+
+fn truncate_ui_ascii(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        out.push(if ch.is_ascii() && !ch.is_ascii_control() {
+            ch
+        } else {
+            ' '
+        });
+    }
+    out
+}
+
+fn is_ui_stub_node(c: &axml_layout::InflatedNode) -> bool {
+    let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+    c.children.is_empty()
+        && (st.ends_with("ViewStub")
+            || st.ends_with("ViewStubCompat")
+            || st.ends_with("AsyncViewStub")
+            || st == "Barrier"
+            || st == "Guideline"
+            || st == "Space")
+}
+
+fn is_ui_zero_scrim(c: &axml_layout::InflatedNode) -> bool {
+    let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+    let tiny_dim = |d: &str| {
+        d.starts_with("0.0")
+            || d == "0px"
+            || d == "0dp"
+            || d == "0dip"
+            || d == "1px"
+            || d == "1dp"
+            || d == "1.0px"
+            || d == "1.0dp"
+    };
+    c.children.is_empty()
+        && c.text.as_deref().is_none_or(str::is_empty)
+        && (st == "View" || st == "Space" || st.ends_with("HairlineView"))
+        && (c.layout_height.as_deref().is_some_and(tiny_dim)
+            || c.layout_width.as_deref().is_some_and(tiny_dim)
+            || st.ends_with("HairlineView"))
+}
+
+fn is_visual_leaf_tag(short_tag: &str) -> bool {
+    short_tag.contains("Button")
+        || short_tag.contains("EditText")
+        || short_tag.contains("UrlBar")
+        || short_tag.contains("TextView")
+        || short_tag.contains("ProgressBar")
+        || short_tag.contains("AnimatingView")
+        || short_tag.contains("ImageView")
+        || short_tag == "CompositorViewHolder"
+        || short_tag == "SurfaceView"
+        || short_tag == "TextureView"
+        || short_tag.contains("WebView")
+}
+
+fn node_has_renderable_ui(c: &axml_layout::InflatedNode) -> bool {
+    if c.visibility != axml_layout::VISIBILITY_VISIBLE
+        || is_ui_stub_node(c)
+        || is_ui_zero_scrim(c)
+    {
+        return false;
+    }
+    let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+    if is_visual_leaf_tag(st)
+        || c.text.as_deref().is_some_and(|t| !t.is_empty())
+        || c.hint.as_deref().is_some_and(|h| !h.is_empty())
+    {
+        return true;
+    }
+    c.children.iter().any(node_has_renderable_ui)
+}
+
+fn count_horizontal_slots(c: &axml_layout::InflatedNode) -> i32 {
+    let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+    let is_horiz_group = (st.contains("LinearLayout")
+        && c.orientation
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("horizontal")))
+        || st.contains("Toolbar");
+    if !is_horiz_group {
+        return 1;
+    }
+    let n = c
+        .children
+        .iter()
+        .filter(|gc| node_has_renderable_ui(gc))
+        .count() as i32;
+    n.clamp(1, 3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inflated_ui_boxes(
+    node: &axml_layout::InflatedNode,
+    id_names: &HashMap<u32, String>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    depth: usize,
+    boxes: &mut Vec<crate::guest_gles_bridge::UiBox>,
+    targets: &mut Vec<UiHitTarget>,
+    spinner_anchor: &mut Option<(i32, i32, f32)>,
+) {
+    use crate::guest_gles_bridge::UiBox;
+    if node.visibility != axml_layout::VISIBILITY_VISIBLE
+        || boxes.len() >= 64
+        || depth > 14
+        || w < 8
+        || h < 10
+    {
+        return;
+    }
+    let short_tag = node.tag.rsplit('.').next().unwrap_or(&node.tag);
+    let is_button = short_tag.contains("Button");
+    let is_input = short_tag.contains("EditText") || short_tag.contains("UrlBar");
+    let is_text = short_tag.contains("TextView") || is_input;
+    let is_progress =
+        short_tag.contains("ProgressBar") || short_tag.contains("AnimatingView");
+    let is_image = short_tag.contains("ImageView");
+    let is_surface = short_tag == "CompositorViewHolder"
+        || short_tag == "SurfaceView"
+        || short_tag == "TextureView"
+        || short_tag.contains("WebView");
+    let is_linear = short_tag.contains("LinearLayout");
+    let is_frame_or_rel = short_tag.contains("FrameLayout")
+        || short_tag.contains("RelativeLayout")
+        || short_tag.contains("ConstraintLayout")
+        || short_tag.contains("CoordinatorLayout");
+
+    let has_renderable_child = node.children.iter().any(|c| node_has_renderable_ui(c));
+    let visible_children: Vec<&axml_layout::InflatedNode> = if has_renderable_child {
+        node.children
+            .iter()
+            .filter(|c| node_has_renderable_ui(c))
+            .take(10)
+            .collect()
+    } else if depth == 0 {
+        node.children
+            .iter()
+            .filter(|c| {
+                c.visibility == axml_layout::VISIBILITY_VISIBLE
+                    && !is_ui_stub_node(c)
+                    && !is_ui_zero_scrim(c)
+            })
+            .take(8)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let has_own_text = node.text.as_deref().is_some_and(|t| !t.is_empty())
+        || node.hint.as_deref().is_some_and(|t| !t.is_empty());
+    let is_leaf_widget =
+        is_button || is_text || is_progress || is_image || is_surface || has_own_text;
+    if !is_leaf_widget && visible_children.len() == 1 {
+        let only = visible_children[0];
+        let child_meaningful =
+            !only.children.is_empty() || only.id.is_some() || node.id.is_none() || depth >= 1;
+        if child_meaningful {
+            push_inflated_ui_boxes(
+                only,
+                id_names,
+                x,
+                y,
+                w,
+                h,
+                depth + 1,
+                boxes,
+                targets,
+                spinner_anchor,
+            );
+            return;
+        }
+    }
+
+    let (bg_rgba, border_rgba) = if is_button {
+        ([34, 132, 74, 255], [160, 255, 190, 255])
+    } else if is_input {
+        ([28, 52, 86, 255], [136, 214, 255, 255])
+    } else if is_text {
+        ([34, 62, 108, 255], [110, 195, 255, 255])
+    } else if is_progress {
+        ([24, 42, 68, 255], [96, 210, 255, 255])
+    } else if is_image {
+        ([26, 54, 64, 255], [92, 200, 196, 255])
+    } else if is_surface {
+        ([20, 32, 52, 255], [84, 140, 204, 255])
+    } else if is_frame_or_rel {
+        ([18, 26, 44, 255], [64, 96, 142, 255])
+    } else {
+        ([24, 34, 54, 255], [70, 108, 156, 255])
+    };
+
+    let pad = if h < 34 { 2 } else { 4 };
+    let inner_x = x + pad;
+    let inner_y = y + pad;
+    let inner_w = w - pad * 2;
+    let inner_h = h - pad * 2;
+    let will_render_children =
+        !visible_children.is_empty() && h >= 22 && inner_w >= 8 && inner_h >= 10;
+
+    let max_label_chars = ((w - 8).max(6) / 6) as usize;
+    let label = if will_render_children {
+        String::new()
+    } else if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty()) {
+        truncate_ui_ascii(text, max_label_chars)
+    } else if let Some(hint) = node.hint.as_deref().filter(|t| !t.is_empty()) {
+        truncate_ui_ascii(hint, max_label_chars)
+    } else if is_progress && w.min(h) >= 18 {
+        if spinner_anchor.is_none() {
+            let r = ((w.min(h) as f32) * 0.28).clamp(5.0, 22.0);
+            *spinner_anchor = Some((x + w / 2, y + h / 2, r));
+        }
+        String::new()
+    } else if let Some(id) = node.id {
+        if let Some(name) = id_names.get(&id) {
+            truncate_ui_ascii(name, max_label_chars)
+        } else {
+            truncate_ui_ascii(&format!("{short_tag} {id:#x}"), max_label_chars)
+        }
+    } else {
+        truncate_ui_ascii(short_tag, max_label_chars)
+    };
+    let text_rgba = if is_input
+        && node.text.as_deref().is_none_or(str::is_empty)
+        && node.hint.is_some()
+    {
+        [170, 206, 240, 255]
+    } else {
+        [240, 246, 255, 255]
+    };
+    boxes.push(UiBox {
+        x,
+        y,
+        w,
+        h,
+        bg_rgba,
+        border_rgba,
+        label,
+        text_rgba,
+    });
+    targets.push(UiHitTarget {
+        view_obj: node.view_obj,
+        res_id: node.id,
+        raw_text: node.text.clone().unwrap_or_default(),
+        editable: is_input,
+        is_leaf: !will_render_children,
+    });
+    if !will_render_children {
+        return;
+    }
+
+    let horizontal = (is_linear
+        && node
+            .orientation
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("horizontal")))
+        || short_tag.contains("Toolbar")
+        || short_tag.contains("LocationBar")
+        || short_tag.contains("LoadingBar");
+    let child_count = visible_children.len() as i32;
+    if horizontal {
+        let is_flex = |c: &axml_layout::InflatedNode| {
+            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            st.contains("LocationBar")
+                || st.contains("UrlBar")
+                || st.contains("EditText")
+                || c.layout_width.as_deref() == Some("match_parent")
+                || (c.layout_width.as_deref() == Some("0dp") && (st.contains("Text") || !c.children.is_empty()))
+        };
+        let flex_count = visible_children.iter().filter(|c| is_flex(c)).count() as i32;
+        let fixed_slots: i32 = visible_children
+            .iter()
+            .filter(|c| !is_flex(c))
+            .map(|c| count_horizontal_slots(c))
+            .sum();
+        let gap = 4;
+        let total_gaps = gap * (child_count - 1).max(0);
+        let avail_w = (inner_w - total_gaps).max(8);
+        let unit_compact_w =
+            (avail_w / (fixed_slots + flex_count * 3).max(1)).clamp(24, 68);
+        let use_flex = flex_count > 0
+            && avail_w > fixed_slots * unit_compact_w + flex_count * 32;
+        let flex_w = if use_flex {
+            (avail_w - fixed_slots * unit_compact_w) / flex_count
+        } else {
+            avail_w / child_count.max(1)
+        };
+        let mut cur_x = inner_x;
+        for (idx, child) in visible_children.iter().enumerate() {
+            let rem = inner_x + inner_w - cur_x;
+            if rem < 8 {
+                break;
+            }
+            let target_w = if idx + 1 == visible_children.len() {
+                rem
+            } else if is_flex(child) {
+                flex_w
+            } else if use_flex {
+                unit_compact_w * count_horizontal_slots(child)
+            } else {
+                avail_w / child_count.max(1)
+            };
+            let cw = target_w.min(rem);
+            push_inflated_ui_boxes(
+                child,
+                id_names,
+                cur_x,
+                inner_y,
+                cw,
+                inner_h,
+                depth + 1,
+                boxes,
+                targets,
+                spinner_anchor,
+            );
+            cur_x += cw + gap;
+        }
+    } else {
+        let is_thin_strip = |c: &axml_layout::InflatedNode| {
+            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            st.contains("ProgressBar") || st.contains("AnimatingView") || st.contains("Hairline")
+        };
+        let is_compact_bar = |c: &axml_layout::InflatedNode| {
+            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            is_thin_strip(c)
+                || st.contains("Toolbar")
+                || st.contains("ControlContainer")
+                || st.contains("LoadingBar")
+                || st.contains("TabStrip")
+                || c.layout_height.as_deref() == Some("wrap_content")
+        };
+        let mut ordered = visible_children;
+        if (short_tag.contains("CoordinatorLayout") || short_tag.contains("EdgeToEdge"))
+            && ordered.len() >= 2
+        {
+            ordered.sort_by_key(|c| {
+                let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+                if st.contains("ControlContainer") || (st.contains("Toolbar") && !is_thin_strip(c))
+                {
+                    0
+                } else if is_thin_strip(c)
+                    || c.id
+                        .and_then(|id| id_names.get(&id))
+                        .is_some_and(|n| n.contains("progress"))
+                {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        let strip_h = 14i32;
+        let bar_h = (inner_h / 5).clamp(32, 54);
+        let mut compact_px = 0i32;
+        let mut expand_count = 0i32;
+        for c in &ordered {
+            let is_prog_container = is_thin_strip(c)
+                || c.id
+                    .and_then(|id| id_names.get(&id))
+                    .is_some_and(|n| n.contains("progress_bar"));
+            if is_prog_container {
+                compact_px += strip_h;
+            } else if is_compact_bar(c) {
+                compact_px += bar_h;
+            } else {
+                expand_count += 1;
+            }
+        }
+        let gap = 4;
+        let total_gaps = gap * (child_count - 1).max(0);
+        let avail_h = (inner_h - total_gaps).max(10);
+        let use_weighted =
+            compact_px > 0 && expand_count > 0 && avail_h > compact_px + expand_count * 28;
+        let expand_h = if use_weighted {
+            (avail_h - compact_px) / expand_count
+        } else {
+            avail_h / child_count.max(1)
+        };
+        let mut cur_y = inner_y;
+        for (idx, child) in ordered.iter().enumerate() {
+            let rem = inner_y + inner_h - cur_y;
+            if rem < 10 {
+                break;
+            }
+            let is_prog_container = is_thin_strip(child)
+                || child
+                    .id
+                    .and_then(|id| id_names.get(&id))
+                    .is_some_and(|n| n.contains("progress_bar"));
+            let target_h = if idx + 1 == ordered.len() {
+                rem
+            } else if use_weighted && is_prog_container {
+                strip_h
+            } else if use_weighted && is_compact_bar(child) {
+                bar_h
+            } else {
+                expand_h
+            };
+            let ch = target_h.min(rem);
+            push_inflated_ui_boxes(
+                child,
+                id_names,
+                inner_x,
+                cur_y,
+                inner_w,
+                ch,
+                depth + 1,
+                boxes,
+                targets,
+                spinner_anchor,
+            );
+            cur_y += ch + gap;
+        }
+    }
+}
+
+pub fn build_probe_ui_scene(report: &ProbeReport, width: u32, height: u32) -> ProbeUiScene {
+    use crate::guest_gles_bridge::UiBox;
+    let w = width as i32;
+    let h = height as i32;
+    let max_cols = ((w - 44).max(12) / 6) as usize;
+    let mut boxes = Vec::new();
+    let mut targets = Vec::new();
+    let mut spinner_anchor = None;
+    let (hdr_bg, hdr_border, hdr_status) = if report.stop.is_none() {
+        ([22, 56, 48, 255], [86, 214, 156, 255], "OK")
+    } else {
+        ([26, 56, 98, 255], [92, 200, 255, 255], "STOPPED")
+    };
+    boxes.push(UiBox {
+        x: 8,
+        y: 8,
+        w: w - 16,
+        h: 26,
+        bg_rgba: hdr_bg,
+        border_rgba: hdr_border,
+        label: truncate_ui_ascii(
+            &format!(
+                "{} | {} STEPS | {}",
+                report.package, report.executed_steps, hdr_status
+            ),
+            max_cols,
+        ),
+        text_rgba: [255, 255, 255, 255],
+    });
+    targets.push(UiHitTarget {
+        view_obj: None,
+        res_id: None,
+        raw_text: String::new(),
+        editable: false,
+        is_leaf: false,
+    });
+    if let Some(tree) = &report.ui_tree {
+        push_inflated_ui_boxes(
+            tree,
+            &report.id_names,
+            8,
+            42,
+            w - 16,
+            (h - 76).max(24),
+            0,
+            &mut boxes,
+            &mut targets,
+            &mut spinner_anchor,
+        );
+    } else {
+        let mut y = 42;
+        let step = 28;
+        let mut add_row = |bg, border, text: String| {
+            if y + 22 > h - 30 {
+                return;
+            }
+            boxes.push(UiBox {
+                x: 8,
+                y,
+                w: w - 16,
+                h: 22,
+                bg_rgba: bg,
+                border_rgba: border,
+                label: truncate_ui_ascii(&text, max_cols),
+                text_rgba: [236, 244, 255, 255],
+            });
+            targets.push(UiHitTarget {
+                view_obj: None,
+                res_id: None,
+                raw_text: String::new(),
+                editable: false,
+                is_leaf: true,
+            });
+            y += step;
+        };
+        add_row(
+            [28, 38, 58, 255],
+            [78, 120, 172, 255],
+            format!("ACTIVITY: {}", report.launcher),
+        );
+        let (status_bg, status_border, status_line) = match &report.stop {
+            Some(s) => (
+                [62, 36, 36, 255],
+                [220, 110, 96, 255],
+                format!("STOP: {} @ PC {}", s.method, s.pc),
+            ),
+            None => (
+                [22, 58, 42, 255],
+                [86, 210, 148, 255],
+                "STATUS: COMPLETED".to_owned(),
+            ),
+        };
+        add_row(status_bg, status_border, status_line);
+        if let Some(s) = &report.stop {
+            add_row([46, 30, 36, 255], [168, 92, 96, 255], s.reason.clone());
+        }
+        if let Some(text) = &report.ui_text {
+            for line in text.lines().take(6) {
+                add_row(
+                    [32, 54, 88, 255],
+                    [110, 195, 255, 255],
+                    format!("UI: {line}"),
+                );
+            }
+        }
+        let logs: Vec<&String> = report
+            .calls
+            .iter()
+            .filter(|c| c.contains("Log.") || c.contains("[native-stub]"))
+            .collect();
+        for line in logs.iter().rev().take(6).rev() {
+            add_row([22, 32, 46, 255], [56, 86, 122, 255], (*line).clone());
+        }
+    }
+    boxes.push(UiBox {
+        x: 8,
+        y: h - 28,
+        w: w - 16,
+        h: 20,
+        bg_rgba: [20, 26, 38, 255],
+        border_rgba: [64, 84, 112, 255],
+        label: truncate_ui_ascii("A64_RUNTIME SANDBOXED UI", max_cols),
+        text_rgba: [170, 192, 220, 255],
+    });
+    targets.push(UiHitTarget {
+        view_obj: None,
+        res_id: None,
+        raw_text: String::new(),
+        editable: false,
+        is_leaf: false,
+    });
+    let spinner = spinner_anchor.unwrap_or((w - 22, 21, 6.0));
+    ProbeUiScene {
+        boxes,
+        targets,
+        spinner,
+    }
+}
+
+/// Interactive window controller connecting Win32 `InputEvent`s (`WM_LBUTTONDOWN`,
+/// keyboard typing / `VK_BACK` / `VK_RETURN` / `VK_ESCAPE`, `WM_SIZE`) directly to a
+/// live Dalvik `ProbeSession` and RGBA8 framebuffer rasterizer.
+pub struct ApkUiController {
+    session: ProbeSession,
+    width: u32,
+    height: u32,
+    scene: ProbeUiScene,
+    selected_box: Option<usize>,
+    focused_edit: Option<(Option<usize>, Option<u32>)>,
+    edit_buffer: String,
+    status_note: Option<String>,
+    base_canvas: Vec<u8>,
+}
+
+impl ApkUiController {
+    pub const CLEAR_RGBA: [u8; 4] = [14, 18, 28, 255];
+    const INTERACTIVE_STEP_FUEL: u64 = 30_000;
+
+    pub fn boot(archive: Vec<u8>, fuel: u64, width: u32, height: u32) -> Result<Self, ProbeError> {
+        let session = ProbeSession::boot(archive, fuel)?;
+        let scene = build_probe_ui_scene(session.report(), width, height);
+        let mut ctrl = Self {
+            session,
+            width,
+            height,
+            scene,
+            selected_box: None,
+            focused_edit: None,
+            edit_buffer: String::new(),
+            status_note: None,
+            base_canvas: vec![0u8; (width * height * 4) as usize],
+        };
+        ctrl.redraw_base_canvas();
+        Ok(ctrl)
+    }
+
+    pub fn report(&self) -> &ProbeReport {
+        self.session.report()
+    }
+
+    pub fn scene(&self) -> &ProbeUiScene {
+        &self.scene
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (self.width, self.height) == (width, height) {
+            return;
+        }
+        let prev_identity = self.selected_box.and_then(|i| {
+            self.scene
+                .targets
+                .get(i)
+                .map(|t| (t.view_obj, t.res_id, self.scene.boxes[i].label.clone()))
+        });
+        self.width = width;
+        self.height = height;
+        self.scene = build_probe_ui_scene(self.session.report(), width, height);
+        self.selected_box = prev_identity.and_then(|(vo, rid, lbl)| {
+            self.find_matching_box(vo, rid)
+                .or_else(|| {
+                    self.scene
+                        .boxes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .take(self.scene.boxes.len().saturating_sub(2))
+                        .find(|(_, b)| !lbl.is_empty() && b.label == lbl)
+                        .map(|(i, _)| i)
+                })
+        });
+        self.base_canvas
+            .resize((width * height * 4) as usize, 0);
+        self.redraw_base_canvas();
+    }
+
+    fn find_matching_box(&self, view_obj: Option<usize>, res_id: Option<u32>) -> Option<usize> {
+        self.scene
+            .targets
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(self.scene.targets.len().saturating_sub(2))
+            .rev()
+            .find(|(_, t)| {
+                (view_obj.is_some() && t.view_obj == view_obj)
+                    || (res_id.is_some() && t.res_id == res_id)
+            })
+            .map(|(i, _)| i)
+    }
+
+    fn redraw_base_canvas(&mut self) {
+        use crate::guest_gles_bridge::render_ui_boxes_rgba8;
+        let mut active = self.scene.boxes.clone();
+        if let Some((f_vo, f_rid)) = self.focused_edit
+            && let Some(idx) = self.find_matching_box(f_vo, f_rid)
+            && idx > 0
+            && idx + 1 < active.len()
+        {
+            active[idx].border_rgba = [96, 238, 255, 255];
+        }
+        if let Some(idx) = self
+            .selected_box
+            .filter(|&i| i > 0 && i + 1 < active.len())
+        {
+            active[idx].border_rgba = [255, 214, 74, 255];
+        }
+        if let Some(note) = &self.status_note {
+            let max_cols = ((self.width as i32 - 44).max(12) / 6) as usize;
+            if let Some(footer) = active.last_mut() {
+                footer.label = truncate_ui_ascii(note, max_cols);
+                footer.text_rgba = [255, 224, 120, 255];
+            }
+        }
+        render_ui_boxes_rgba8(
+            &mut self.base_canvas,
+            self.width,
+            self.height,
+            Self::CLEAR_RGBA,
+            &active,
+        );
+    }
+
+    pub fn render_frame(&self, phase: f32, out_rgba8: &mut Vec<u8>) {
+        use crate::guest_gles_bridge::draw_spinner_rgba8;
+        out_rgba8.resize(self.base_canvas.len(), 0);
+        out_rgba8.copy_from_slice(&self.base_canvas);
+        draw_spinner_rgba8(
+            out_rgba8,
+            self.width,
+            self.height,
+            self.scene.spinner.0,
+            self.scene.spinner.1,
+            self.scene.spinner.2,
+            2.5,
+            phase,
+            [44, 62, 92, 255],
+            [96, 220, 255, 255],
+        );
+    }
+
+    pub fn handle_event(
+        &mut self,
+        ev: crate::guest_gles_bridge::InputEvent,
+    ) -> Result<UiStepOutcome, ProbeError> {
+        use crate::guest_gles_bridge::{InputEvent, KeyAction, TouchAction};
+        match ev {
+            InputEvent::Key {
+                action: KeyAction::Down,
+                key_code: 0x1B,
+                ..
+            } => Ok(UiStepOutcome {
+                scene_changed: false,
+                vm_dispatched: false,
+                exit_requested: true,
+            }),
+            InputEvent::Touch {
+                action: TouchAction::Down,
+                x,
+                y,
+                ..
+            } => {
+                let (px, py) = (x as i32, y as i32);
+                let widget_count = self.scene.boxes.len().saturating_sub(2);
+                let hit = self
+                    .scene
+                    .boxes
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .take(widget_count)
+                    .rev()
+                    .find(|(i, b)| {
+                        self.scene.targets[*i].is_leaf
+                            && px >= b.x
+                            && px < b.x + b.w
+                            && py >= b.y
+                            && py < b.y + b.h
+                    })
+                    .or_else(|| {
+                        self.scene
+                            .boxes
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .take(widget_count)
+                            .rev()
+                            .find(|(_, b)| px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h)
+                    })
+                    .map(|(i, _)| i);
+                let Some(hit_idx) = hit else {
+                    return Ok(UiStepOutcome {
+                        scene_changed: false,
+                        vm_dispatched: false,
+                        exit_requested: false,
+                    });
+                };
+                let target = self.scene.targets[hit_idx].clone();
+                let picked_label = self.scene.boxes[hit_idx].label.clone();
+                if target.editable {
+                    self.focused_edit = Some((target.view_obj, target.res_id));
+                    self.edit_buffer = target.raw_text.clone();
+                } else {
+                    self.focused_edit = None;
+                }
+                let dispatched = self.session.click_view(
+                    target.view_obj,
+                    target.res_id,
+                    Self::INTERACTIVE_STEP_FUEL,
+                )?;
+                if dispatched {
+                    self.scene =
+                        build_probe_ui_scene(self.session.report(), self.width, self.height);
+                    self.selected_box = self.find_matching_box(target.view_obj, target.res_id);
+                    self.status_note = Some(format!("CLICK DISPATCHED: {picked_label}"));
+                } else {
+                    self.selected_box = Some(hit_idx);
+                    self.status_note = Some(if target.editable {
+                        format!("FOCUSED INPUT: {picked_label}")
+                    } else {
+                        format!("SELECTED: {picked_label}")
+                    });
+                }
+                self.redraw_base_canvas();
+                Ok(UiStepOutcome {
+                    scene_changed: true,
+                    vm_dispatched: dispatched,
+                    exit_requested: false,
+                })
+            }
+            InputEvent::Key {
+                action: KeyAction::Down,
+                key_code,
+                unicode_char,
+                ..
+            } => {
+                if self.focused_edit.is_none() {
+                    if let Some((idx, t)) = self
+                        .scene
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.editable)
+                    {
+                        self.focused_edit = Some((t.view_obj, t.res_id));
+                        self.edit_buffer = t.raw_text.clone();
+                        self.selected_box = Some(idx);
+                    }
+                }
+                let Some((vo, rid)) = self.focused_edit else {
+                    return Ok(UiStepOutcome {
+                        scene_changed: false,
+                        vm_dispatched: false,
+                        exit_requested: false,
+                    });
+                };
+                let mut submit = false;
+                if key_code == 0x08 {
+                    self.edit_buffer.pop();
+                } else if key_code == 0x0D {
+                    submit = true;
+                } else if let Some(ch) =
+                    char::from_u32(unicode_char).filter(|c| !c.is_control() && *c >= ' ')
+                {
+                    if self.edit_buffer.chars().count() < 256 {
+                        self.edit_buffer.push(ch);
+                    }
+                } else {
+                    return Ok(UiStepOutcome {
+                        scene_changed: false,
+                        vm_dispatched: false,
+                        exit_requested: false,
+                    });
+                }
+                let dispatched = self.session.input_text(
+                    vo,
+                    rid,
+                    self.edit_buffer.clone(),
+                    submit,
+                    Self::INTERACTIVE_STEP_FUEL,
+                )?;
+                self.scene = build_probe_ui_scene(self.session.report(), self.width, self.height);
+                self.selected_box = self.find_matching_box(vo, rid);
+                self.status_note = Some(if submit {
+                    format!("SUBMITTED: {}", self.edit_buffer)
+                } else {
+                    format!("INPUT: {}", self.edit_buffer)
+                });
+                self.redraw_base_canvas();
+                Ok(UiStepOutcome {
+                    scene_changed: true,
+                    vm_dispatched: dispatched,
+                    exit_requested: false,
+                })
+            }
+            _ => Ok(UiStepOutcome {
+                scene_changed: false,
+                vm_dispatched: false,
+                exit_requested: false,
+            }),
+        }
+    }
 }
 
 pub fn run_apk_probe(archive: &[u8], fuel: u64) -> Result<ProbeReport, ProbeError> {
@@ -30283,15 +34219,8 @@ fn run_apk_probe_inner(
     config: ProbeConfig,
 ) -> Result<ProbeReport, ProbeError> {
     if fuel == 0 || fuel > MAX_FUEL {
-        return err("fuel must be between 1 and 500000");
+        return err("fuel must be between 1 and 1000000");
     }
-    let xml = apk::read_manifest(archive).map_err(|e| ProbeError(format!("manifest ZIP: {e}")))?;
-    let info =
-        manifest::inspect_manifest(&xml).map_err(|e| ProbeError(format!("manifest parse: {e}")))?;
-    let launcher = info
-        .launcher
-        .ok_or_else(|| ProbeError("no MAIN/LAUNCHER Activity in manifest".into()))?;
-    let launcher_desc = format!("L{};", launcher.replace('.', "/"));
     let set = DexSet::load(archive).map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
     let mut images = Vec::with_capacity(set.units().len());
     for unit in set.units() {
@@ -30299,7 +34228,26 @@ fn run_apk_probe_inner(
     }
     let resources = apk::read_optional_resource_table(archive)
         .map_err(|e| ProbeError(format!("resources.arsc: {e}")))?;
-    let mut vm = Vm::new(info.package.clone(), archive, &images, resources, fuel)?;
+    let (vm, launcher, launcher_unit, super_chain) =
+        boot_vm_lifecycle(archive, &images, resources, fuel, config)?;
+    Ok(vm.build_report(&launcher, images.len(), launcher_unit, &super_chain))
+}
+
+fn boot_vm_lifecycle<'a>(
+    archive: &'a [u8],
+    images: &'a [DexImage<'a>],
+    resources: Option<&'a [u8]>,
+    fuel: u64,
+    config: ProbeConfig,
+) -> Result<(Vm<'a>, String, u32, Vec<String>), ProbeError> {
+    let xml = apk::read_manifest(archive).map_err(|e| ProbeError(format!("manifest ZIP: {e}")))?;
+    let info =
+        manifest::inspect_manifest(&xml).map_err(|e| ProbeError(format!("manifest parse: {e}")))?;
+    let launcher = info
+        .launcher
+        .ok_or_else(|| ProbeError("no MAIN/LAUNCHER Activity in manifest".into()))?;
+    let launcher_desc = format!("L{};", launcher.replace('.', "/"));
+    let mut vm = Vm::new(info.package.clone(), archive, images, resources, fuel)?;
     #[cfg(test)]
     {
         vm.owned_garden_jlong = config;
@@ -30530,6 +34478,46 @@ fn run_apk_probe_inner(
                             format!("unhandled exception {desc}"),
                         );
                     }
+                    for phase in ["onStart", "onResume"] {
+                        let finishing = vm
+                            .heap
+                            .get(act_obj)
+                            .and_then(|o| {
+                                o.fields
+                                    .get(&("Landroid/app/Activity;".to_owned(), "finishing".into()))
+                            })
+                            .map_or(0, Value::as_i32)
+                            != 0;
+                        if vm.stop.is_some() || finishing {
+                            break;
+                        }
+                        if vm.resolve_virtual(&launcher_desc, phase, "()V")?.is_some() {
+                            let phase_sig = MethodSig {
+                                class: launcher_desc.clone(),
+                                name: phase.into(),
+                                proto: "()V".into(),
+                            };
+                            if let CallOutcome::Thrown(exc) = vm.invoke(
+                                &launcher_desc,
+                                "<entry>",
+                                0,
+                                0x6e,
+                                &phase_sig,
+                                &[Value::Obj(act_obj)],
+                                0,
+                            )? {
+                                let desc = vm
+                                    .value_class_desc(&exc)
+                                    .unwrap_or_else(|| "exception".into());
+                                vm.stop_at(
+                                    &launcher_desc,
+                                    &format!("{phase}()V"),
+                                    0,
+                                    format!("unhandled exception {desc}"),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             CallOutcome::Thrown(exc) => {
@@ -30546,42 +34534,8 @@ fn run_apk_probe_inner(
             CallOutcome::Stopped => {}
         }
     }
-
-    let mut id_names = HashMap::new();
-    if let (Some(tree), Some(Ok(v))) = (vm.ui_tree.as_ref(), vm.validated_arsc()) {
-        fn collect_id_names(
-            node: &axml_layout::InflatedNode,
-            v: &arsc_label::ValidatedArsc<'_>,
-            out: &mut HashMap<u32, String>,
-        ) {
-            if let Some(id) = node.id
-                && out.len() < 512
-                && !out.contains_key(&id)
-                && let Some(name) = v.resolve_entry_name(id)
-            {
-                out.insert(id, name);
-            }
-            for child in &node.children {
-                collect_id_names(child, v, out);
-            }
-        }
-        collect_id_names(tree, &v, &mut id_names);
-    }
-
-    Ok(ProbeReport {
-        package: info.package,
-        launcher,
-        dex_units: images.len(),
-        launcher_unit,
-        super_chain,
-        executed_steps: vm.steps,
-        calls: vm.take_calls(),
-        ui_text: vm.ui_text,
-        ui_tree: vm.ui_tree,
-        id_names,
-        layout_id: vm.layout_id,
-        stop: vm.stop,
-    })
+    vm.refresh_ui_tree();
+    Ok((vm, launcher, launcher_unit, super_chain))
 }
 
 fn class_name_dotted(desc: &str) -> String {
@@ -32701,5 +36655,487 @@ mod tests {
             "execution continued after ViewStub.inflate stop: {:?}",
             bad_rep.calls
         );
+    }
+
+    #[test]
+    fn lifecycle_onstart_onresume_and_live_ui_controller_click_text_visibility_and_edges() {
+        use crate::guest_gles_bridge::{InputEvent, KeyAction, TouchAction};
+
+        // ARSC: layout(0x7f020000)="res/layout/main.xml",
+        // ids: 0x7f040000="url_bar", 0x7f040001="alert_banner", 0x7f040002="go_button", 0x7f040003="status_tv",
+        //      0x7f040004="home_button", 0x7f040005="tab_switcher_button", 0x7f040006="menu_button"
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["string", "layout", "drawable", "id"]);
+        let key_pool = axml_pool(&[
+            "main",
+            "url_bar",
+            "alert_banner",
+            "go_button",
+            "status_tv",
+            "home_button",
+            "tab_switcher_button",
+            "menu_button",
+        ]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&4u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&8u32.to_le_bytes());
+        let build_dense_type = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            let ty = axml_chunk(0x0201, &ty_hdr, &ty_body);
+            (spec, ty)
+        };
+        let (s1, t1) = build_dense_type(2, &[(0, 3, 0)]); // type 2 => 0x7f02xxxx
+        let (s2, t2) = build_dense_type(
+            4,
+            &[
+                (1, 0x12, 0),
+                (2, 0x12, 0),
+                (3, 0x12, 0),
+                (4, 0x12, 0),
+                (5, 0x12, 0),
+                (6, 0x12, 0),
+                (7, 0x12, 0),
+            ],
+        );
+        // Dummy types 1 and 3 so type IDs 2 and 4 align cleanly
+        let (s0, t0) = build_dense_type(1, &[]);
+        let (s3, t3) = build_dense_type(3, &[]);
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s0, &t0, &s1, &t1, &s3, &t3, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        let no = u32::MAX;
+        let main_xml = {
+            // 0:id, 1:text, 2:hint, 3:visibility, 4:orientation, 5:layout_width, 6:layout_height,
+            // 7:LinearLayout, 8:Toolbar, 9:Button, 10:EditText, 11:TextView,
+            // 12:"Enter URL", 13:"ALERT_BANNER", 14:"GO", 15:"INIT"
+            let strings = [
+                "id",
+                "text",
+                "hint",
+                "visibility",
+                "orientation",
+                "layout_width",
+                "layout_height",
+                "LinearLayout",
+                "Toolbar",
+                "Button",
+                "EditText",
+                "TextView",
+                "Enter URL",
+                "ALERT_BANNER",
+                "GO",
+                "INIT",
+            ];
+            let mut rm = Vec::new();
+            for r in [
+                0x0101_00d0u32,
+                0x0101_014f,
+                0x0101_0150,
+                0x0101_00dc,
+                0x0101_00c4,
+                0x0101_00f4,
+                0x0101_00f5,
+            ] {
+                rm.extend_from_slice(&r.to_le_bytes());
+            }
+            let mp = (-1i32) as u32;
+            let wc = (-2i32) as u32;
+            let mut b = Vec::new();
+            b.extend_from_slice(&axml_pool(&strings));
+            b.extend_from_slice(&axml_chunk(0x0180, &[], &rm));
+            // Root LinearLayout (vertical)
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                7,
+                &[
+                    (no, 4, no, 0x10, 1),
+                    (no, 5, no, 0x10, mp),
+                    (no, 6, no, 0x10, mp),
+                ],
+            ));
+            // Top Toolbar (horizontal, wrap_content)
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                8,
+                &[(no, 5, no, 0x10, mp), (no, 6, no, 0x10, wc)],
+            ));
+            // home_button
+            b.extend_from_slice(&axml_start_elem(no, 9, &[(no, 0, no, 1, 0x7f04_0004)]));
+            b.extend_from_slice(&axml_end_elem(no, 9));
+            // url_bar (EditText, hint="Enter URL", match_parent width)
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                10,
+                &[
+                    (no, 0, no, 1, 0x7f04_0000),
+                    (no, 2, no, 3, 12),
+                    (no, 5, no, 0x10, mp),
+                ],
+            ));
+            b.extend_from_slice(&axml_end_elem(no, 10));
+            // tab_switcher_button
+            b.extend_from_slice(&axml_start_elem(no, 9, &[(no, 0, no, 1, 0x7f04_0005)]));
+            b.extend_from_slice(&axml_end_elem(no, 9));
+            // menu_button
+            b.extend_from_slice(&axml_start_elem(no, 9, &[(no, 0, no, 1, 0x7f04_0006)]));
+            b.extend_from_slice(&axml_end_elem(no, 9));
+            b.extend_from_slice(&axml_end_elem(no, 8));
+            // GONE alert_banner (visibility=2 => GONE)
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                11,
+                &[
+                    (no, 0, no, 1, 0x7f04_0001),
+                    (no, 1, no, 3, 13),
+                    (no, 3, no, 0x10, 2),
+                    (no, 6, no, 0x10, wc),
+                ],
+            ));
+            b.extend_from_slice(&axml_end_elem(no, 11));
+            // GO button
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                9,
+                &[
+                    (no, 0, no, 1, 0x7f04_0002),
+                    (no, 1, no, 3, 14),
+                    (no, 6, no, 0x10, wc),
+                ],
+            ));
+            b.extend_from_slice(&axml_end_elem(no, 9));
+            // status_tv
+            b.extend_from_slice(&axml_start_elem(
+                no,
+                11,
+                &[(no, 0, no, 1, 0x7f04_0003), (no, 1, no, 3, 15)],
+            ));
+            b.extend_from_slice(&axml_end_elem(no, 11));
+            b.extend_from_slice(&axml_end_elem(no, 7));
+            axml_chunk(0x0003, &[], &b)
+        };
+
+        let mut db = DexBuilder::new();
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let main_os = db.method_id("Lcom/example/Main;", "onStart", "V", &[]);
+        let main_or = db.method_id("Lcom/example/Main;", "onResume", "V", &[]);
+        let main_btc = db.method_id(
+            "Lcom/example/Main;",
+            "beforeTextChanged",
+            "V",
+            &["Ljava/lang/CharSequence;", "I", "I", "I"],
+        );
+        let main_otc = db.method_id(
+            "Lcom/example/Main;",
+            "onTextChanged",
+            "V",
+            &["Ljava/lang/CharSequence;", "I", "I", "I"],
+        );
+        let main_atc = db.method_id(
+            "Lcom/example/Main;",
+            "afterTextChanged",
+            "V",
+            &["Landroid/text/Editable;"],
+        );
+        let main_click = db.method_id(
+            "Lcom/example/Main;",
+            "onClick",
+            "V",
+            &["Landroid/view/View;"],
+        );
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_click = db.method_id(
+            "Landroid/view/View;",
+            "setOnClickListener",
+            "V",
+            &["Landroid/view/View$OnClickListener;"],
+        );
+        let add_tw = db.method_id(
+            "Landroid/widget/TextView;",
+            "addTextChangedListener",
+            "V",
+            &["Landroid/text/TextWatcher;"],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let edit_get_text = db.method_id(
+            "Landroid/widget/EditText;",
+            "getText",
+            "Landroid/text/Editable;",
+            &[],
+        );
+        let obj_to_str = db.method_id("Ljava/lang/Object;", "toString", "Ljava/lang/String;", &[]);
+        let str_concat = db.method_id(
+            "Ljava/lang/String;",
+            "concat",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let set_vis = db.method_id("Landroid/view/View;", "setVisibility", "V", &["I"]);
+        let tv_ty = db.type_id("Landroid/widget/TextView;");
+        let et_ty = db.type_id("Landroid/widget/EditText;");
+        let s_created = db.str_id("CREATED") as u16;
+        let s_started = db.str_id("STARTED") as u16;
+        let s_resumed = db.str_id("RESUMED") as u16;
+        let s_typing = db.str_id("TYPING:") as u16;
+        let s_nav = db.str_id("NAV:") as u16;
+
+        let dex = db.build(&[DexClassSpec {
+            desc: "Lcom/example/Main;",
+            super_desc: "Landroid/app/Activity;",
+            direct_methods: vec![DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &[0x1070, act_super_init, 0x0000, 0x000e],
+            }],
+            virtual_methods: vec![
+                // onCreate(v2=this, v3=bundle)
+                DexMethodSpec {
+                    mid: main_oc,
+                    registers: 4,
+                    ins: 2,
+                    insns: &[
+                        0x0014, 0x0000, 0x7f02, 0x206e, set_cv, 0x0002, // setContentView(0x7f020000)
+                        0x0014, 0x0002, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x206e, set_click,
+                        0x0020, // go_button.setOnClickListener(this)
+                        0x0014, 0x0000, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, et_ty,
+                        0x206e, add_tw, 0x0020, // url_bar.addTextChangedListener(this)
+                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, tv_ty,
+                        0x011a, s_created, 0x206e, set_text, 0x0010, // status_tv.setText("CREATED")
+                        0x000e,
+                    ],
+                },
+                // onStart(v2=this)
+                DexMethodSpec {
+                    mid: main_os,
+                    registers: 3,
+                    ins: 1,
+                    insns: &[
+                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, tv_ty,
+                        0x011a, s_started, 0x206e, set_text, 0x0010, 0x000e,
+                    ],
+                },
+                // onResume(v2=this)
+                DexMethodSpec {
+                    mid: main_or,
+                    registers: 3,
+                    ins: 1,
+                    insns: &[
+                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, tv_ty,
+                        0x011a, s_resumed, 0x206e, set_text, 0x0010, 0x000e,
+                    ],
+                },
+                DexMethodSpec {
+                    mid: main_btc,
+                    registers: 5,
+                    ins: 5,
+                    insns: &[0x000e],
+                },
+                DexMethodSpec {
+                    mid: main_otc,
+                    registers: 5,
+                    ins: 5,
+                    insns: &[0x000e],
+                },
+                // afterTextChanged(v3=this, v4=editable)
+                DexMethodSpec {
+                    mid: main_atc,
+                    registers: 5,
+                    ins: 2,
+                    insns: &[
+                        0x106e, obj_to_str, 0x0004, 0x010c, // v1 = editable.toString()
+                        0x001a, s_typing, 0x206e, str_concat, 0x0010, 0x010c, // v1 = "TYPING:".concat(v1)
+                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, tv_ty,
+                        0x206e, set_text, 0x0010, 0x000e,
+                    ],
+                },
+                // onClick(v3=this, v4=view)
+                DexMethodSpec {
+                    mid: main_click,
+                    registers: 5,
+                    ins: 2,
+                    insns: &[
+                        0x0014, 0x0000, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, et_ty,
+                        0x106e, edit_get_text, 0x0000, 0x000c, 0x106e, obj_to_str, 0x0000,
+                        0x010c, // v1 = url_bar.getText().toString()
+                        0x001a, s_nav, 0x206e, str_concat, 0x0010, 0x010c, // v1 = "NAV:".concat(v1)
+                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, tv_ty,
+                        0x206e, set_text, 0x0010, // status_tv.setText(v1)
+                        0x0014, 0x0001, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x0112, 0x206e,
+                        set_vis, 0x0010, // alert_banner.setVisibility(0)
+                        0x000e,
+                    ],
+                },
+            ],
+        }]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+        ]);
+
+        let mut ui = ApkUiController::boot(apk, 32_768, 512, 384).unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        // Lifecycle reached onResume, and GONE alert_banner is hidden!
+        assert_eq!(ui.report().ui_text.as_deref(), Some("GO\nRESUMED"));
+        let labels: Vec<&str> = ui.scene().boxes.iter().map(|b| b.label.as_str()).collect();
+        assert!(!labels.contains(&"ALERT_BANNER"), "GONE view leaked: {labels:?}");
+        assert!(labels.contains(&"Enter URL"), "missing hint: {labels:?}");
+
+        // Toolbar horizontal check: home_button, Enter URL, tab_switcher_button, menu_button on same row!
+        let box_by_lbl = |ctrl: &ApkUiController, prefix: &str| {
+            ctrl.scene()
+                .boxes
+                .iter()
+                .find(|b| b.label.starts_with(prefix))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing box {prefix:?}"))
+        };
+        let b_home = box_by_lbl(&ui, "home_");
+        let b_url = box_by_lbl(&ui, "Enter URL");
+        let b_tab = box_by_lbl(&ui, "tab_");
+        let b_menu = box_by_lbl(&ui, "menu_");
+        assert_eq!(b_home.y, b_url.y);
+        assert_eq!(b_url.y, b_tab.y);
+        assert_eq!(b_tab.y, b_menu.y);
+        assert!(b_home.x < b_url.x && b_url.x < b_tab.x && b_tab.x < b_menu.x);
+        assert!(b_url.w > b_home.w * 2, "url_bar must expand horizontally");
+
+        // Edge case: click outside all boxes (0, 0) -> no-op
+        let miss = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: 1.0,
+                y: 1.0,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(!miss.scene_changed && !miss.vm_dispatched && !miss.exit_requested);
+
+        // Click url_bar, type 'o', 'k', 'x', Backspace -> "ok" triggers TextWatcher ("TYPING:ok")
+        let _ = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_url.x + b_url.w / 2) as f32,
+                y: (b_url.y + b_url.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        // Edge case: backspace on empty buffer is safe
+        let _ = ui
+            .handle_event(InputEvent::Key {
+                action: KeyAction::Down,
+                key_code: 0x08,
+                unicode_char: 0,
+                repeat: false,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        for (kc, ch) in [(0x4F, 'o' as u32), (0x4B, 'k' as u32), (0x58, 'x' as u32), (0x08, 0)] {
+            let out = ui
+                .handle_event(InputEvent::Key {
+                    action: KeyAction::Down,
+                    key_code: kc,
+                    unicode_char: ch,
+                    repeat: false,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+            assert!(out.vm_dispatched);
+        }
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "ok"),
+            "expected typed 'ok' in omnibox"
+        );
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "TYPING:ok"),
+            "TextWatcher did not update status_tv"
+        );
+
+        // Click GO button -> invokes OnClickListener.onClick in live Vm -> status="NAV:ok" + alert_banner VISIBLE!
+        let b_go = box_by_lbl(&ui, "GO");
+        let click_out = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_go.x + b_go.w / 2) as f32,
+                y: (b_go.y + b_go.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(click_out.vm_dispatched && click_out.scene_changed);
+        let after_labels: Vec<&str> = ui.scene().boxes.iter().map(|b| b.label.as_str()).collect();
+        assert!(after_labels.contains(&"NAV:ok"), "after={after_labels:?}");
+        assert!(
+            after_labels.contains(&"ALERT_BANNER"),
+            "setVisibility(VISIBLE) did not reveal banner: {after_labels:?}"
+        );
+
+        // VK_ESCAPE requests clean exit.
+        let esc = ui
+            .handle_event(InputEvent::Key {
+                action: KeyAction::Down,
+                key_code: 0x1B,
+                unicode_char: 0,
+                repeat: false,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(esc.exit_requested);
     }
 }

@@ -9352,6 +9352,9 @@ mod angle_host {
     const WM_GETMINMAXINFO: u32 = 0x0024;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const VK_SHIFT: i32 = 0x10;
+    const MAPVK_VK_TO_CHAR: u32 = 2;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -9490,12 +9493,39 @@ mod angle_host {
                 0
             }
             WM_KEYDOWN => {
+                let vk = wparam as u32;
+                let shift = (unsafe { GetKeyState(VK_SHIFT) } as u16 & 0x8000) != 0;
+                let unicode_char = vk_to_ascii_char(vk, shift).unwrap_or_else(|| {
+                    let mapped = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
+                    if (0x20..0x7F).contains(&mapped) {
+                        if !shift && (b'A' as u32..=b'Z' as u32).contains(&mapped) {
+                            mapped + 32
+                        } else {
+                            mapped
+                        }
+                    } else {
+                        0
+                    }
+                });
                 push_win_event(
                     hwnd,
                     QueuedWinEvent::Input(InputEvent::Key {
                         action: KeyAction::Down,
-                        key_code: wparam as u32,
-                        unicode_char: 0,
+                        key_code: vk,
+                        unicode_char,
+                        repeat: (lparam & (1isize << 30)) != 0,
+                        timestamp_ns: 0,
+                    }),
+                );
+                0
+            }
+            WM_CHAR if wparam >= 0x80 && char::from_u32(wparam as u32).is_some() => {
+                push_win_event(
+                    hwnd,
+                    QueuedWinEvent::Input(InputEvent::Key {
+                        action: KeyAction::Down,
+                        key_code: 0,
+                        unicode_char: wparam as u32,
                         repeat: (lparam & (1isize << 30)) != 0,
                         timestamp_ns: 0,
                     }),
@@ -9554,8 +9584,74 @@ mod angle_host {
         fn GetLastError() -> u32;
     }
 
+    fn vk_to_ascii_char(vk: u32, shift: bool) -> Option<u32> {
+        let ch = match vk {
+            0x20 => b' ',
+            0x30..=0x39 => {
+                if shift {
+                    b")!@#$%^&*("[(vk - 0x30) as usize]
+                } else {
+                    vk as u8
+                }
+            }
+            0x41..=0x5A => {
+                if shift {
+                    vk as u8
+                } else {
+                    (vk as u8) + 32
+                }
+            }
+            0xBA => {
+                if shift {
+                    b':'
+                } else {
+                    b';'
+                }
+            }
+            0xBB => {
+                if shift {
+                    b'+'
+                } else {
+                    b'='
+                }
+            }
+            0xBC => {
+                if shift {
+                    b'<'
+                } else {
+                    b','
+                }
+            }
+            0xBD => {
+                if shift {
+                    b'_'
+                } else {
+                    b'-'
+                }
+            }
+            0xBE => {
+                if shift {
+                    b'>'
+                } else {
+                    b'.'
+                }
+            }
+            0xBF => {
+                if shift {
+                    b'?'
+                } else {
+                    b'/'
+                }
+            }
+            _ => return None,
+        };
+        Some(u32::from(ch))
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn DefWindowProcW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
         fn UnregisterClassW(lp_class_name: *const u16, h_instance: Handle) -> i32;

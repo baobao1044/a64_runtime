@@ -257,421 +257,11 @@ fn run_apk_probe_cmd(
     Ok(())
 }
 
-fn truncate_ascii(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i >= max_chars {
-            break;
-        }
-        out.push(if ch.is_ascii() && !ch.is_ascii_control() {
-            ch
-        } else {
-            ' '
-        });
-    }
-    out
-}
-
-fn push_inflated_ui_boxes(
-    node: &a64_runtime::axml_layout::InflatedNode,
-    id_names: &std::collections::HashMap<u32, String>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    depth: usize,
-    out: &mut Vec<a64_runtime::guest_gles_bridge::UiBox>,
-    spinner_anchor: &mut Option<(i32, i32, f32)>,
-) {
-    use a64_runtime::guest_gles_bridge::UiBox;
-    if out.len() >= 32 || depth > 10 || w < 8 || h < 12 {
-        return;
-    }
-    let short_tag = node.tag.rsplit('.').next().unwrap_or(&node.tag);
-    let is_button = short_tag.contains("Button");
-    let is_input = short_tag.contains("EditText") || short_tag.contains("UrlBar");
-    let is_text = short_tag.contains("TextView") || is_input;
-    let is_progress = short_tag.contains("ProgressBar");
-    let is_image = short_tag.contains("ImageView");
-    let is_linear = short_tag.contains("LinearLayout");
-    let is_frame_or_rel = short_tag.contains("FrameLayout")
-        || short_tag.contains("RelativeLayout")
-        || short_tag.contains("ConstraintLayout")
-        || short_tag.contains("CoordinatorLayout");
-
-    let is_stub = |c: &a64_runtime::axml_layout::InflatedNode| {
-        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-        c.children.is_empty()
-            && (st.ends_with("ViewStub")
-                || st.ends_with("ViewStubCompat")
-                || st.ends_with("AsyncViewStub")
-                || st == "Barrier"
-                || st == "Guideline"
-                || st == "Space")
-    };
-    let is_zero_scrim = |c: &a64_runtime::axml_layout::InflatedNode| {
-        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-        c.children.is_empty()
-            && c.text.as_deref().is_none_or(str::is_empty)
-            && (st == "View" || st == "Space")
-            && c.layout_height.as_deref().is_some_and(|lh| {
-                lh.starts_with("0.0") || lh == "0px" || lh == "0dp" || lh == "0dip"
-            })
-    };
-    let has_non_stub = node
-        .children
-        .iter()
-        .any(|c| !is_stub(c) && !is_zero_scrim(c));
-    let visible_children: Vec<&a64_runtime::axml_layout::InflatedNode> = node
-        .children
-        .iter()
-        .filter(|c| !has_non_stub || (!is_stub(c) && !is_zero_scrim(c)))
-        .take(6)
-        .collect();
-
-    let has_own_text = node.text.as_deref().is_some_and(|t| !t.is_empty());
-    let is_leaf_widget = is_button || is_text || is_progress || is_image || has_own_text;
-    // Unwrap redundant single-child pure wrapper containers below depth 0 so deeply
-    // nested AppCompat / EdgeToEdge / CoordinatorLayout hierarchies reach leaf views.
-    if depth >= 1 && !is_leaf_widget && visible_children.len() == 1 {
-        push_inflated_ui_boxes(
-            visible_children[0],
-            id_names,
-            x,
-            y,
-            w,
-            h,
-            depth,
-            out,
-            spinner_anchor,
-        );
-        return;
-    }
-
-    let (bg_rgba, border_rgba) = if is_button {
-        ([34, 132, 74, 255], [160, 255, 190, 255])
-    } else if is_input {
-        ([28, 52, 86, 255], [136, 214, 255, 255])
-    } else if is_text {
-        ([34, 62, 108, 255], [110, 195, 255, 255])
-    } else if is_progress {
-        ([24, 42, 68, 255], [96, 210, 255, 255])
-    } else if is_image {
-        ([26, 54, 64, 255], [92, 200, 196, 255])
-    } else if is_frame_or_rel {
-        ([18, 26, 44, 255], [64, 96, 142, 255])
-    } else {
-        ([24, 34, 54, 255], [70, 108, 156, 255])
-    };
-
-    let pad = 5;
-    let inner_x = x + pad;
-    let inner_y = y + pad;
-    let inner_w = w - pad * 2;
-    let inner_h = h - pad * 2;
-    let will_render_children =
-        !visible_children.is_empty() && h >= 28 && inner_w >= 8 && inner_h >= 12;
-
-    let max_label_chars = ((w - 8).max(6) / 6) as usize;
-    let label = if will_render_children {
-        // Never draw a centered label behind child boxes where child gaps clip glyphs.
-        String::new()
-    } else if let Some(text) = node.text.as_deref().filter(|t| !t.is_empty()) {
-        truncate_ascii(text, max_label_chars)
-    } else if is_progress {
-        if spinner_anchor.is_none() {
-            let r = ((w.min(h) as f32) * 0.28).clamp(6.0, 22.0);
-            *spinner_anchor = Some((x + w / 2, y + h / 2, r));
-        }
-        String::new()
-    } else if let Some(id) = node.id {
-        if let Some(name) = id_names.get(&id) {
-            truncate_ascii(name, max_label_chars)
-        } else {
-            truncate_ascii(&format!("{short_tag} {id:#x}"), max_label_chars)
-        }
-    } else {
-        truncate_ascii(short_tag, max_label_chars)
-    };
-    out.push(UiBox {
-        x,
-        y,
-        w,
-        h,
-        bg_rgba,
-        border_rgba,
-        label,
-        text_rgba: [240, 246, 255, 255],
-    });
-    if !will_render_children {
-        return;
-    }
-
-    let horizontal = (is_linear
-        && node
-            .orientation
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case("horizontal")))
-        || short_tag.contains("Toolbar")
-        || short_tag.contains("LocationBar");
-    let child_count = visible_children.len() as i32;
-    if horizontal {
-        let is_flex = |c: &a64_runtime::axml_layout::InflatedNode| {
-            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-            st.contains("LocationBar")
-                || st.contains("UrlBar")
-                || st.contains("EditText")
-                || c.layout_width.as_deref() == Some("match_parent")
-        };
-        let flex_count = visible_children.iter().filter(|c| is_flex(c)).count() as i32;
-        let gap = 4;
-        let total_gaps = gap * (child_count - 1).max(0);
-        let avail_w = (inner_w - total_gaps).max(8);
-        let compact_w = (avail_w / (child_count + flex_count).max(1)).clamp(24, 96);
-        let fixed_count = child_count - flex_count;
-        let flex_w = if flex_count > 0 && avail_w > fixed_count * compact_w + flex_count * 24 {
-            (avail_w - fixed_count * compact_w) / flex_count
-        } else {
-            avail_w / child_count.max(1)
-        };
-        let non_flex_w = if flex_count > 0 && avail_w > fixed_count * compact_w + flex_count * 24 {
-            compact_w
-        } else {
-            avail_w / child_count.max(1)
-        };
-        let mut cur_x = inner_x;
-        for (idx, child) in visible_children.iter().enumerate() {
-            let rem = inner_x + inner_w - cur_x;
-            if rem < 8 {
-                break;
-            }
-            let target_w = if idx + 1 == visible_children.len() {
-                rem
-            } else if is_flex(child) {
-                flex_w
-            } else {
-                non_flex_w
-            };
-            let cw = target_w.min(rem);
-            push_inflated_ui_boxes(
-                child,
-                id_names,
-                cur_x,
-                inner_y,
-                cw,
-                inner_h,
-                depth + 1,
-                out,
-                spinner_anchor,
-            );
-            cur_x += cw + gap;
-        }
-    } else {
-        let is_compact_bar = |c: &a64_runtime::axml_layout::InflatedNode| {
-            let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-            st.contains("Toolbar")
-                || st.contains("ControlContainer")
-                || st.contains("LoadingBar")
-                || st.contains("ProgressBar")
-                || st.contains("TabStrip")
-                || c.layout_height.as_deref() == Some("wrap_content")
-        };
-        let compact_count = visible_children
-            .iter()
-            .filter(|c| is_compact_bar(c))
-            .count() as i32;
-        let expand_count = child_count - compact_count;
-        let gap = 4;
-        let total_gaps = gap * (child_count - 1).max(0);
-        let avail_h = (inner_h - total_gaps).max(12);
-        let bar_h = (avail_h / (child_count + expand_count).max(1)).clamp(24, 58);
-        let use_weighted = compact_count > 0
-            && expand_count > 0
-            && avail_h > compact_count * bar_h + expand_count * 28;
-        let expand_h = if use_weighted {
-            (avail_h - compact_count * bar_h) / expand_count
-        } else {
-            avail_h / child_count.max(1)
-        };
-        // In CoordinatorLayout / FrameLayout, place compact Toolbar / ControlContainer bars
-        // before full-bleed CompositorViewHolder so the top toolbar sits at the top.
-        let mut ordered = visible_children;
-        if short_tag.contains("CoordinatorLayout") && ordered.len() >= 2 {
-            ordered.sort_by_key(|c| {
-                let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
-                i32::from(!(st.contains("Toolbar") || st.contains("ControlContainer")))
-            });
-        }
-        let mut cur_y = inner_y;
-        for (idx, child) in ordered.iter().enumerate() {
-            let rem = inner_y + inner_h - cur_y;
-            if rem < 12 {
-                break;
-            }
-            let target_h = if idx + 1 == ordered.len() {
-                rem
-            } else if use_weighted && is_compact_bar(child) {
-                bar_h
-            } else {
-                expand_h
-            };
-            let ch = target_h.min(rem);
-            push_inflated_ui_boxes(
-                child,
-                id_names,
-                inner_x,
-                cur_y,
-                inner_w,
-                ch,
-                depth + 1,
-                out,
-                spinner_anchor,
-            );
-            cur_y += ch + gap;
-        }
-    }
-}
-
-fn build_probe_ui_boxes(
-    report: &a64_runtime::apk_exec_probe::ProbeReport,
-    width: u32,
-    height: u32,
-) -> (Vec<a64_runtime::guest_gles_bridge::UiBox>, (i32, i32, f32)) {
-    use a64_runtime::guest_gles_bridge::UiBox;
-    let w = width as i32;
-    let h = height as i32;
-    let max_cols = ((w - 44).max(12) / 6) as usize;
-    let mut boxes = Vec::new();
-    let mut spinner_anchor = None;
-    let (hdr_bg, hdr_border, hdr_status) = if report.stop.is_none() {
-        ([22, 56, 48, 255], [86, 214, 156, 255], "OK")
-    } else {
-        ([26, 56, 98, 255], [92, 200, 255, 255], "STOPPED")
-    };
-    boxes.push(UiBox {
-        x: 8,
-        y: 8,
-        w: w - 16,
-        h: 26,
-        bg_rgba: hdr_bg,
-        border_rgba: hdr_border,
-        label: truncate_ascii(
-            &format!(
-                "{} | {} STEPS | {}",
-                report.package, report.executed_steps, hdr_status
-            ),
-            max_cols,
-        ),
-        text_rgba: [255, 255, 255, 255],
-    });
-    if let Some(tree) = &report.ui_tree {
-        push_inflated_ui_boxes(
-            tree,
-            &report.id_names,
-            8,
-            42,
-            w - 16,
-            (h - 76).max(24),
-            0,
-            &mut boxes,
-            &mut spinner_anchor,
-        );
-    } else {
-        let mut y = 42;
-        let step = 28;
-        let add_row = |boxes: &mut Vec<UiBox>, y: &mut i32, bg, border, text: String| {
-            if *y + 22 > h - 30 {
-                return;
-            }
-            boxes.push(UiBox {
-                x: 8,
-                y: *y,
-                w: w - 16,
-                h: 22,
-                bg_rgba: bg,
-                border_rgba: border,
-                label: truncate_ascii(&text, max_cols),
-                text_rgba: [236, 244, 255, 255],
-            });
-            *y += step;
-        };
-        add_row(
-            &mut boxes,
-            &mut y,
-            [28, 38, 58, 255],
-            [78, 120, 172, 255],
-            format!("ACTIVITY: {}", report.launcher),
-        );
-        let (status_bg, status_border, status_line) = match &report.stop {
-            Some(s) => (
-                [62, 36, 36, 255],
-                [220, 110, 96, 255],
-                format!("STOP: {} @ PC {}", s.method, s.pc),
-            ),
-            None => (
-                [22, 58, 42, 255],
-                [86, 210, 148, 255],
-                "STATUS: COMPLETED".to_owned(),
-            ),
-        };
-        add_row(&mut boxes, &mut y, status_bg, status_border, status_line);
-        if let Some(s) = &report.stop {
-            add_row(
-                &mut boxes,
-                &mut y,
-                [46, 30, 36, 255],
-                [168, 92, 96, 255],
-                s.reason.clone(),
-            );
-        }
-        if let Some(text) = &report.ui_text {
-            for line in text.lines().take(6) {
-                add_row(
-                    &mut boxes,
-                    &mut y,
-                    [32, 54, 88, 255],
-                    [110, 195, 255, 255],
-                    format!("UI: {line}"),
-                );
-            }
-        }
-        let logs: Vec<&String> = report
-            .calls
-            .iter()
-            .filter(|c| c.contains("Log.") || c.contains("[native-stub]"))
-            .collect();
-        for line in logs.iter().rev().take(6).rev() {
-            add_row(
-                &mut boxes,
-                &mut y,
-                [22, 32, 46, 255],
-                [56, 86, 122, 255],
-                (*line).clone(),
-            );
-        }
-    }
-    boxes.push(UiBox {
-        x: 8,
-        y: h - 28,
-        w: w - 16,
-        h: 20,
-        bg_rgba: [20, 26, 38, 255],
-        border_rgba: [64, 84, 112, 255],
-        label: truncate_ascii("A64_RUNTIME SANDBOXED UI", max_cols),
-        text_rgba: [170, 192, 220, 255],
-    });
-    let spinner = spinner_anchor.unwrap_or((w - 22, 21, 6.0));
-    (boxes, spinner)
-}
-
 fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
-    use a64_runtime::guest_gles_bridge::{
-        GuestGlesContext, InputEvent, InputEventQueue, KeyAction, MAX_SURFACE_DIM, TouchAction,
-        draw_spinner_rgba8, render_ui_boxes_rgba8,
-    };
+    use a64_runtime::apk_exec_probe::{ApkUiController, MAX_FUEL};
+    use a64_runtime::guest_gles_bridge::{GuestGlesContext, InputEventQueue, MAX_SURFACE_DIM};
     const MAX_APK: u64 = 512 * 1024 * 1024;
-    const DEFAULT_FUEL: u64 = 100_000;
-    const MAX_FUEL: u64 = 500_000;
+    const DEFAULT_FUEL: u64 = 600_000;
 
     let mut apk_path: Option<std::path::PathBuf> = None;
     let mut bmp_out: Option<std::path::PathBuf> = None;
@@ -714,36 +304,25 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     if bytes.len() as u64 > MAX_APK {
         return Err("probe APK exceeds 512 MiB".into());
     }
-    let report = a64_runtime::apk_exec_probe::run_apk_probe(&bytes, fuel)?;
-    println!(
-        "package={} launcher={} executed_steps={} ui_layout={:?}",
-        report.package, report.launcher, report.executed_steps, report.layout_id
-    );
-    if let Some(stop) = &report.stop {
-        println!(
-            "status=STOPPED class={} method={} pc={} reason={}",
-            stop.class, stop.method, stop.pc, stop.reason
-        );
-    }
 
     let (mut w, mut h) = (512u32.min(MAX_SURFACE_DIM), 384u32.min(MAX_SURFACE_DIM));
-    let clear = [14u8, 18, 28, 255];
-    let (mut boxes, mut spinner) = build_probe_ui_boxes(&report, w, h);
-    let mut base_canvas = vec![0u8; (w * h * 4) as usize];
-    render_ui_boxes_rgba8(&mut base_canvas, w, h, clear, &boxes);
-    let mut canvas = base_canvas.clone();
-    draw_spinner_rgba8(
-        &mut canvas,
-        w,
-        h,
-        spinner.0,
-        spinner.1,
-        spinner.2,
-        2.5,
-        0.0,
-        [44, 62, 92, 255],
-        [96, 220, 255, 255],
-    );
+    let mut ui = ApkUiController::boot(bytes, fuel, w, h)?;
+    {
+        let report = ui.report();
+        println!(
+            "package={} launcher={} executed_steps={} ui_layout={:?}",
+            report.package, report.launcher, report.executed_steps, report.layout_id
+        );
+        if let Some(stop) = &report.stop {
+            println!(
+                "status=STOPPED class={} method={} pc={} reason={}",
+                stop.class, stop.method, stop.pc, stop.reason
+            );
+        }
+    }
+
+    let mut canvas = Vec::new();
+    ui.render_frame(0.0, &mut canvas);
 
     let mut gl = GuestGlesContext::new();
     if headless {
@@ -761,7 +340,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         println!(
             "backend={:?} ui_boxes={} size={}x{} headless=true",
             gl.backend_kind(),
-            boxes.len(),
+            ui.scene().boxes.len(),
             w,
             h
         );
@@ -769,31 +348,15 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     }
 
     gl.try_enable_angle()?;
-    let title = format!("a64_runtime - {}", report.package);
+    let title = format!("a64_runtime - {}", ui.report().package);
     gl.create_visible_window_surface(&title, w, h)?;
     if let Some((sw, sh)) = gl.surface_dimensions()
         && (sw, sh) != (w, h)
     {
         w = sw;
         h = sh;
-        let (nb, ns) = build_probe_ui_boxes(&report, w, h);
-        boxes = nb;
-        spinner = ns;
-        base_canvas = vec![0u8; (w * h * 4) as usize];
-        render_ui_boxes_rgba8(&mut base_canvas, w, h, clear, &boxes);
-        canvas = base_canvas.clone();
-        draw_spinner_rgba8(
-            &mut canvas,
-            w,
-            h,
-            spinner.0,
-            spinner.1,
-            spinner.2,
-            2.5,
-            0.0,
-            [44, 62, 92, 255],
-            [96, 220, 255, 255],
-        );
+        ui.resize(w, h);
+        ui.render_frame(0.0, &mut canvas);
     }
     let _ = gl.egl_swap_interval(1);
     gl.render_rgba8_frame(&canvas, w, h)?;
@@ -804,64 +367,12 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     gl.present_rgba8_frame(&canvas, w, h)?;
 
     let mut queue = InputEventQueue::new(64)?;
-    let mut selected: Option<(usize, String)> = None;
     let mut frame_idx: u64 = 1;
-    let rebuild_scene = |boxes: &[a64_runtime::guest_gles_bridge::UiBox],
-                         sel: Option<&(usize, String)>,
-                         w: u32,
-                         h: u32,
-                         out: &mut [u8]| {
-        if let Some((idx, _)) = sel.filter(|&&(i, _)| i > 0 && i + 1 < boxes.len()) {
-            let mut active = boxes.to_vec();
-            let picked = active[*idx].label.clone();
-            active[*idx].border_rgba = [255, 214, 74, 255];
-            let max_cols = ((w as i32 - 44).max(12) / 6) as usize;
-            if let Some(footer) = active.last_mut() {
-                footer.label = truncate_ascii(&format!("SELECTED: {picked}"), max_cols);
-                footer.text_rgba = [255, 224, 120, 255];
-            }
-            render_ui_boxes_rgba8(out, w, h, clear, &active);
-        } else {
-            render_ui_boxes_rgba8(out, w, h, clear, boxes);
-        }
-    };
     loop {
         let _ = gl.pump_window_events(&mut queue)?;
-        let mut scene_dirty = false;
         while let Some(ev) = queue.poll() {
-            match ev {
-                InputEvent::Key {
-                    action: KeyAction::Down,
-                    key_code: 0x1B,
-                    ..
-                } => return Ok(()),
-                InputEvent::Touch {
-                    action: TouchAction::Down,
-                    x,
-                    y,
-                    ..
-                } => {
-                    let (px, py) = (x as i32, y as i32);
-                    let hit = boxes
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .take(boxes.len().saturating_sub(2))
-                        .rev()
-                        .find(|(_, b)| {
-                            !b.label.is_empty()
-                                && px >= b.x
-                                && px < b.x + b.w
-                                && py >= b.y
-                                && py < b.y + b.h
-                        })
-                        .map(|(i, b)| (i, b.label.clone()));
-                    if hit != selected {
-                        selected = hit;
-                        scene_dirty = true;
-                    }
-                }
-                _ => {}
+            if ui.handle_event(ev)?.exit_requested {
+                return Ok(());
             }
         }
         if gl.close_requested() {
@@ -870,44 +381,10 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         if let Some((nw, nh)) = gl.handle_window_resize()? {
             w = nw;
             h = nh;
-            let (nb, ns) = build_probe_ui_boxes(&report, w, h);
-            boxes = nb;
-            spinner = ns;
-            selected = selected.and_then(|(old_idx, old_lbl)| {
-                if old_idx > 0 && old_idx + 1 < boxes.len() && boxes[old_idx].label == old_lbl {
-                    Some((old_idx, old_lbl))
-                } else {
-                    boxes
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .take(boxes.len().saturating_sub(2))
-                        .find(|(_, b)| !b.label.is_empty() && b.label == old_lbl)
-                        .map(|(i, b)| (i, b.label.clone()))
-                }
-            });
-            base_canvas = vec![0u8; (w * h * 4) as usize];
-            rebuild_scene(&boxes, selected.as_ref(), w, h, &mut base_canvas);
-            canvas.resize(base_canvas.len(), 0);
-            scene_dirty = false;
+            ui.resize(w, h);
         }
-        if scene_dirty {
-            rebuild_scene(&boxes, selected.as_ref(), w, h, &mut base_canvas);
-        }
-        canvas.copy_from_slice(&base_canvas);
         let phase = (frame_idx as f32) * 0.14;
-        draw_spinner_rgba8(
-            &mut canvas,
-            w,
-            h,
-            spinner.0,
-            spinner.1,
-            spinner.2,
-            2.5,
-            phase,
-            [44, 62, 92, 255],
-            [96, 220, 255, 255],
-        );
+        ui.render_frame(phase, &mut canvas);
         gl.present_rgba8_frame(&canvas, w, h)?;
         frame_idx = frame_idx.wrapping_add(1);
         std::thread::sleep(std::time::Duration::from_millis(16));
