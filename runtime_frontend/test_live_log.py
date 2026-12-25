@@ -35,6 +35,22 @@ class TailTest(unittest.TestCase):
         self.assertEqual(self.tail.poll(), Update("fresh\n", reset=True))
         self.assertEqual(self.path.read_bytes(), b"fresh\n")
 
+    def test_full_single_line_that_fits_the_reset_read_budget(self):
+        for size in (MAX_READ - CHECK_BYTES, MAX_READ - CHECK_BYTES + 1, MAX_READ):
+            with self.subTest(size=size):
+                content = b"x" * (size - 1) + b"\n"
+                self.path.write_bytes(content)
+                tail = LogTail(self.path)
+                first = tail.poll()
+                self.assertEqual(len(first.text), size)
+                self.assertEqual(first, Update(content.decode("ascii"), reset=True))
+                self.assertEqual(tail.poll(), Update())
+                self.assertEqual(self.path.read_bytes(), content)
+                with self.path.open("ab") as fp:
+                    fp.write(b"after\n")
+                self.assertEqual(tail.poll(), Update("after\n"))
+                self.assertEqual(tail.poll(), Update())
+
     def test_initial_tail_skips_only_the_split_crlf_separator(self):
         # The bounded first window has room for the trailing LF but not its CR.
         capacity = MAX_READ - CHECK_BYTES - 1

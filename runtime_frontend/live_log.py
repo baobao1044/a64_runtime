@@ -67,10 +67,17 @@ class LogTail:
                     or read_at(self._offset - len(self._seam), len(self._seam)) != self._seam
                 )
             if reset:
-                head = read_at(0, min(size, CHECK_BYTES))
-                start = max(0, size - remaining + (size > remaining))
-                boundary = read_at(start - 1, 1) if start else b"\n"
-                raw = read_at(start, min(size - start, remaining))
+                if size <= remaining:
+                    # The entire file fits: derive the head sample from this read.
+                    start = 0
+                    boundary = b"\n"
+                    raw = read_at(0, size)
+                    head = raw[:CHECK_BYTES]
+                else:
+                    head = read_at(0, min(size, CHECK_BYTES))
+                    start = max(0, size - remaining + (size > remaining))
+                    boundary = read_at(start - 1, 1) if start else b"\n"
+                    raw = read_at(start, min(size - start, remaining))
                 visible = raw
                 if start and boundary == b"\r" and raw.startswith(b"\n"):
                     # The bounded reset window starts inside one CRLF separator.
