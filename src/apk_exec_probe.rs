@@ -8626,6 +8626,30 @@ impl<'a> Vm<'a> {
                 ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
+            ("Landroid/app/ActivityManager$MemoryInfo;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/ActivityManager;",
+                "getMemoryInfo",
+                "(Landroid/app/ActivityManager$MemoryInfo;)V",
+            ) => {
+                // Report the sandboxed GuestMemory budget honestly (not host physical RAM).
+                if let Some(Value::Obj(mid)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*mid)
+                {
+                    let cls = "Landroid/app/ActivityManager$MemoryInfo;".to_owned();
+                    let total = crate::guest_mem::MAX_MAPPED_BYTES as u64;
+                    obj.fields.insert((cls.clone(), "totalMem".into()), Value::Wide(total));
+                    obj.fields.insert((cls.clone(), "availMem".into()), Value::Wide(total / 2));
+                    obj.fields.insert((cls.clone(), "threshold".into()), Value::Wide(total / 16));
+                    obj.fields.insert((cls, "lowMemory".into()), Value::Int(0));
+                }
+                self.record_call(
+                    "hook ActivityManager.getMemoryInfo() -> 256 MiB [sandboxed]".into(),
+                );
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Landroid/app/ActivityManager;", "setProcessStateSummary", "([B)V") => {
                 self.record_call("hook ActivityManager.setProcessStateSummary() [sandboxed]".into());
                 return Ok(Some(CallOutcome::Returned(None)));

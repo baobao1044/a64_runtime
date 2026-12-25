@@ -41,6 +41,7 @@ const PT_TLS: u32 = 7;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 
 // Dynamic tags
 const DT_NULL: u64 = 0;
@@ -1272,7 +1273,7 @@ fn parse_dso<'a>(soname: &str, bytes: &'a [u8]) -> R<ParsedDso<'a>> {
         let p_align = u64_at(p, 48);
 
         match p_type {
-            PT_NULL | PT_LOAD | PT_NOTE | PT_PHDR | PT_GNU_EH_FRAME => {}
+            PT_NULL | PT_LOAD | PT_NOTE | PT_PHDR | PT_GNU_EH_FRAME | PT_GNU_PROPERTY => {}
             PT_GNU_STACK => {
                 if p_flags & PF_X != 0 {
                     return Err(DynlinkError::Format("executable PT_GNU_STACK unsupported"));

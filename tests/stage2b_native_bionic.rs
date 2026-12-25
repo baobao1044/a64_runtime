@@ -6164,3 +6164,65 @@ fn wave17_libroblox_relocate_link_and_init_array_dbt_probe() {
         println!("  stop {idxs:?}: {reason}");
     }
 }
+
+#[test]
+fn fdroid_chromium_libchrome_so_audit_probe() {
+    let apk_path = std::path::Path::new(
+        r"c:\Users\Admin\Downloads\org.chromium.chrome.fdroid_819506004.apk",
+    );
+    if !apk_path.exists() {
+        return;
+    }
+    let apk = std::fs::read(apk_path).expect("read chromium apk");
+    let eocd_pos = apk
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("EOCD");
+    let cd_size =
+        u32::from_le_bytes(apk[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(apk[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let target = b"lib/arm64-v8a/libchrome.so";
+    let mut p = cd_off;
+    let mut found = None;
+    while p + 46 <= cd_off + cd_size {
+        if &apk[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes(apk[p + 10..p + 12].try_into().unwrap());
+        let comp_sz = u32::from_le_bytes(apk[p + 20..p + 24].try_into().unwrap()) as usize;
+        let uncomp_sz = u32::from_le_bytes(apk[p + 24..p + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(apk[p + 28..p + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(apk[p + 30..p + 32].try_into().unwrap()) as usize;
+        let comm_len = u16::from_le_bytes(apk[p + 32..p + 34].try_into().unwrap()) as usize;
+        let lfh_off = u32::from_le_bytes(apk[p + 42..p + 46].try_into().unwrap()) as usize;
+        if &apk[p + 46..p + 46 + name_len] == target {
+            found = Some((method, comp_sz, uncomp_sz, lfh_off));
+            break;
+        }
+        p += 46 + name_len + extra_len + comm_len;
+    }
+    let (method, comp_sz, uncomp_sz, lfh_off) = found.expect("libchrome.so entry");
+    let ln = u16::from_le_bytes(apk[lfh_off + 26..lfh_off + 28].try_into().unwrap()) as usize;
+    let le = u16::from_le_bytes(apk[lfh_off + 28..lfh_off + 30].try_into().unwrap()) as usize;
+    let data_start = lfh_off + 30 + ln + le;
+    let raw = &apk[data_start..data_start + comp_sz];
+    let so = match method {
+        0 => raw.to_vec(),
+        8 => a64_runtime::deflate::inflate_raw(raw, uncomp_sz).expect("inflate libchrome.so"),
+        other => panic!("unexpected zip method {other}"),
+    };
+    let imports = BionicJniBridge::bionic_imports();
+    let audit = elf_dynlink::audit_dso("libchrome.so", &so, &imports).expect("audit libchrome.so");
+    println!(
+        "libchrome.so audit OK: needed={} android_rela={} total_relas={} resolved={} unresolved={}",
+        audit.needed.len(),
+        audit.android_rela_count,
+        audit.rela_count,
+        audit.resolved_imports.len(),
+        audit.unresolved_imports.len(),
+    );
+    println!("  needed: {:?}", audit.needed);
+    println!("  unresolved: {:?}", audit.unresolved_imports);
+    assert_eq!(audit.needed.len(), 10);
+    assert!(audit.rela_count > 290_000, "RELR relocs must be decoded");
+}
