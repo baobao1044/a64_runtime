@@ -4,7 +4,7 @@
 //! or CRC-checked; structural validation applies to the entire archive.
 use std::{borrow::Cow, collections::BTreeSet, error::Error, fmt};
 
-const MAX_APK: usize = 256 << 20;
+const MAX_APK: usize = 512 << 20;
 const MAX_TARGET: usize = crate::deflate::MAX_INFLATED;
 const MAX_SMALL_ASSET: usize = 64 * 1024;
 const MAX_RES_XML: usize = 1_048_576;

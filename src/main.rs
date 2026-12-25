@@ -199,13 +199,13 @@ fn run_apk_probe_cmd(
     fuel: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_APK + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("probe APK exceeds 256 MiB".into());
+        return Err("probe APK exceeds 512 MiB".into());
     }
     if let Some(out) = svg_out
         && out.extension().and_then(std::ffi::OsStr::to_str) != Some("svg")
@@ -526,7 +526,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         GuestGlesContext, InputEventQueue, MAX_SURFACE_DIM, draw_spinner_rgba8,
         render_ui_boxes_rgba8,
     };
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     const DEFAULT_FUEL: u64 = 100_000;
     const MAX_FUEL: u64 = 500_000;
 
@@ -569,7 +569,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         .take(MAX_APK + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("probe APK exceeds 256 MiB".into());
+        return Err("probe APK exceeds 512 MiB".into());
     }
     let report = a64_runtime::apk_exec_probe::run_apk_probe(&bytes, fuel)?;
     println!(
@@ -675,13 +675,13 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
 }
 
 fn verify_v3_apk(path: &std::path::Path, sdk: u32) -> Result<(), Box<dyn Error>> {
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_APK + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("verification input exceeds 256 MiB".into());
+        return Err("verification input exceeds 512 MiB".into());
     }
     let receipt = a64_runtime::verified_v3::verify_apk_v3(&bytes, sdk)
         .map_err(|err| format!("APK v3 verification failed: {err:?}"))?;
@@ -705,12 +705,12 @@ fn verify_v3_apk(path: &std::path::Path, sdk: u32) -> Result<(), Box<dyn Error>>
 }
 
 fn run_apk_smoke(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_APK + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("smoke-test APK exceeds 256 MiB".into());
+        return Err("smoke-test APK exceeds 512 MiB".into());
     }
     let dex = apk::read_classes_dex(&bytes).map_err(|e| format!("APK: {e:?}"))?;
     let method = dex::find_static_i32_method(dex.as_ref(), "Lcom/example/smoke/Smoke;", "answer")
@@ -937,13 +937,13 @@ fn run_private_service_worker(path: &std::path::Path) -> Result<(), Box<dyn Erro
 }
 
 fn inspect_resource_label(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    const LIMIT: u64 = 256 * 1024 * 1024;
+    const LIMIT: u64 = 512 * 1024 * 1024;
     let mut data = Vec::new();
     std::fs::File::open(path)?
         .take(LIMIT + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
-        return Err("resource inspection limited to 256 MiB APKs".into());
+        return Err("resource inspection limited to 512 MiB APKs".into());
     }
     let (id, label) = a64_runtime::apk_label::read_application_label(&data)?;
     if label.chars().any(char::is_control) {
@@ -957,13 +957,13 @@ fn inspect_resource_label(path: &std::path::Path) -> Result<(), Box<dyn Error>> 
 }
 
 fn inspect_apk_manifest(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_APK + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("manifest-test APK exceeds 256 MiB".into());
+        return Err("manifest-test APK exceeds 512 MiB".into());
     }
     let data = apk::read_manifest(&bytes).map_err(|e| format!("APK: {e:?}"))?;
     let info = a64_runtime::manifest::inspect_manifest(data.as_ref())
@@ -1120,13 +1120,13 @@ fn elf_dbt_smoke(
 }
 
 fn apk_inventory_smoke(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    const MAX_APK: u64 = 256 * 1024 * 1024;
+    const MAX_APK: u64 = 512 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_APK + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_APK {
-        return Err("APK exceeds the 256 MiB CLI inventory limit".into());
+        return Err("APK exceeds the 512 MiB CLI inventory limit".into());
     }
     let meta = a64_runtime::apk_inventory::inspect_inventory(&bytes)
         .map_err(|e| format!("inventory: {e:?}"))?;

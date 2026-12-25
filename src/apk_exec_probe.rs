@@ -1793,6 +1793,19 @@ impl<'a> Vm<'a> {
         {
             return true;
         }
+        if sub == "Ljava/util/concurrent/LinkedBlockingDeque;"
+            && matches!(
+                target,
+                "Ljava/util/concurrent/BlockingDeque;"
+                    | "Ljava/util/concurrent/BlockingQueue;"
+                    | "Ljava/util/Deque;"
+                    | "Ljava/util/Queue;"
+                    | "Ljava/util/Collection;"
+                    | "Ljava/lang/Iterable;"
+            )
+        {
+            return true;
+        }
         if sub == "Ljava/util/ArrayDeque;"
             && matches!(
                 target,
@@ -3487,7 +3500,13 @@ impl<'a> Vm<'a> {
                     self.record_call(format!("hook HashSet.<init>() -> obj#{id}"));
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
-                "Ljava/util/concurrent/LinkedBlockingQueue;" => {
+                "Ljava/util/concurrent/LinkedBlockingQueue;"
+                | "Ljava/util/concurrent/LinkedBlockingDeque;" => {
+                    let kind = if class == "Ljava/util/concurrent/LinkedBlockingDeque;" {
+                        "LinkedBlockingDeque"
+                    } else {
+                        "LinkedBlockingQueue"
+                    };
                     let mut cap = MAX_COLLECTION_ITEMS;
                     let mut items = VecDeque::new();
                     if proto == "(I)V" {
@@ -3495,7 +3514,7 @@ impl<'a> Vm<'a> {
                         if req <= 0 {
                             let exc = self.alloc_exception(
                                 "Ljava/lang/IllegalArgumentException;",
-                                "LinkedBlockingQueue capacity must be > 0",
+                                &format!("{kind} capacity must be > 0"),
                             )?;
                             return Ok(Some(CallOutcome::Thrown(exc)));
                         }
@@ -3513,18 +3532,18 @@ impl<'a> Vm<'a> {
                                 if items.iter().any(Value::is_null_ref) {
                                     let exc = self.alloc_exception(
                                         "Ljava/lang/NullPointerException;",
-                                        "LinkedBlockingQueue does not allow null elements",
+                                        &format!("{kind} does not allow null elements"),
                                     )?;
                                     return Ok(Some(CallOutcome::Thrown(exc)));
                                 }
                                 if items.len() > MAX_COLLECTION_ITEMS {
-                                    return err("LinkedBlockingQueue exceeds item limit");
+                                    return err(&format!("{kind} exceeds item limit"));
                                 }
                             }
                             _ => {
                                 let exc = self.alloc_exception(
                                     "Ljava/lang/NullPointerException;",
-                                    "LinkedBlockingQueue(Collection) null argument",
+                                    &format!("{kind}(Collection) null argument"),
                                 )?;
                                 return Ok(Some(CallOutcome::Thrown(exc)));
                             }
@@ -3532,7 +3551,7 @@ impl<'a> Vm<'a> {
                     }
                     self.deques.insert(id, items);
                     self.blocking_queue_caps.insert(id, cap);
-                    self.record_call(format!("hook LinkedBlockingQueue.<init>() -> obj#{id}"));
+                    self.record_call(format!("hook {kind}.<init>() -> obj#{id}"));
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
                 "Ljava/util/ArrayDeque;" => {
@@ -3569,6 +3588,27 @@ impl<'a> Vm<'a> {
                     }
                     self.deques.insert(id, items);
                     self.record_call(format!("hook ArrayDeque.<init>() -> obj#{id}"));
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                "Ljava/util/concurrent/ThreadPoolExecutor;" => {
+                    let core = args.get(1).map_or(0, Value::as_i32);
+                    let max = args.get(2).map_or(0, Value::as_i32);
+                    let keep_alive = match args.get(3) {
+                        Some(Value::Wide(w)) => *w as i64,
+                        Some(v) => i64::from(v.as_i32()),
+                        None => 0,
+                    };
+                    if core < 0 || max <= 0 || max < core || keep_alive < 0 {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "ThreadPoolExecutor invalid pool arguments",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    self.executors.insert(id, false);
+                    self.record_call(format!(
+                        "hook ThreadPoolExecutor.<init>(core={core}, max={max}) -> obj#{id} [queued mode]"
+                    ));
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
                 _ => {}
@@ -8354,6 +8394,15 @@ impl<'a> Vm<'a> {
                 ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
+            (
+                "Ljava/util/concurrent/Executors;",
+                "defaultThreadFactory",
+                "()Ljava/util/concurrent/ThreadFactory;",
+            ) => {
+                let id = self.alloc("Ljava/util/concurrent/Executors$DefaultThreadFactory;")?;
+                self.record_call(format!("hook Executors.defaultThreadFactory() -> obj#{id}"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
             ("Landroid/app/Activity;", "getIntent", "()Landroid/content/Intent;") => {
                 let id = self.ensure_launcher_intent()?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
@@ -8876,6 +8925,29 @@ impl<'a> Vm<'a> {
         {
             return Ok(outcome);
         }
+        // Check modeled Java array .clone() -> shallow copy of HeapArr.
+        if let Some(Value::Arr(arr_id)) = args.first()
+            && sig.name == "clone"
+            && sig.proto == "()Ljava/lang/Object;"
+            && sig.class.starts_with('[')
+        {
+            if self.arrays.len() >= MAX_ARRAYS {
+                return err("probe array heap limit reached");
+            }
+            let Some(src) = self.arrays.get(*arr_id) else {
+                let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "array null")?;
+                return Ok(CallOutcome::Thrown(exc));
+            };
+            let cloned = HeapArr {
+                desc: src.desc.clone(),
+                is_wide: src.is_wide,
+                wide_items: src.wide_items.clone(),
+                items: src.items.clone(),
+            };
+            let new_id = self.arrays.len();
+            self.arrays.push(cloned);
+            return Ok(CallOutcome::Returned(Some(Value::Arr(new_id))));
+        }
         // Check modeled ExecutorService / Executor instances.
         if let Some(Value::Obj(id)) = args.first()
             && self.executors.contains_key(id)
@@ -8949,6 +9021,29 @@ impl<'a> Vm<'a> {
                 }
                 _ => {}
             }
+        }
+        // Check modeled Executors$DefaultThreadFactory instances.
+        if let Some(Value::Obj(id)) = args.first()
+            && self
+                .heap
+                .get(*id)
+                .is_some_and(|o| o.class == "Ljava/util/concurrent/Executors$DefaultThreadFactory;")
+            && sig.name == "newThread"
+            && sig.proto == "(Ljava/lang/Runnable;)Ljava/lang/Thread;"
+        {
+            let target = args.get(1).cloned().unwrap_or(Value::Null);
+            let cls = "Ljava/lang/Thread;".to_owned();
+            let tid = self.alloc(&cls)?;
+            let name = format!("pool-1-thread-{tid}");
+            if let Some(obj) = self.heap.get_mut(tid) {
+                obj.fields.insert((cls.clone(), "name".into()), Value::Str(name.clone()));
+                obj.fields.insert((cls.clone(), "target".into()), target);
+                obj.fields.insert((cls, "daemon".into()), Value::Int(0));
+            }
+            self.record_call(format!(
+                "hook DefaultThreadFactory.newThread(obj#{id}) -> Thread#{tid} ({name:?})"
+            ));
+            return Ok(CallOutcome::Returned(Some(Value::Obj(tid))));
         }
         // Check modeled collection / iterator ops across concrete and interface descriptors.
         if let Some(outcome) = self.handle_collection_op(

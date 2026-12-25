@@ -236,12 +236,19 @@ fn xml_name(strings: &[String], i: u32) -> R<&str> {
     }
     Ok(name)
 }
-fn namespace<'a>(strings: &'a [String], i: u32, ns: &[(u32, u32, usize)]) -> R<Option<&'a str>> {
+fn namespace<'a>(
+    strings: &'a [String],
+    i: u32,
+    ns: &[(u32, u32, usize)],
+    allow_implicit_android: bool,
+) -> R<Option<&'a str>> {
     if i == NO {
         return Ok(None);
     }
     let uri = xml_name(strings, i)?;
-    if !ns.iter().any(|&(_, u, _)| strings[u as usize] == uri) {
+    if !ns.iter().any(|&(_, u, _)| strings[u as usize] == uri)
+        && !(allow_implicit_android && uri == ANDROID)
+    {
         return bad("undeclared namespace URI");
     }
     Ok(Some(uri))
@@ -266,6 +273,7 @@ fn attrs<'a>(
     tag: Option<&str>,
     map: &[u32],
     mode: AttrMode,
+    allow_implicit_android: bool,
 ) -> R<NodeAttrs<'a>> {
     let identity_root = mode == AttrMode::Identity;
     let declaration = mode == AttrMode::Permission;
@@ -284,7 +292,7 @@ fn attrs<'a>(
     let mut seen = HashSet::new();
     for i in 0..count {
         let p = h + off + size * i;
-        let uri = namespace(sp, read32(c, p)?, ns)?;
+        let uri = namespace(sp, read32(c, p)?, ns, allow_implicit_android)?;
         let name_idx = read32(c, p + 4)?;
         let name = xml_name(sp, name_idx)?;
         if !seen.insert((uri, name)) {
@@ -691,7 +699,11 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                 }
                 let ixns = read32(c, head)?;
                 let ixname = read32(c, head + 4)?;
-                let uri = namespace(pool, ixns, &ns)?;
+                let allow_implicit_android = matches!(
+                    inspect,
+                    Inspect::Launcher | Inspect::ApplicationName | Inspect::Activities
+                );
+                let uri = namespace(pool, ixns, &ns, allow_implicit_android)?;
                 let tag = xml_name(pool, ixname)?;
                 let tag = if uri.is_none() { Some(tag) } else { None };
                 let direct_manifest_child = matches!(
@@ -762,7 +774,16 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                 } else {
                     None
                 };
-                let a = attrs(c, head, pool, &ns, tag, map.as_deref().unwrap_or(&[]), mode)?;
+                let a = attrs(
+                    c,
+                    head,
+                    pool,
+                    &ns,
+                    tag,
+                    map.as_deref().unwrap_or(&[]),
+                    mode,
+                    allow_implicit_android,
+                )?;
                 if label_application || service_application {
                     if application {
                         return bad("multiple applications");

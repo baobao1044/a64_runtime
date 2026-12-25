@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-const APK_MAX: usize = 256 * 1024 * 1024;
+const APK_MAX: usize = 512 * 1024 * 1024;
 const BLOCK_MAX: usize = 1024 * 1024;
 const SIGNED_DATA_MAX: usize = 64 * 1024;
 const CERT_MAX: usize = 16 * 1024;
