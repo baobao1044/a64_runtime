@@ -35,8 +35,9 @@ class LogTail:
         self._decoder = self._new_decoder()
 
     @staticmethod
-    def _new_decoder():
-        decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+    def _new_decoder(at_file_start=True):
+        encoding = "utf-8-sig" if at_file_start else "utf-8"
+        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         return io.IncrementalNewlineDecoder(decoder, translate=True)
 
     def poll(self):
@@ -95,7 +96,8 @@ class LogTail:
                         # With no confirmed separator (including an unresolved
                         # final CR), show the giant line's UTF-8-safe suffix.
                         visible = raw.lstrip(bytes(range(0x80, 0xC0)))
-                self._decoder = self._new_decoder()
+                # Only a BOM at physical byte zero is a file signature.
+                self._decoder = self._new_decoder(at_file_start=(start == 0))
                 self._head = head
                 self._seam = raw[-CHECK_BYTES:]
                 self._offset = start + len(raw)

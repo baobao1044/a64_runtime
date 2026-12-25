@@ -51,6 +51,30 @@ class TailTest(unittest.TestCase):
                 self.assertEqual(tail.poll(), Update("after\n"))
                 self.assertEqual(tail.poll(), Update())
 
+    def test_byte_order_mark_is_a_signature_only_at_file_start(self):
+        bom = b"\xef\xbb\xbf"
+        # The real byte-zero signature can arrive across two polls.
+        self.path.write_bytes(bom[:2])
+        self.assertEqual(self.tail.poll(), Update(reset=True))
+        with self.path.open("ab") as fp:
+            fp.write(bom[2:] + b"first\n" + bom + b"appended\n")
+        self.assertEqual(self.tail.poll(), Update("first\n\ufeffappended\n"))
+
+        capacity = MAX_READ - CHECK_BYTES - 1
+        hidden = b"p" * (CHECK_BYTES + 1) + b"\n"
+        record = bom + b"section\r\n"
+        retained = record + b"x" * (capacity - len(record) - 1) + b"\n"
+        content = hidden + retained
+        self.assertEqual(len(content), MAX_READ + 1)
+        self.path.write_bytes(content)
+        tail = LogTail(self.path)
+        first = tail.poll()
+        expected = retained.decode("utf-8").replace("\r\n", "\n")
+        self.assertEqual(first.text[:8], "\ufeffsection")
+        self.assertEqual(first, Update(expected, reset=True))
+        self.assertEqual(tail.poll(), Update())
+        self.assertEqual(self.path.read_bytes(), content)
+
     def test_initial_tail_skips_only_the_split_crlf_separator(self):
         # The bounded first window has room for the trailing LF but not its CR.
         capacity = MAX_READ - CHECK_BYTES - 1
