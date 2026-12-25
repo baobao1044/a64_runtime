@@ -2719,6 +2719,34 @@ impl<'a> Vm<'a> {
         }
     }
 
+    fn alloc_application_info(&mut self) -> Result<usize, ProbeError> {
+        let cls = "Landroid/content/pm/ApplicationInfo;".to_owned();
+        let id = self.alloc(&cls)?;
+        let pkg = self.package.clone();
+        if let Some(obj) = self.heap.get_mut(id) {
+            obj.fields.insert((cls.clone(), "packageName".into()), Value::Str(pkg.clone()));
+            obj.fields.insert((cls.clone(), "processName".into()), Value::Str(pkg.clone()));
+            obj.fields.insert(
+                (cls.clone(), "dataDir".into()),
+                Value::Str(format!("/data/user/0/{pkg}")),
+            );
+            obj.fields.insert(
+                (cls.clone(), "nativeLibraryDir".into()),
+                Value::Str(format!("/data/app/{pkg}/lib/arm64")),
+            );
+            obj.fields.insert(
+                (cls.clone(), "sourceDir".into()),
+                Value::Str(format!("/data/app/{pkg}/base.apk")),
+            );
+            obj.fields.insert(
+                (cls.clone(), "publicSourceDir".into()),
+                Value::Str(format!("/data/app/{pkg}/base.apk")),
+            );
+            obj.fields.insert((cls, "flags".into()), Value::Int(0));
+        }
+        Ok(id)
+    }
+
     fn alloc_sandboxed_file(&mut self, path: &str) -> Result<usize, ProbeError> {
         let id = self.alloc("Ljava/io/File;")?;
         if let Some(obj) = self.heap.get_mut(id) {
@@ -7983,6 +8011,38 @@ impl<'a> Vm<'a> {
             ("Landroid/util/Log;", "println", "(ILjava/lang/String;Ljava/lang/String;)I") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
+            ("Ljava/lang/System;", "mapLibraryName", "(Ljava/lang/String;)Ljava/lang/String;") => {
+                let Some(val) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "System.mapLibraryName(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if val.is_null_ref() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "System.mapLibraryName(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let name = self.value_to_java_string(val);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(format!(
+                    "lib{name}.so"
+                ))))));
+            }
+            ("Ljava/util/Locale;", "getDefault", "()Ljava/util/Locale;") => {
+                // Fixed Locale.ROOT model (never reads host/user locale).
+                let cls = "Ljava/util/Locale;".to_owned();
+                let id = self.alloc(&cls)?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls.clone(), "language".into()), Value::Str(String::new()));
+                    obj.fields.insert((cls.clone(), "country".into()), Value::Str(String::new()));
+                    obj.fields.insert((cls, "variant".into()), Value::Str(String::new()));
+                }
+                self.record_call(format!("hook Locale.getDefault() -> obj#{id} [Locale.ROOT]"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
             ("Ljava/lang/System;", "nanoTime", "()J") => {
                 let ns = 1_000_000_000u64.saturating_add(self.steps.saturating_mul(1_000_000));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ns)))));
@@ -8309,6 +8369,66 @@ impl<'a> Vm<'a> {
                 {
                     return Ok(Some(outcome));
                 }
+            }
+            ("Landroid/os/Process;", "isIsolated", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+            ) => {
+                let id = self.alloc("Landroid/content/pm/PackageManager;")?;
+                self.record_call(format!("hook Context.getPackageManager() -> obj#{id} [sandboxed]"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "getApplicationInfo", "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;") => {
+                let pkg = args.get(1).map_or_else(String::new, |v| self.value_to_java_string(v));
+                if pkg != self.package {
+                    let exc = self.alloc_exception(
+                        "Landroid/content/pm/PackageManager$NameNotFoundException;",
+                        &format!("package not installed: {pkg}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let id = self.alloc_application_info()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;") => {
+                let pkg = args.get(1).map_or_else(String::new, |v| self.value_to_java_string(v));
+                if pkg != self.package {
+                    let exc = self.alloc_exception(
+                        "Landroid/content/pm/PackageManager$NameNotFoundException;",
+                        &format!("package not installed: {pkg}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let app_info = self.alloc_application_info()?;
+                let cls = "Landroid/content/pm/PackageInfo;".to_owned();
+                let id = self.alloc(&cls)?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls.clone(), "packageName".into()), Value::Str(pkg));
+                    obj.fields.insert((cls.clone(), "applicationInfo".into()), Value::Obj(app_info));
+                    obj.fields.insert((cls.clone(), "versionCode".into()), Value::Int(0));
+                    obj.fields.insert((cls, "versionName".into()), Value::Null);
+                }
+                self.record_call(format!("hook PackageManager.getPackageInfo({:?}) -> obj#{id}", self.package));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getApplicationInfo",
+                "()Landroid/content/pm/ApplicationInfo;",
+            ) => {
+                let id = self.alloc_application_info()?;
+                self.record_call(format!("hook Context.getApplicationInfo() -> obj#{id} [sandboxed]"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             (
                 "Landroid/app/Application;",
