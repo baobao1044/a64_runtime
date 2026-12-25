@@ -11,6 +11,10 @@ const POOL: u16 = 0x0001;
 const PACKAGE: u16 = 0x0200;
 const TYPE: u16 = 0x0201;
 const TYPE_SPEC: u16 = 0x0202;
+const LIBRARY: u16 = 0x0203;
+const OVERLAYABLE: u16 = 0x0204;
+const OVERLAYABLE_POLICY: u16 = 0x0205;
+const STAGED_ALIAS: u16 = 0x0206;
 const NO_ENTRY: u32 = u32::MAX;
 const MAX_TABLE: usize = 64 * 1024 * 1024;
 const MAX_POOL_STRINGS: usize = 524_288;
@@ -104,6 +108,14 @@ struct Pool<'a> {
 }
 impl<'a> Pool<'a> {
     fn parse(chunk: Chunk<'a>) -> R<Self> {
+        Self::parse_inner(chunk, true)
+    }
+
+    fn parse_prevalidated(chunk: Chunk<'a>) -> R<Self> {
+        Self::parse_inner(chunk, false)
+    }
+
+    fn parse_inner(chunk: Chunk<'a>, validate_records: bool) -> R<Self> {
         chunk.require(POOL)?;
         if chunk.header != 28 {
             return Err(Unsupported("string pool header size"));
@@ -157,23 +169,27 @@ impl<'a> Pool<'a> {
             utf8: flags & 0x100 != 0,
             count,
         };
-        // The indexes may be unsorted or exact aliases; process distinct
-        // offsets once and reject starts inside another record.
-        let mut distinct = pool
-            .offsets
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|a| usize::try_from(u32::from_le_bytes(*a)).map_err(|_| Limit("string offset")))
-            .collect::<R<Vec<_>>>()?;
-        distinct.sort_unstable();
-        distinct.dedup();
-        let mut end = 0;
-        for offset in distinct {
-            if offset < end {
-                return Err(Format("overlapping string records"));
+        if validate_records {
+            // The indexes may be unsorted or exact aliases; process distinct
+            // offsets once and reject starts inside another record.
+            let mut distinct = pool
+                .offsets
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|a| {
+                    usize::try_from(u32::from_le_bytes(*a)).map_err(|_| Limit("string offset"))
+                })
+                .collect::<R<Vec<_>>>()?;
+            distinct.sort_unstable();
+            distinct.dedup();
+            let mut end = 0;
+            for offset in distinct {
+                if offset < end {
+                    return Err(Format("overlapping string records"));
+                }
+                end = pool.decode(offset)?.1;
             }
-            end = pool.decode(offset)?.1;
         }
         Ok(pool)
     }
@@ -335,16 +351,91 @@ fn utf16_length(data: &[u8], pos: &mut usize) -> R<usize> {
     Ok(len)
 }
 
-/// Resolve an exact numeric ID from one ordinary string type and its sole
-/// default config. Follows bounded `TYPE_REFERENCE` aliases up to `MAX_REF_DEPTH`.
-/// The returned contents are not an APK authentication or an app launch.
-pub fn resolve_string(table: &[u8], resource_id: u32) -> R<String> {
-    resolve_text_entry(table, resource_id, "string")
+/// Pre-validated immutable borrow of a `resources.arsc` table so repeated
+/// string/layout/bool lookups skip redundant O(N) full-pool re-scans while
+/// Rust's borrow checker statically prevents underlying byte mutation.
+#[derive(Clone, Copy)]
+pub struct ValidatedArsc<'a> {
+    table: &'a [u8],
 }
 
-/// Resolve an exact layout resource ID to a validated `res/.../*.xml` path.
-pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
-    let s = resolve_text_entry(table, resource_id, "layout")?;
+impl<'a> ValidatedArsc<'a> {
+    pub fn new(table: &'a [u8]) -> R<Self> {
+        if table.len() > MAX_TABLE {
+            return Err(Limit("table byte count"));
+        }
+        let mut pos = 0;
+        let top = Chunk::take(table, &mut pos)?.require(TABLE)?;
+        if pos != table.len() {
+            return Err(Format("bytes after resource table"));
+        }
+        let pkg_count = u32_at(table, 8)?;
+        if top.header != 12 || pkg_count == 0 || pkg_count > 64 {
+            return Err(Unsupported("unsupported resource package count"));
+        }
+        let mut pos = top.header;
+        let _global = Pool::parse(Chunk::take(top.bytes, &mut pos)?)?;
+        let mut seen_ids = Vec::with_capacity(pkg_count as usize);
+        for _ in 0..pkg_count {
+            let pkg_chunk = Chunk::take(top.bytes, &mut pos)?.require(PACKAGE)?;
+            let b = pkg_chunk.bytes;
+            let pid = u8::try_from(u32_at(b, 8)?).map_err(|_| Format("package ID"))?;
+            if pid == 0 {
+                return Err(Format("zero package ID"));
+            }
+            if seen_ids.contains(&pid) {
+                return Err(Format("duplicate resource package ID"));
+            }
+            seen_ids.push(pid);
+            if !matches!(pkg_chunk.header, 284 | 288) {
+                return Err(Unsupported("resource package header size"));
+            }
+            if pkg_chunk.header == 288 && u32_at(b, 284)? != 0 {
+                return Err(Unsupported("package type ID offset"));
+            }
+            let mut p = pkg_chunk.header;
+            if word(b, 268)? != p {
+                return Err(Format("type string pool package offset"));
+            }
+            let types = Pool::parse(Chunk::take(b, &mut p)?)?;
+            if word(b, 276)? != p {
+                return Err(Format("key string pool package offset"));
+            }
+            let keys = Pool::parse(Chunk::take(b, &mut p)?)?;
+            if word(b, 272)? > types.count || word(b, 280)? > keys.count {
+                return Err(Format("public type/key count"));
+            }
+        }
+        if pos != table.len() {
+            return Err(Unsupported("additional resource table chunks"));
+        }
+        Ok(Self { table })
+    }
+
+    pub fn resolve_string(&self, resource_id: u32) -> R<String> {
+        match resolve_entry_inner(self.table, resource_id, "string", true)? {
+            ResolvedEntry::Text(text) => Ok(text),
+            _ => Err(Unsupported("resource value is not TYPE_STRING")),
+        }
+    }
+
+    pub fn resolve_layout_path(&self, resource_id: u32) -> R<String> {
+        let s = match resolve_entry_inner(self.table, resource_id, "layout", true)? {
+            ResolvedEntry::Text(text) => text,
+            _ => return Err(Unsupported("resource value is not TYPE_STRING")),
+        };
+        validate_layout_path(s)
+    }
+
+    pub fn read_bool_resource(&self, resource_id: u32) -> R<bool> {
+        match resolve_entry_inner(self.table, resource_id, "bool", true)? {
+            ResolvedEntry::Bool(b) => Ok(b),
+            _ => Err(Unsupported("resource value is not TYPE_INT_BOOLEAN")),
+        }
+    }
+}
+
+fn validate_layout_path(s: String) -> R<String> {
     if s.is_empty()
         || s.len() > 256
         || !s.starts_with("res/")
@@ -355,6 +446,18 @@ pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
         return Err(Format("invalid layout resource path"));
     }
     Ok(s)
+}
+
+/// Resolve an exact numeric ID from one ordinary string type and its sole
+/// default config. Follows bounded `TYPE_REFERENCE` aliases up to `MAX_REF_DEPTH`.
+/// The returned contents are not an APK authentication or an app launch.
+pub fn resolve_string(table: &[u8], resource_id: u32) -> R<String> {
+    resolve_text_entry(table, resource_id, "string")
+}
+
+/// Resolve an exact layout resource ID to a validated `res/.../*.xml` path.
+pub fn resolve_layout_path(table: &[u8], resource_id: u32) -> R<String> {
+    validate_layout_path(resolve_text_entry(table, resource_id, "layout")?)
 }
 
 pub fn read_bool_resource(table: &[u8], resource_id: u32) -> R<bool> {
@@ -387,6 +490,20 @@ pub(crate) fn require_declared_view_id(table: &[u8], resource_id: u32) -> R<()> 
 }
 
 fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<ResolvedEntry> {
+    resolve_entry_inner(table, resource_id, expected_type, false)
+}
+
+fn resolve_entry_inner(
+    table: &[u8],
+    resource_id: u32,
+    expected_type: &str,
+    prevalidated: bool,
+) -> R<ResolvedEntry> {
+    let parse_pool = if prevalidated {
+        Pool::parse_prevalidated
+    } else {
+        Pool::parse
+    };
     if table.len() > MAX_TABLE {
         return Err(Limit("table byte count"));
     }
@@ -401,7 +518,7 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
     }
     let target_pkg = (resource_id >> 24) as u8;
     let mut pos = top.header;
-    let global = Pool::parse(Chunk::take(top.bytes, &mut pos)?)?;
+    let global = parse_pool(Chunk::take(top.bytes, &mut pos)?)?;
     let mut selected = None;
     let mut seen_ids = Vec::with_capacity(pkg_count as usize);
     for _ in 0..pkg_count {
@@ -439,11 +556,11 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
     if word(b, 268)? != p {
         return Err(Format("type string pool package offset"));
     }
-    let types = Pool::parse(Chunk::take(b, &mut p)?)?;
+    let types = parse_pool(Chunk::take(b, &mut p)?)?;
     if word(b, 276)? != p {
         return Err(Format("key string pool package offset"));
     }
-    let keys = Pool::parse(Chunk::take(b, &mut p)?)?;
+    let keys = parse_pool(Chunk::take(b, &mut p)?)?;
     if word(b, 272)? > types.count || word(b, 280)? > keys.count {
         return Err(Format("public type/key count"));
     }
@@ -529,6 +646,7 @@ fn resolve_entry(table: &[u8], resource_id: u32, expected_type: &str) -> R<Resol
                             }
                         }
                     }
+                    LIBRARY | OVERLAYABLE | OVERLAYABLE_POLICY | STAGED_ALIAS => {}
                     _ => return Err(Unsupported("additional package chunks")),
                 }
             }
@@ -636,7 +754,11 @@ fn entry_value(
         // AAPT2 marks a generated ID placeholder FLAG_WEAK. Accept it only
         // for this dedicated 16-byte boolean-zero ID marker, never for
         // string/layout values or a different record representation.
-        let allowed_flags = if declared_ids { 0x0002 | 0x0004 } else { 0x0002 };
+        let allowed_flags = if declared_ids {
+            0x0002 | 0x0004
+        } else {
+            0x0002
+        };
         if flags & !allowed_flags != 0 {
             return Err(Unsupported("complex, compact, or other entry flags"));
         }
@@ -1174,5 +1296,61 @@ mod tests {
             ..pool
         };
         assert_eq!(bad_pair_pool.decode(0), Err(Format("invalid UTF-8 string")));
+    }
+
+    #[test]
+    fn validated_arsc_accepts_overlayable_metadata_and_rejects_unknown_package_chunks() {
+        let base = build_table(
+            &["Hello Chrome", "res/01.xml"],
+            &[],
+            &[
+                ("string", &[(0, TestVal::Str(0))]),
+                ("layout", &[(0, TestVal::Str(1))]),
+            ],
+        );
+        // Append an OVERLAYABLE (0x0204) chunk and a LIBRARY (0x0203) chunk to the PACKAGE chunk.
+        let overlayable = build_chunk(OVERLAYABLE, &[0u8; 8], &[0u8; 16]);
+        let library = build_chunk(LIBRARY, &[0u8; 4], &[]);
+        let extra_len = (overlayable.len() + library.len()) as u32;
+        let mut with_meta = base.clone();
+        with_meta.extend_from_slice(&overlayable);
+        with_meta.extend_from_slice(&library);
+        let new_total = (with_meta.len() as u32).to_le_bytes();
+        with_meta[4..8].copy_from_slice(&new_total);
+        let global_sz = u32::from_le_bytes(with_meta[16..20].try_into().unwrap()) as usize;
+        let pkg_off = 12 + global_sz;
+        let old_pkg_sz =
+            u32::from_le_bytes(with_meta[pkg_off + 4..pkg_off + 8].try_into().unwrap());
+        with_meta[pkg_off + 4..pkg_off + 8]
+            .copy_from_slice(&(old_pkg_sz + extra_len).to_le_bytes());
+
+        let v = ValidatedArsc::new(&with_meta).unwrap();
+        assert_eq!(v.resolve_string(0x7f01_0000).unwrap(), "Hello Chrome");
+        assert_eq!(v.resolve_layout_path(0x7f02_0000).unwrap(), "res/01.xml");
+        assert_eq!(v.resolve_string(0x7f01_0099), Err(NotFound));
+        assert_eq!(
+            resolve_string(&with_meta, 0x7f01_0000).unwrap(),
+            "Hello Chrome"
+        );
+
+        // Corrupt/truncated table must fail ValidatedArsc::new.
+        assert!(matches!(
+            ValidatedArsc::new(&with_meta[..16]),
+            Err(Format(_))
+        ));
+
+        // Unknown package child chunk kind (0x02ff) must still return Unsupported.
+        let unknown = build_chunk(0x02ff, &[], &[0u8; 8]);
+        let mut with_unknown = base;
+        let ulen = unknown.len() as u32;
+        with_unknown.extend_from_slice(&unknown);
+        let total_u = (with_unknown.len() as u32).to_le_bytes();
+        with_unknown[4..8].copy_from_slice(&total_u);
+        with_unknown[pkg_off + 4..pkg_off + 8].copy_from_slice(&(old_pkg_sz + ulen).to_le_bytes());
+        let v_unk = ValidatedArsc::new(&with_unknown).unwrap();
+        assert_eq!(
+            v_unk.resolve_string(0x7f01_0000),
+            Err(Unsupported("additional package chunks"))
+        );
     }
 }

@@ -22,6 +22,8 @@ const ATTR_GRAVITY: u32 = 0x0101_00af;
 const ATTR_ORIENTATION: u32 = 0x0101_00c4;
 const ATTR_ID: u32 = 0x0101_00d0;
 const ATTR_PADDING: u32 = 0x0101_00d5;
+const ATTR_LAYOUT: u32 = 0x0101_00f2;
+const ATTR_INFLATED_ID: u32 = 0x0101_00f3;
 const ATTR_LAYOUT_WIDTH: u32 = 0x0101_00f4;
 const ATTR_LAYOUT_HEIGHT: u32 = 0x0101_00f5;
 const ATTR_TEXT: u32 = 0x0101_014f;
@@ -40,6 +42,14 @@ const MAX_CHUNKS: usize = 16_384;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 1024;
 const MAX_ATTRS: usize = 128;
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewStubBinding {
+    pub stub_id: u32,
+    pub layout_res: u32,
+    pub inflated_id: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InflatedNode {
@@ -452,22 +462,92 @@ fn format_dimension(data: u32) -> Option<String> {
 struct OpenElem {
     ns_idx: u32,
     name_idx: u32,
+    include_layout: Option<u32>,
     node: InflatedNode,
 }
 
 /// Inflate a compiled Android Binary XML layout into an `InflatedNode` tree,
 /// optionally resolving `@string/...` references from `resources.arsc`.
 pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNode, AxmlError> {
-    inflate_layout_profile(xml, resources, false)
+    let mut total_nodes = 0usize;
+    let mut active_includes = HashSet::new();
+    let mut stubs = Vec::new();
+    let validated = std::cell::OnceCell::new();
+    let mut no_includes = |_id: u32| -> Result<Option<Vec<u8>>, AxmlError> { Ok(None) };
+    inflate_layout_inner(
+        xml,
+        resources,
+        &validated,
+        false,
+        0,
+        &mut total_nodes,
+        &mut active_includes,
+        &mut stubs,
+        &mut no_includes,
+    )
+}
+
+/// Inflate a compiled Android Binary XML layout, recursively expanding `<include layout="@layout/..." />`
+/// tags (splicing `<merge>` roots into their parent) and recording `<ViewStub>` XML bindings.
+pub fn inflate_layout_with_includes<F>(
+    xml: &[u8],
+    resources: Option<&[u8]>,
+    mut resolve_layout: F,
+) -> Result<(InflatedNode, Vec<ViewStubBinding>), AxmlError>
+where
+    F: FnMut(u32) -> Result<Option<Vec<u8>>, AxmlError>,
+{
+    let mut total_nodes = 0usize;
+    let mut active_includes = HashSet::new();
+    let mut stubs = Vec::new();
+    let validated = std::cell::OnceCell::new();
+    let tree = inflate_layout_inner(
+        xml,
+        resources,
+        &validated,
+        false,
+        0,
+        &mut total_nodes,
+        &mut active_includes,
+        &mut stubs,
+        &mut resolve_layout,
+    )?;
+    Ok((tree, stubs))
 }
 
 /// Strict opt-in subset for the portable VM. Keep the existing diagnostic
 /// parser's permissive resolution rules unchanged.
 pub(crate) fn inflate_portable_layout(xml: &[u8], table: &[u8]) -> R<InflatedNode> {
-    inflate_layout_profile(xml, Some(table), true)
+    let mut total_nodes = 0usize;
+    let mut active_includes = HashSet::new();
+    let mut stubs = Vec::new();
+    let validated = std::cell::OnceCell::new();
+    let mut no_includes = |_id: u32| -> Result<Option<Vec<u8>>, AxmlError> { Ok(None) };
+    inflate_layout_inner(
+        xml,
+        Some(table),
+        &validated,
+        true,
+        0,
+        &mut total_nodes,
+        &mut active_includes,
+        &mut stubs,
+        &mut no_includes,
+    )
 }
 
-fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) -> R<InflatedNode> {
+#[allow(clippy::too_many_arguments)]
+fn inflate_layout_inner<'r>(
+    xml: &[u8],
+    resources: Option<&'r [u8]>,
+    validated: &std::cell::OnceCell<Result<arsc_label::ValidatedArsc<'r>, ArscLabelError>>,
+    portable: bool,
+    include_depth: usize,
+    total_nodes: &mut usize,
+    active_includes: &mut HashSet<u32>,
+    stubs: &mut Vec<ViewStubBinding>,
+    resolve_layout: &mut dyn FnMut(u32) -> Result<Option<Vec<u8>>, AxmlError>,
+) -> R<InflatedNode> {
     if xml.len() > MAX_INPUT {
         return Err(AxmlError::Limit("AXML exceeds 1 MiB"));
     }
@@ -484,7 +564,6 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
     let mut elem_stack: Vec<OpenElem> = Vec::new();
     let mut root: Option<InflatedNode> = None;
     let mut tree_started = false;
-    let mut total_nodes = 0usize;
 
     while cursor < top_bytes.len() {
         chunk_count += 1;
@@ -556,8 +635,8 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                 if elem_stack.len() >= MAX_DEPTH {
                     return Err(AxmlError::Limit("XML element depth"));
                 }
-                total_nodes += 1;
-                if total_nodes > MAX_NODES {
+                *total_nodes += 1;
+                if *total_nodes > MAX_NODES {
                     return Err(AxmlError::Limit("XML node count"));
                 }
                 if c.len() < 36 {
@@ -567,8 +646,9 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                 let name_idx = u32_at(c, head + 4)?;
                 let _ = lookup_ns(sp, ns_idx, &ns_stack)?;
                 let tag = lookup_xml_name(sp, name_idx)?.to_owned();
-                if portable && (ns_idx != NO_INDEX
-                    || !matches!(tag.as_str(), "LinearLayout" | "TextView" | "Button"))
+                if portable
+                    && (ns_idx != NO_INDEX
+                        || !matches!(tag.as_str(), "LinearLayout" | "TextView" | "Button"))
                 {
                     return Err(AxmlError::Format("unsupported portable layout element"));
                 }
@@ -596,6 +676,14 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                 let mut orientation = None;
                 let mut layout_width = None;
                 let mut layout_height = None;
+                let mut include_layout = None;
+                let mut stub_layout = None;
+                let mut stub_inflated_id = None;
+                let is_stub_tag = !portable
+                    && (tag == "ViewStub"
+                        || tag.ends_with(".ViewStub")
+                        || tag.ends_with("ViewStubCompat")
+                        || tag.ends_with("AsyncViewStub"));
                 let mut seen_attrs = HashSet::with_capacity(attr_count);
 
                 for i in 0..attr_count {
@@ -621,30 +709,70 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                         .and_then(|m| m.get(attr_name_idx as usize).copied())
                         .unwrap_or(0);
 
-                    let is_android = attr_ns == Some(ANDROID_NS);
+                    if !portable && val_type == TYPE_REFERENCE && val_data != 0 {
+                        if tag == "include" && attr_ns.is_none() && attr_name == "layout" {
+                            include_layout = Some(val_data);
+                        } else if is_stub_tag {
+                            if res_id == ATTR_LAYOUT || attr_name == "layout" {
+                                stub_layout = Some(val_data);
+                            } else if res_id == ATTR_INFLATED_ID || attr_name == "inflatedId" {
+                                stub_inflated_id = Some(val_data);
+                            }
+                        }
+                    }
+
+                    let is_android = if portable {
+                        attr_ns == Some(ANDROID_NS)
+                    } else {
+                        attr_ns == Some(ANDROID_NS)
+                            || (attr_ns.is_none() && (res_id & 0xffff_0000) == 0x0101_0000)
+                    };
                     if !is_android {
                         if portable {
-                            return Err(AxmlError::Format("unsupported portable layout attribute namespace"));
+                            return Err(AxmlError::Format(
+                                "unsupported portable layout attribute namespace",
+                            ));
                         }
                         continue;
                     }
                     if portable {
-                        let table = resources.ok_or(AxmlError::Format("portable layout requires resources"))?;
+                        let table = resources
+                            .ok_or(AxmlError::Format("portable layout requires resources"))?;
                         match attr_name {
-                            "id" if res_id == ATTR_ID && val_type == TYPE_REFERENCE && val_data != 0 => {
-                                arsc_label::require_declared_view_id(table, val_data).map_err(AxmlError::Resource)?;
+                            "id" if res_id == ATTR_ID
+                                && val_type == TYPE_REFERENCE
+                                && val_data != 0 =>
+                            {
+                                arsc_label::require_declared_view_id(table, val_data)
+                                    .map_err(AxmlError::Resource)?;
                                 id = Some(val_data);
                             }
                             "text" if res_id == ATTR_TEXT && val_type == TYPE_STRING => {
                                 text = Some(lookup_str(sp, val_data)?.to_owned());
                             }
-                            "text" if res_id == ATTR_TEXT && val_type == TYPE_REFERENCE && val_data != 0 => {
-                                text = Some(arsc_label::resolve_string(table, val_data).map_err(AxmlError::Resource)?);
-                            }
-                            "orientation" if res_id == ATTR_ORIENTATION
-                                && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX) && val_data <= 1 =>
+                            "text"
+                                if res_id == ATTR_TEXT
+                                    && val_type == TYPE_REFERENCE
+                                    && val_data != 0 =>
                             {
-                                orientation = Some(if val_data == 0 { "horizontal" } else { "vertical" }.into());
+                                text = Some(
+                                    arsc_label::resolve_string(table, val_data)
+                                        .map_err(AxmlError::Resource)?,
+                                );
+                            }
+                            "orientation"
+                                if res_id == ATTR_ORIENTATION
+                                    && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX)
+                                    && val_data <= 1 =>
+                            {
+                                orientation = Some(
+                                    if val_data == 0 {
+                                        "horizontal"
+                                    } else {
+                                        "vertical"
+                                    }
+                                    .into(),
+                                );
                             }
                             "layout_width" if res_id == ATTR_LAYOUT_WIDTH => {
                                 layout_width = decode_layout_dim(sp, val_type, val_data)?;
@@ -654,13 +782,21 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                             }
                             // Explicit display-only metadata is validated but
                             // not represented by the row-based host surface.
-                            "gravity" if res_id == ATTR_GRAVITY
-                                && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX) => {}
+                            "gravity"
+                                if res_id == ATTR_GRAVITY
+                                    && matches!(val_type, TYPE_INT_DEC | TYPE_INT_HEX) => {}
                             "padding" if res_id == ATTR_PADDING && val_type == TYPE_DIMENSION => {}
-                            "textSize" if res_id == ATTR_TEXT_SIZE && val_type == TYPE_DIMENSION => {}
-                            "textAllCaps" if res_id == ATTR_TEXT_ALL_CAPS
-                                && val_type == TYPE_INT_BOOLEAN && val_data == 0 => {}
-                            _ => return Err(AxmlError::Format("unsupported portable layout attribute or value")),
+                            "textSize"
+                                if res_id == ATTR_TEXT_SIZE && val_type == TYPE_DIMENSION => {}
+                            "textAllCaps"
+                                if res_id == ATTR_TEXT_ALL_CAPS
+                                    && val_type == TYPE_INT_BOOLEAN
+                                    && val_data == 0 => {}
+                            _ => {
+                                return Err(AxmlError::Format(
+                                    "unsupported portable layout attribute or value",
+                                ));
+                            }
                         }
                         continue;
                     }
@@ -675,7 +811,13 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                                 if val_data == 0 {
                                     None
                                 } else if let Some(table) = resources {
-                                    match arsc_label::resolve_string(table, val_data) {
+                                    let res = match *validated
+                                        .get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                                    {
+                                        Ok(v) => v.resolve_string(val_data),
+                                        Err(e) => Err(e),
+                                    };
+                                    match res {
                                         Ok(s) => Some(s),
                                         Err(
                                             ArscLabelError::NotFound
@@ -709,9 +851,21 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                     }
                 }
 
+                if is_stub_tag
+                    && let Some(sid) = id
+                    && (stub_layout.is_some() || stub_inflated_id.is_some())
+                {
+                    stubs.push(ViewStubBinding {
+                        stub_id: sid,
+                        layout_res: stub_layout.unwrap_or(0),
+                        inflated_id: stub_inflated_id,
+                    });
+                }
+
                 elem_stack.push(OpenElem {
                     ns_idx,
                     name_idx,
+                    include_layout,
                     node: InflatedNode {
                         tag,
                         id,
@@ -734,6 +888,65 @@ fn inflate_layout_profile(xml: &[u8], resources: Option<&[u8]>, portable: bool) 
                     .ok_or(AxmlError::Format("unexpected XML end element"))?;
                 if open.ns_idx != ns_idx || open.name_idx != name_idx {
                     return Err(AxmlError::Format("mismatched XML end element"));
+                }
+                if !portable
+                    && open.node.tag == "include"
+                    && let Some(inc_id) = open.include_layout
+                {
+                    if include_depth >= MAX_INCLUDE_DEPTH || !active_includes.insert(inc_id) {
+                        return Err(AxmlError::Limit("XML include depth"));
+                    }
+                    let resolved = resolve_layout(inc_id);
+                    let inc_tree = match resolved {
+                        Ok(Some(inc_xml)) => {
+                            let res = inflate_layout_inner(
+                                &inc_xml,
+                                resources,
+                                validated,
+                                false,
+                                include_depth + 1,
+                                total_nodes,
+                                active_includes,
+                                stubs,
+                                resolve_layout,
+                            );
+                            active_includes.remove(&inc_id);
+                            Some(res?)
+                        }
+                        Ok(None) => {
+                            active_includes.remove(&inc_id);
+                            None
+                        }
+                        Err(e) => {
+                            active_includes.remove(&inc_id);
+                            return Err(e);
+                        }
+                    };
+                    if let Some(mut inc_root) = inc_tree {
+                        if inc_root.tag == "merge" {
+                            if let Some(parent) = elem_stack.last_mut() {
+                                parent.node.children.extend(inc_root.children);
+                            } else {
+                                root = Some(inc_root);
+                            }
+                        } else {
+                            if open.node.id.is_some() {
+                                inc_root.id = open.node.id;
+                            }
+                            if open.node.layout_width.is_some() {
+                                inc_root.layout_width = open.node.layout_width;
+                            }
+                            if open.node.layout_height.is_some() {
+                                inc_root.layout_height = open.node.layout_height;
+                            }
+                            if let Some(parent) = elem_stack.last_mut() {
+                                parent.node.children.push(inc_root);
+                            } else {
+                                root = Some(inc_root);
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if let Some(parent) = elem_stack.last_mut() {
                     parent.node.children.push(open.node);
@@ -1222,5 +1435,174 @@ mod tests {
         assert_eq!(tree.orientation.as_deref(), Some("vertical"));
         assert_eq!(tree.layout_width.as_deref(), Some("match_parent"));
         assert_eq!(tree.layout_height, None);
+    }
+
+    #[test]
+    fn inflates_include_merge_stripped_android_ns_viewstub_bindings_and_rejects_cycles() {
+        // Stripped android namespace (NO_INDEX) with RES_XML_RESOURCE_MAP_TYPE IDs:
+        // 0: "id" (ATTR_ID), 1: "text" (ATTR_TEXT), 2: "layout" (ATTR_LAYOUT),
+        // 3: "inflatedId" (ATTR_INFLATED_ID), 4: "layout_width" (ATTR_LAYOUT_WIDTH),
+        // 5: "layout_height" (ATTR_LAYOUT_HEIGHT), 6: "layout" (unnamespaced include attr, res_id=0),
+        // 7: "LinearLayout", 8: "include", 9: "merge", 10: "TextView", 11: "FrameLayout",
+        // 12: "ViewStub", 13: "MergedHello", 14: "CardBody"
+        let strings = [
+            "id",
+            "text",
+            "layout",
+            "inflatedId",
+            "layout_width",
+            "layout_height",
+            "layout",
+            "LinearLayout",
+            "include",
+            "merge",
+            "TextView",
+            "FrameLayout",
+            "ViewStub",
+            "MergedHello",
+            "CardBody",
+        ];
+        let mut map_bytes = Vec::new();
+        for id in [
+            ATTR_ID,
+            ATTR_TEXT,
+            ATTR_LAYOUT,
+            ATTR_INFLATED_ID,
+            ATTR_LAYOUT_WIDTH,
+            ATTR_LAYOUT_HEIGHT,
+            0,
+        ] {
+            map_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        let res_map_chunk = chunk(RES_XML_RESOURCE_MAP_TYPE, &[], &map_bytes);
+        let pool_chunk = string_pool(&strings, false, true);
+
+        // Included layout 0x7f0c0010: <merge><TextView id=0x7f090001 text="MergedHello"/></merge>
+        let inc_merge = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(NO_INDEX, 9, &[]));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                10,
+                &[
+                    (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_0001),
+                    (NO_INDEX, 1, NO_INDEX, TYPE_STRING, 13),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 10));
+            b.extend_from_slice(&end_elem(NO_INDEX, 9));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+
+        // Included layout 0x7f0c0011: <FrameLayout id=0x7f090002 text="CardBody"/>
+        let inc_card = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                11,
+                &[
+                    (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_0002),
+                    (NO_INDEX, 1, NO_INDEX, TYPE_STRING, 14),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 11));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+
+        // Main layout: <LinearLayout><include layout=0x7f0c0010/><include id=0x7f090099 layout=0x7f0c0011/><ViewStub id=0x7f090050 layout=0x7f0c0055 inflatedId=0x7f090051/></LinearLayout>
+        let main_xml = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                7,
+                &[
+                    (NO_INDEX, 4, NO_INDEX, TYPE_INT_DEC, (-1i32) as u32),
+                    (NO_INDEX, 5, NO_INDEX, TYPE_INT_DEC, (-2i32) as u32),
+                ],
+            ));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                8,
+                &[(NO_INDEX, 6, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0010)],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 8));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                8,
+                &[
+                    (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_0099),
+                    (NO_INDEX, 6, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0011),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 8));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                12,
+                &[
+                    (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_0050),
+                    (NO_INDEX, 2, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0055),
+                    (NO_INDEX, 3, NO_INDEX, TYPE_REFERENCE, 0x7f09_0051),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 12));
+            b.extend_from_slice(&end_elem(NO_INDEX, 7));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+
+        let (tree, stubs) = inflate_layout_with_includes(&main_xml, None, |id| match id {
+            0x7f0c_0010 => Ok(Some(inc_merge.clone())),
+            0x7f0c_0011 => Ok(Some(inc_card.clone())),
+            _ => Ok(None),
+        })
+        .unwrap();
+        assert_eq!(tree.tag, "LinearLayout");
+        assert_eq!(tree.layout_width.as_deref(), Some("match_parent"));
+        assert_eq!(tree.layout_height.as_deref(), Some("wrap_content"));
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(tree.children[0].tag, "TextView");
+        assert_eq!(tree.children[0].id, Some(0x7f09_0001));
+        assert_eq!(tree.children[0].text.as_deref(), Some("MergedHello"));
+        assert_eq!(tree.children[1].tag, "FrameLayout");
+        assert_eq!(tree.children[1].id, Some(0x7f09_0099));
+        assert_eq!(tree.children[1].text.as_deref(), Some("CardBody"));
+        assert_eq!(
+            stubs,
+            vec![ViewStubBinding {
+                stub_id: 0x7f09_0050,
+                layout_res: 0x7f0c_0055,
+                inflated_id: Some(0x7f09_0051),
+            }]
+        );
+
+        // Cyclic include (0x7f0c0020 -> 0x7f0c0021 -> 0x7f0c0020) must be rejected.
+        let make_cycle_doc = |target: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pool_chunk);
+            b.extend_from_slice(&res_map_chunk);
+            b.extend_from_slice(&start_elem(NO_INDEX, 7, &[]));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                8,
+                &[(NO_INDEX, 6, NO_INDEX, TYPE_REFERENCE, target)],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 8));
+            b.extend_from_slice(&end_elem(NO_INDEX, 7));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        let cyc_a = make_cycle_doc(0x7f0c_0021);
+        let cyc_b = make_cycle_doc(0x7f0c_0020);
+        let err = inflate_layout_with_includes(&cyc_a, None, |id| match id {
+            0x7f0c_0020 => Ok(Some(cyc_a.clone())),
+            0x7f0c_0021 => Ok(Some(cyc_b.clone())),
+            _ => Ok(None),
+        })
+        .unwrap_err();
+        assert_eq!(err, AxmlError::Limit("XML include depth"));
     }
 }

@@ -3,8 +3,8 @@
 
 use crate::{
     portable_dex_vm::{
-        NestedLeafKind, PortableError, PortableInputError, PortableNestedEvent, PortableNestedFrame,
-        PortableNestedInputSession, PortableViewHandle,
+        NestedLeafKind, PortableError, PortableInputError, PortableNestedEvent,
+        PortableNestedFrame, PortableNestedInputSession, PortableViewHandle,
     },
     text_frame::StaticRect,
 };
@@ -49,10 +49,23 @@ pub struct HostFrameV1 {
 impl HostFrameV1 {
     /// Select only an eligible leaf in this decoded frame. The adapter checks
     /// owner and generation again at dispatch; the slot is not a capability.
-    pub fn click_packet(&self, leaf: usize, fuel: u16) -> Result<[u8; EVENT_BYTES], NestedHostError> {
-        let action = self.leaves.get(leaf).and_then(|child| child.action)
+    pub fn click_packet(
+        &self,
+        leaf: usize,
+        fuel: u16,
+    ) -> Result<[u8; EVENT_BYTES], NestedHostError> {
+        let action = self
+            .leaves
+            .get(leaf)
+            .and_then(|child| child.action)
             .ok_or(NestedHostError::Unroutable)?;
-        ClickV1 { owner: self.owner, generation: self.generation, action, fuel }.encode()
+        ClickV1 {
+            owner: self.owner,
+            generation: self.generation,
+            action,
+            fuel,
+        }
+        .encode()
     }
 }
 
@@ -95,7 +108,8 @@ struct ClickV1 {
 
 impl ClickV1 {
     fn valid(&self) -> bool {
-        self.owner != 0 && self.generation != 0
+        self.owner != 0
+            && self.generation != 0
             && (1..=MAX_LEAVES as u16).contains(&self.action)
             && (1..=MAX_EVENT_FUEL).contains(&self.fuel)
     }
@@ -133,27 +147,38 @@ impl ClickV1 {
 
 fn overlaps(a: StaticRect, b: StaticRect) -> bool {
     // Only called after both rectangles were validated against the viewport.
-    a.x < b.x + b.width && b.x < a.x + a.width
-        && a.y < b.y + b.height && b.y < a.y + a.height
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
 fn valid_frame(frame: &HostFrameV1) -> bool {
-    if frame.owner == 0 || frame.generation == 0 || !(1..=MAX_LEAVES).contains(&frame.leaves.len()) {
+    if frame.owner == 0 || frame.generation == 0 || !(1..=MAX_LEAVES).contains(&frame.leaves.len())
+    {
         return false;
     }
     let mut used = 0;
     let mut next = 1;
     for (i, leaf) in frame.leaves.iter().enumerate() {
-        let StaticRect { x, y, width, height } = leaf.rect;
-        if width == 0 || height == 0
+        let StaticRect {
+            x,
+            y,
+            width,
+            height,
+        } = leaf.rect;
+        if width == 0
+            || height == 0
             || x.checked_add(width).is_none_or(|right| right > 360)
             || y.checked_add(height).is_none_or(|bottom| bottom > 640)
-            || frame.leaves[..i].iter().any(|prior| overlaps(leaf.rect, prior.rect))
-            || leaf.caption.is_empty() || leaf.caption.len() > MAX_TEXT_BYTES - used
+            || frame.leaves[..i]
+                .iter()
+                .any(|prior| overlaps(leaf.rect, prior.rect))
+            || leaf.caption.is_empty()
+            || leaf.caption.len() > MAX_TEXT_BYTES - used
             || leaf.caption.encode_utf16().count() > 36
-            || !leaf.caption.chars().all(|ch| matches!(
-                ch, '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
-            ))
+            || !leaf.caption.chars().all(|ch| {
+                matches!(
+                    ch, '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+                )
+            })
         {
             return false;
         }
@@ -178,9 +203,18 @@ fn encode_frame(frame: &HostFrameV1) -> Result<Vec<u8>, NestedHostError> {
     out.extend_from_slice(&frame.generation.to_be_bytes());
     out.extend_from_slice(&(frame.leaves.len() as u16).to_be_bytes());
     for leaf in &frame.leaves {
-        out.push(match leaf.kind { NestedLeafKind::Label => 1, NestedLeafKind::Button => 2 });
-        for n in [leaf.action.unwrap_or_default(), leaf.rect.x as u16, leaf.rect.y as u16,
-                  leaf.rect.width as u16, leaf.rect.height as u16, leaf.caption.len() as u16] {
+        out.push(match leaf.kind {
+            NestedLeafKind::Label => 1,
+            NestedLeafKind::Button => 2,
+        });
+        for n in [
+            leaf.action.unwrap_or_default(),
+            leaf.rect.x as u16,
+            leaf.rect.y as u16,
+            leaf.rect.width as u16,
+            leaf.rect.height as u16,
+            leaf.caption.len() as u16,
+        ] {
             out.extend_from_slice(&n.to_be_bytes());
         }
         out.extend_from_slice(leaf.caption.as_bytes());
@@ -220,9 +254,18 @@ pub fn decode_frame_v1(packet: &[u8]) -> Result<HostFrameV1, NestedHostError> {
             height: u32::from(c.u16().ok_or_else(error)?),
         };
         let caption = c.caption().ok_or_else(error)?;
-        leaves.push(HostLeafV1 { kind, rect, caption, action: (route != 0).then_some(route) });
+        leaves.push(HostLeafV1 {
+            kind,
+            rect,
+            caption,
+            action: (route != 0).then_some(route),
+        });
     }
-    let frame = HostFrameV1 { owner, generation, leaves };
+    let frame = HostFrameV1 {
+        owner,
+        generation,
+        leaves,
+    };
     if !c.0.is_empty() || !valid_frame(&frame) {
         return Err(error());
     }
@@ -248,11 +291,24 @@ fn stage_frame(owner: u64, frame: &PortableNestedFrame) -> Result<Publication, N
         } else {
             None
         };
-        leaves.push(HostLeafV1 { kind: leaf.kind, rect: leaf.rect, caption: leaf.text.clone(), action });
+        leaves.push(HostLeafV1 {
+            kind: leaf.kind,
+            rect: leaf.rect,
+            caption: leaf.text.clone(),
+            action,
+        });
     }
     let generation = frame.generation;
-    let bytes = encode_frame(&HostFrameV1 { owner, generation, leaves })?;
-    Ok(Publication { generation, bytes, actions })
+    let bytes = encode_frame(&HostFrameV1 {
+        owner,
+        generation,
+        leaves,
+    })?;
+    Ok(Publication {
+        generation,
+        bytes,
+        actions,
+    })
 }
 
 /// An explicitly selected endpoint over one already verified in-memory
@@ -266,10 +322,15 @@ pub struct NestedHostV1<'a> {
 
 impl<'a> NestedHostV1<'a> {
     pub fn new(vm: PortableNestedInputSession<'a>) -> Result<Self, NestedHostError> {
-        let owner = NEXT_OWNER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let owner = NEXT_OWNER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| NestedHostError::SessionLimit)?;
         let initial = stage_frame(owner, vm.frame().ok_or(NestedHostError::Closed)?)?;
-        Ok(Self { owner, vm, published: Some(initial) })
+        Ok(Self {
+            owner,
+            vm,
+            published: Some(initial),
+        })
     }
 
     pub fn frame_bytes(&self) -> Option<&[u8]> {
@@ -282,11 +343,18 @@ impl<'a> NestedHostV1<'a> {
         if click.owner != self.owner || click.generation != live.generation {
             return Err(NestedHostError::ForeignOrStale);
         }
-        let handle = *live.actions.get(usize::from(click.action) - 1).ok_or(NestedHostError::Unroutable)?;
+        let handle = *live
+            .actions
+            .get(usize::from(click.action) - 1)
+            .ok_or(NestedHostError::Unroutable)?;
         let owner = self.owner;
-        let (guest, staged) = self.vm.click_with_publication(handle, u64::from(click.fuel), |frame| {
-            stage_frame(owner, frame).map_err(|_| PortableError::Input(PortableInputError::FrameRejected))
-        }).map_err(NestedHostError::Vm)?;
+        let (guest, staged) = self
+            .vm
+            .click_with_publication(handle, u64::from(click.fuel), |frame| {
+                stage_frame(owner, frame)
+                    .map_err(|_| PortableError::Input(PortableInputError::FrameRejected))
+            })
+            .map_err(NestedHostError::Vm)?;
         // Both encoded frame and replacement table now exist. No I/O or
         // fallible transformation remains after the model's commit.
         self.published = Some(staged);
@@ -314,35 +382,74 @@ mod tests {
         assert_eq!(frame.generation, 2);
         assert_eq!(frame.leaves[0].kind, NestedLeafKind::Label);
         assert_eq!(frame.leaves[1].caption, "B<&");
-        assert_eq!(frame.leaves[1].rect, StaticRect { x: 20, y: 60, width: 30, height: 26 });
+        assert_eq!(
+            frame.leaves[1].rect,
+            StaticRect {
+                x: 20,
+                y: 60,
+                width: 30,
+                height: 26
+            }
+        );
         assert_eq!(frame.click_packet(0, 128), Err(NestedHostError::Unroutable));
         assert_eq!(frame.click_packet(1, 128).unwrap().as_slice(), EVENT);
-        assert_eq!(ClickV1::decode(EVENT).unwrap().encode().unwrap().as_slice(), EVENT);
+        assert_eq!(
+            ClickV1::decode(EVENT).unwrap().encode().unwrap().as_slice(),
+            EVENT
+        );
         assert_eq!(encode_frame(&frame).unwrap().as_slice(), GOLDEN);
     }
 
     #[test]
     fn nested_v1_rejects_ambiguous_packets_and_bounds() {
         for end in 0..GOLDEN.len() {
-            assert_eq!(decode_frame_v1(&GOLDEN[..end]), Err(NestedHostError::InvalidFrame));
+            assert_eq!(
+                decode_frame_v1(&GOLDEN[..end]),
+                Err(NestedHostError::InvalidFrame)
+            );
         }
         for end in 0..EVENT.len() {
-            assert_eq!(ClickV1::decode(&EVENT[..end]), Err(NestedHostError::InvalidEvent));
+            assert_eq!(
+                ClickV1::decode(&EVENT[..end]),
+                Err(NestedHostError::InvalidEvent)
+            );
         }
         for (offset, value) in [
-            (3, b'2'), (11, 0), (19, 0), (21, 18), (22, 9), (24, 1), (32, 0),
-            (38, 2), (42, 24), (51, 0xff),
+            (3, b'2'),
+            (11, 0),
+            (19, 0),
+            (21, 18),
+            (22, 9),
+            (24, 1),
+            (32, 0),
+            (38, 2),
+            (42, 24),
+            (51, 0xff),
         ] {
             let mut invalid = GOLDEN.to_vec();
             invalid[offset] = value;
-            assert_eq!(decode_frame_v1(&invalid), Err(NestedHostError::InvalidFrame), "offset {offset}");
+            assert_eq!(
+                decode_frame_v1(&invalid),
+                Err(NestedHostError::InvalidFrame),
+                "offset {offset}"
+            );
         }
         for (offset, value) in [(3, b'2'), (11, 0), (19, 0), (21, 0), (22, 0x11)] {
             let mut invalid = EVENT.to_vec();
             invalid[offset] = value;
-            assert_eq!(ClickV1::decode(&invalid), Err(NestedHostError::InvalidEvent), "offset {offset}");
+            assert_eq!(
+                ClickV1::decode(&invalid),
+                Err(NestedHostError::InvalidEvent),
+                "offset {offset}"
+            );
         }
-        assert_eq!(decode_frame_v1(&[GOLDEN, b"\0"].concat()), Err(NestedHostError::InvalidFrame));
-        assert_eq!(ClickV1::decode(&[EVENT, b"\0"].concat()), Err(NestedHostError::InvalidEvent));
+        assert_eq!(
+            decode_frame_v1(&[GOLDEN, b"\0"].concat()),
+            Err(NestedHostError::InvalidFrame)
+        );
+        assert_eq!(
+            ClickV1::decode(&[EVENT, b"\0"].concat()),
+            Err(NestedHostError::InvalidEvent)
+        );
     }
 }

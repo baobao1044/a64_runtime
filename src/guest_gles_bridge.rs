@@ -3482,10 +3482,12 @@ impl GuestGlesContext {
         let Some((raw_w, raw_h)) = self.take_window_pending_size() else {
             return Ok(None);
         };
-        let w = raw_w.clamp(1, MAX_SURFACE_DIM);
-        let h = raw_h.clamp(1, MAX_SURFACE_DIM);
+        let mut w = raw_w.clamp(1, MAX_SURFACE_DIM);
+        let mut h = raw_h.clamp(1, MAX_SURFACE_DIM);
         if let Some(angle) = self.angle.as_mut() {
-            angle.resize_active_window_surface(w, h)?;
+            let (aw, ah) = angle.resize_active_window_surface(w, h)?;
+            w = aw;
+            h = ah;
         }
         let count = (w as usize) * (h as usize);
         self.surface = Some(Surface {
@@ -3622,7 +3624,10 @@ impl GuestGlesContext {
         // pointers must not inherit an instancing divisor from the caller.
         let software_attribs = self.angle.is_none().then(|| {
             [0, 1].map(|slot| {
-                (self.attribs[slot].take(), self.attrib_int_types[slot].take())
+                (
+                    self.attribs[slot].take(),
+                    self.attrib_int_types[slot].take(),
+                )
             })
         });
 
@@ -4127,15 +4132,16 @@ impl GuestGlesContext {
             ]
         };
         // Clip destination writes, keeping source sampling relative to the original rectangle.
-        let (copy_x0, copy_y0, copy_x1, copy_y1) = match self.scissor.filter(|_| self.scissor_enabled) {
-            Some(scissor) => (
-                dst_x0.max(scissor.x),
-                dst_y0.max(scissor.y),
-                dst_x1.min(scissor.x + scissor.width),
-                dst_y1.min(scissor.y + scissor.height),
-            ),
-            None => (dst_x0, dst_y0, dst_x1, dst_y1),
-        };
+        let (copy_x0, copy_y0, copy_x1, copy_y1) =
+            match self.scissor.filter(|_| self.scissor_enabled) {
+                Some(scissor) => (
+                    dst_x0.max(scissor.x),
+                    dst_y0.max(scissor.y),
+                    dst_x1.min(scissor.x + scissor.width),
+                    dst_y1.min(scissor.y + scissor.height),
+                ),
+                None => (dst_x0, dst_y0, dst_x1, dst_y1),
+            };
         for dy in copy_y0..copy_y1 {
             let sy_f = src_y0 as f32 + ((dy - dst_y0) as f32 + 0.5) / dst_rect_h * src_rect_h;
             for dx in copy_x0..copy_x1 {
@@ -6165,7 +6171,9 @@ impl GuestGlesContext {
         if self.angle.is_some() {
             self.draw_buffers.as_slice() != [GL_NONE]
         } else if let Some(id) = self.bound_framebuffer {
-            self.framebuffers.get(&id).is_some_and(|fbo| fbo.software_draw_color_enabled)
+            self.framebuffers
+                .get(&id)
+                .is_some_and(|fbo| fbo.software_draw_color_enabled)
         } else {
             self.software_default_draw_color_enabled
         }
@@ -6589,14 +6597,23 @@ impl GuestGlesContext {
         height: u32,
     ) -> Result<(), GlesError> {
         if self.angle.is_some() {
-            return Err(GlesError::UnsupportedHost("software RGBA8 redefinition only"));
+            return Err(GlesError::UnsupportedHost(
+                "software RGBA8 redefinition only",
+            ));
         }
-        let tex = self.textures.get(&texture).ok_or(GlesError::InvalidTexture(texture))?;
+        let tex = self
+            .textures
+            .get(&texture)
+            .ok_or(GlesError::InvalidTexture(texture))?;
         if tex.depth_data.is_some() || tex.immutable_levels != 0 {
-            return Err(GlesError::InvalidAttribSpec("expected a mutable color texture"));
+            return Err(GlesError::InvalidAttribSpec(
+                "expected a mutable color texture",
+            ));
         }
         if addr == 0 || self.bound_pixel_unpack_buffer.is_some() {
-            return Err(GlesError::InvalidAttribSpec("RGBA8 redefinition requires client bytes"));
+            return Err(GlesError::InvalidAttribSpec(
+                "RGBA8 redefinition requires client bytes",
+            ));
         }
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
             return Err(GlesError::InvalidDimensions { width, height });
@@ -6777,12 +6794,17 @@ impl GuestGlesContext {
         value: f32,
     ) -> Result<(), GlesError> {
         if self.backend_kind() != RenderBackendKind::Software {
-            return Err(GlesError::InvalidUniform("requires modeled software uniforms"));
+            return Err(GlesError::InvalidUniform(
+                "requires modeled software uniforms",
+            ));
         }
         if self.bound_program != Some(program) {
             return Err(GlesError::NoProgramBound);
         }
-        let current = self.programs.get(&program).ok_or(GlesError::InvalidProgram(program))?;
+        let current = self
+            .programs
+            .get(&program)
+            .ok_or(GlesError::InvalidProgram(program))?;
         if !current.linked {
             return Err(GlesError::InvalidUniform("program is not linked"));
         }
@@ -6793,14 +6815,20 @@ impl GuestGlesContext {
             .ok()
             .and_then(|index| current.active_uniforms.get(index))
             .filter(|info| info.gl_type == 0x1406 && info.size == 1 && !info.name.ends_with("[0]"))
-            .ok_or(GlesError::InvalidUniform("expected a scalar GL_FLOAT location"))?;
+            .ok_or(GlesError::InvalidUniform(
+                "expected a scalar GL_FLOAT location",
+            ))?;
         let name = uniform.name.clone();
         self.set_uniform_1f(&name, value)
     }
 
     #[cfg(test)]
     pub(crate) fn uniform_1f_bits_for_test(&self, program: u32, name: &str) -> Option<u32> {
-        self.programs.get(&program)?.uniforms_1f.get(name).map(|value| value.to_bits())
+        self.programs
+            .get(&program)?
+            .uniforms_1f
+            .get(name)
+            .map(|value| value.to_bits())
     }
 
     pub fn set_uniform_2f(&mut self, name: &str, value: [f32; 2]) -> Result<(), GlesError> {
@@ -8361,7 +8389,11 @@ impl GuestGlesContext {
                         (f32::from(t.rgba8[t_off + 2]) / 255.0) * color_scale[2],
                         (f32::from(t.rgba8[t_off + 3]) / 255.0) * color_scale[3],
                     ];
-                    if !cfg.blend_enabled && cfg.scissor.is_none() && !cfg.depth_test && !cfg.stencil_test {
+                    if !cfg.blend_enabled
+                        && cfg.scissor.is_none()
+                        && !cfg.depth_test
+                        && !cfg.stencil_test
+                    {
                         let s_off = ((py as usize) * (surf.width as usize) + (px as usize)) * 4;
                         for c in 0..4 {
                             if cfg.color_mask[c] {
@@ -9294,6 +9326,7 @@ mod angle_host {
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -9303,6 +9336,7 @@ mod angle_host {
     const PM_REMOVE: u32 = 0x0001;
     const WM_SIZE: u32 = 0x0005;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_MOUSEMOVE: u32 = 0x0200;
@@ -9325,6 +9359,15 @@ mod angle_host {
         time: u32,
         pt: Point,
         l_private: u32,
+    }
+
+    #[repr(C)]
+    struct MinMaxInfo {
+        pt_reserved: Point,
+        pt_max_size: Point,
+        pt_max_position: Point,
+        pt_min_track_size: Point,
+        pt_max_track_size: Point,
     }
 
     enum QueuedWinEvent {
@@ -9356,6 +9399,33 @@ mod angle_host {
             WM_CLOSE => {
                 push_win_event(hwnd, QueuedWinEvent::Close);
                 0
+            }
+            WM_GETMINMAXINFO => {
+                let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                if lparam != 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
+                    let mut max_rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: MAX_SURFACE_DIM as i32,
+                        bottom: MAX_SURFACE_DIM as i32,
+                    };
+                    unsafe {
+                        AdjustWindowRectEx(
+                            &mut max_rect,
+                            WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
+                            0,
+                            0,
+                        );
+                        let mmi = &mut *(lparam as *mut MinMaxInfo);
+                        let max_w = max_rect.right - max_rect.left;
+                        let max_h = max_rect.bottom - max_rect.top;
+                        mmi.pt_max_track_size.x = max_w;
+                        mmi.pt_max_track_size.y = max_h;
+                        mmi.pt_max_size.x = max_w;
+                        mmi.pt_max_size.y = max_h;
+                    }
+                }
+                res
             }
             WM_SIZE => {
                 let w = (lparam & 0xFFFF) as u32;
@@ -9560,7 +9630,7 @@ mod angle_host {
                 )));
             }
             let (ex_style, style) = if visible {
-                (0, WS_OVERLAPPEDWINDOW | WS_VISIBLE)
+                (0, (WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX) | WS_VISIBLE)
             } else {
                 (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP)
             };
@@ -9680,7 +9750,11 @@ mod angle_host {
                 ));
             }
             let (cw, ch) = self.client_size()?;
-            if (cw, ch) != (width, height) {
+            if (cw, ch) != (width, height)
+                && !(self.visible
+                    && (1..=MAX_SURFACE_DIM).contains(&cw)
+                    && (1..=MAX_SURFACE_DIM).contains(&ch))
+            {
                 return Err(GlesError::AngleUnavailable(format!(
                     "resized HWND client size {cw}x{ch} != requested {width}x{height}"
                 )));
@@ -10483,6 +10557,7 @@ mod angle_host {
             height: u32,
         ) -> Result<(), GlesError> {
             self.create_window_surface_impl("a64_runtime hidden GLES surface", width, height, false)
+                .map(|_| ())
         }
 
         pub fn create_visible_window_surface(
@@ -10492,15 +10567,16 @@ mod angle_host {
             height: u32,
         ) -> Result<(), GlesError> {
             self.create_window_surface_impl(title, width, height, true)
+                .map(|_| ())
         }
 
         pub fn resize_active_window_surface(
             &mut self,
             width: u32,
             height: u32,
-        ) -> Result<(), GlesError> {
+        ) -> Result<(u32, u32), GlesError> {
             let Some(visible) = self.hidden_window.as_ref().map(|w| w.visible) else {
-                return Ok(());
+                return Ok((width, height));
             };
             self.create_window_surface_impl("", width, height, visible)
         }
@@ -10560,10 +10636,10 @@ mod angle_host {
         fn create_window_surface_impl(
             &mut self,
             title: &str,
-            width: u32,
-            height: u32,
+            mut width: u32,
+            mut height: u32,
             visible: bool,
-        ) -> Result<(), GlesError> {
+        ) -> Result<(u32, u32), GlesError> {
             validate_surface_dims(width, height)?;
             let _guard = lock_display_refcount();
 
@@ -10592,6 +10668,11 @@ mod angle_host {
                     Some(HiddenWindow::new_with_mode(title, width, height, visible)?);
             } else if let Some(win) = self.hidden_window.as_ref() {
                 win.resize(width, height)?;
+                if visible {
+                    let (cw, ch) = win.client_size()?;
+                    width = cw.clamp(1, MAX_SURFACE_DIM);
+                    height = ch.clamp(1, MAX_SURFACE_DIM);
+                }
             }
             let hwnd = self.hidden_window.as_ref().expect("just created").hwnd;
             let win_attrs = [EGL_NONE];
@@ -10649,7 +10730,8 @@ mod angle_host {
                 (self.gl.pixel_storei)(GL_PACK_ALIGNMENT, 1);
                 (self.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
             }
-            self.check_gl("create_hidden_window_surface")
+            self.check_gl("create_hidden_window_surface")?;
+            Ok((width, height))
         }
 
         pub fn swap_buffers(&mut self) -> Result<(), GlesError> {
@@ -12676,8 +12758,12 @@ mod angle_host {
         pub fn take_window_pending_size(&mut self) -> Option<(u32, u32)> {
             None
         }
-        pub fn resize_active_window_surface(&mut self, _w: u32, _h: u32) -> Result<(), GlesError> {
-            Ok(())
+        pub fn resize_active_window_surface(
+            &mut self,
+            w: u32,
+            h: u32,
+        ) -> Result<(u32, u32), GlesError> {
+            Ok((w, h))
         }
         pub fn post_window_message(
             &self,
@@ -13292,19 +13378,26 @@ mod tests {
         gl.clear().unwrap();
 
         let mut mem = GuestMemory::new();
-        mem.map(0x1_0000, source.len(), Perms::READ, source).unwrap();
+        mem.map(0x1_0000, source.len(), Perms::READ, source)
+            .unwrap();
         mem.map(
             READBACK_TEST_ADDR,
             READBACK_TEST_SENTINEL.len(),
             Perms::READ_WRITE,
             &READBACK_TEST_SENTINEL,
-        ).unwrap();
-        let texture = gl.upload_texture_rgba8(&mem, 0x1_0000, read.0, read.1).unwrap();
+        )
+        .unwrap();
+        let texture = gl
+            .upload_texture_rgba8(&mem, 0x1_0000, read.0, read.1)
+            .unwrap();
         let fbo = gl.create_framebuffer().unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo))
+            .unwrap();
         gl.framebuffer_texture_2d(Some(texture)).unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, None)
+            .unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo))
+            .unwrap();
         (gl, mem, fbo)
     }
 
@@ -13312,8 +13405,7 @@ mod tests {
     fn software_typed_read_pixels_uses_read_binding_when_sizes_match() {
         // Distinct texels distinguish the offscreen target and preserve its row order.
         let source = [
-            255, 0, 0, 255, 0, 255, 0, 255,
-            255, 255, 0, 255, 12, 34, 56, 128,
+            255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 12, 34, 56, 128,
         ];
         let default = [0, 0, 255, 255].repeat(4);
         let (mut gl, mut mem, fbo) = create_split_readback_targets((2, 2), (2, 2), &source);
@@ -13323,47 +13415,66 @@ mod tests {
             (Some(fbo), Some(fbo), source.as_slice(), source.as_slice()),
             (None, None, default.as_slice(), default.as_slice()),
         ] {
-            gl.bind_framebuffer_target(FramebufferTarget::Draw, draw).unwrap();
-            gl.bind_framebuffer_target(FramebufferTarget::Read, read).unwrap();
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, draw)
+                .unwrap();
+            gl.bind_framebuffer_target(FramebufferTarget::Read, read)
+                .unwrap();
             let mut out = [0; 16];
-            gl.read_pixels_rgba8(&mut mem, READBACK_TEST_ADDR, 2, 2).unwrap();
+            gl.read_pixels_rgba8(&mut mem, READBACK_TEST_ADDR, 2, 2)
+                .unwrap();
             mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
             assert_eq!(out, host_pixels);
 
             let result = gl.dispatch_command(
                 &mut mem,
-                &GlesCommand::ReadPixelsRgba8 { dst_addr: READBACK_TEST_ADDR, width: 2, height: 2 },
+                &GlesCommand::ReadPixelsRgba8 {
+                    dst_addr: READBACK_TEST_ADDR,
+                    width: 2,
+                    height: 2,
+                },
             );
             assert!(matches!(result, Ok(GlesCommandResult::Unit)));
             mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
             assert_eq!(out, typed_pixels);
-            assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (draw, read));
+            assert_eq!(
+                (gl.bound_framebuffer, gl.bound_read_framebuffer),
+                (draw, read)
+            );
         }
     }
 
     #[test]
     fn software_typed_read_pixels_validates_read_dimensions_before_writing() {
         let source = [
-            1, 2, 3, 255, 11, 12, 13, 255,
-            21, 22, 23, 255, 31, 32, 33, 255,
-            41, 42, 43, 255, 51, 52, 53, 128,
+            1, 2, 3, 255, 11, 12, 13, 255, 21, 22, 23, 255, 31, 32, 33, 255, 41, 42, 43, 255, 51,
+            52, 53, 128,
         ];
         let (mut gl, mut mem, fbo) = create_split_readback_targets((4, 2), (2, 3), &source);
         let dst = READBACK_TEST_ADDR + 4;
         let mut out = [0; 64];
         let mut read = |gl: &mut GuestGlesContext, width, height| {
-            mem.write(READBACK_TEST_ADDR, &READBACK_TEST_SENTINEL).unwrap();
+            mem.write(READBACK_TEST_ADDR, &READBACK_TEST_SENTINEL)
+                .unwrap();
             let result = gl.dispatch_command(
                 &mut mem,
-                &GlesCommand::ReadPixelsRgba8 { dst_addr: dst, width, height },
+                &GlesCommand::ReadPixelsRgba8 {
+                    dst_addr: dst,
+                    width,
+                    height,
+                },
             );
             mem.read(READBACK_TEST_ADDR, &mut out).unwrap();
             (result, out)
         };
         let (rejected, raw) = read(&mut gl, 4, 2);
         assert!(
-            matches!(rejected, Err(GlesError::InvalidDimensions { width: 4, height: 2 }))
-                && raw == READBACK_TEST_SENTINEL,
+            matches!(
+                rejected,
+                Err(GlesError::InvalidDimensions {
+                    width: 4,
+                    height: 2
+                })
+            ) && raw == READBACK_TEST_SENTINEL,
             "request using DRAW dimensions returned {rejected:?}, guard unchanged: {}",
             raw == READBACK_TEST_SENTINEL,
         );
@@ -13372,17 +13483,26 @@ mod tests {
         let mut expected = READBACK_TEST_SENTINEL;
         expected[4..4 + source.len()].copy_from_slice(&source);
         assert_eq!(raw, expected);
-        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(fbo)));
+        assert_eq!(
+            (gl.bound_framebuffer, gl.bound_read_framebuffer),
+            (None, Some(fbo))
+        );
 
         let incomplete = gl.create_framebuffer().unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(incomplete)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(incomplete))
+            .unwrap();
         let (rejected, raw) = read(&mut gl, 2, 3);
         assert!(matches!(
             rejected,
-            Err(GlesError::FramebufferIncomplete(FramebufferStatus::IncompleteMissingAttachment))
+            Err(GlesError::FramebufferIncomplete(
+                FramebufferStatus::IncompleteMissingAttachment
+            ))
         ));
         assert_eq!(raw, READBACK_TEST_SENTINEL);
-        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(incomplete)));
+        assert_eq!(
+            (gl.bound_framebuffer, gl.bound_read_framebuffer),
+            (None, Some(incomplete))
+        );
     }
 
     fn read_blit_pixels(
@@ -13406,15 +13526,22 @@ mod tests {
         assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
         gl.create_surface(7, 4).unwrap();
         let mut mem = GuestMemory::new();
-        mem.map(0x1_0000, source.len(), Perms::READ, source).unwrap();
-        mem.map(0x3_0000, 7 * 4 * 4, Perms::READ_WRITE, &[]).unwrap();
-        let tex = gl.upload_texture_rgba8(&mem, 0x1_0000, width, height).unwrap();
+        mem.map(0x1_0000, source.len(), Perms::READ, source)
+            .unwrap();
+        mem.map(0x3_0000, 7 * 4 * 4, Perms::READ_WRITE, &[])
+            .unwrap();
+        let tex = gl
+            .upload_texture_rgba8(&mem, 0x1_0000, width, height)
+            .unwrap();
         let fbo = gl.create_framebuffer().unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo))
+            .unwrap();
         gl.framebuffer_texture_2d(Some(tex)).unwrap();
         assert_eq!(read_blit_pixels(&gl, &mut mem, width, height), source);
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, None)
+            .unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(fbo))
+            .unwrap();
         gl.clear_color(0.0, 0.0, 0.0, 1.0);
         (gl, mem, fbo)
     }
@@ -13459,23 +13586,27 @@ mod tests {
                 },
             );
             assert!(matches!(result, Ok(GlesCommandResult::Unit)));
-            assert_eq!(read_blit_pixels(&gl, &mut mem, 7, 4), labels_to_rgba(expected));
+            assert_eq!(
+                read_blit_pixels(&gl, &mut mem, 7, 4),
+                labels_to_rgba(expected)
+            );
         }
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo))
+            .unwrap();
         assert_eq!(read_blit_pixels(&gl, &mut mem, 3, 2), source);
     }
 
     #[test]
     fn scaled_linear_blit_honors_scissor_without_remapping_source() {
         let source = [
-            0, 0, 40, 80, 100, 0, 40, 160,
-            0, 120, 40, 80, 100, 120, 40, 160,
+            0, 0, 40, 80, 100, 0, 40, 160, 0, 120, 40, 80, 100, 120, 40, 160,
         ];
         let (mut gl, mut mem, fbo) = setup_blit_source(&source, 2, 2);
         gl.clear().unwrap();
         gl.scissor(2, 1, 2, 2).unwrap();
         gl.set_scissor_test(true);
-        gl.blit_framebuffer(0, 0, 2, 2, 1, 0, 5, 4, TextureFilter::Linear).unwrap();
+        gl.blit_framebuffer(0, 0, 2, 2, 1, 0, 5, 4, TextureFilter::Linear)
+            .unwrap();
 
         // The inner 2×2 centers reach 1/4 and 3/4 between source centers.
         // These are the original 4×4 transform's weights, not a clipped re-map.
@@ -13490,15 +13621,14 @@ mod tests {
             expected[offset..offset + 4].copy_from_slice(&pixel);
         }
         assert_eq!(read_blit_pixels(&gl, &mut mem, 7, 4), expected);
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo))
+            .unwrap();
         assert_eq!(read_blit_pixels(&gl, &mut mem, 2, 2), source);
     }
 
     #[test]
     fn stroke_rect_and_ui_box_composite_each_outline_pixel_once() {
-        let coverage = [
-            *b"......", *b".####.", *b".#..#.", *b".####.", *b"......",
-        ];
+        let coverage = [*b"......", *b".####.", *b".#..#.", *b".####.", *b"......"];
         let background = [0, 0, 0, 255];
         for alpha in [0, 255, 128] {
             let border = [255, 255, 255, alpha];
@@ -13534,7 +13664,13 @@ mod tests {
                 .zip(expected.chunks_exact(4))
                 .enumerate()
             {
-                assert_eq!(actual, expected, "alpha={alpha}, pixel ({}, {})", i % 6, i / 6);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "alpha={alpha}, pixel ({}, {})",
+                    i % 6,
+                    i / 6
+                );
             }
         }
     }
@@ -13574,7 +13710,15 @@ mod tests {
                 let mut actual = vec![0; 120];
                 actual.extend_from_slice(&tail);
                 stroke_rect_rgba8(
-                    &mut actual, 6, 5, x, y, w, h, thickness, [255, 255, 255, alpha],
+                    &mut actual,
+                    6,
+                    5,
+                    x,
+                    y,
+                    w,
+                    h,
+                    thickness,
+                    [255, 255, 255, alpha],
                 );
                 for (i, (pixel, &cell)) in actual[..120]
                     .chunks_exact(4)
@@ -13583,9 +13727,11 @@ mod tests {
                 {
                     let expected = if cell == b'#' { [alpha; 4] } else { [0; 4] };
                     assert_eq!(
-                        pixel, expected,
+                        pixel,
+                        expected,
                         "rect=({x}, {y}, {w}, {h}), thickness={thickness}, alpha={alpha}, pixel=({}, {})",
-                        i % 6, i / 6
+                        i % 6,
+                        i / 6
                     );
                 }
                 assert_eq!(&actual[120..], &tail);
@@ -13659,7 +13805,11 @@ mod tests {
         assert_eq!(pixel, [127, 128, 0, 255]);
     }
 
-    fn read_square_software_pixels(gl: &GuestGlesContext, mem: &mut GuestMemory, side: u32) -> Vec<u8> {
+    fn read_square_software_pixels(
+        gl: &GuestGlesContext,
+        mem: &mut GuestMemory,
+        side: u32,
+    ) -> Vec<u8> {
         let mut pixels = vec![0; (side * side * 4) as usize];
         gl.read_pixels_rgba8(mem, 0x3_0000, side, side).unwrap();
         mem.read(0x3_0000, &mut pixels).unwrap();
@@ -13681,7 +13831,13 @@ mod tests {
         // Bottom-up pixel centers exactly on the diagonal belong to the background.
         let triangle = |background| {
             (0..SIDE * SIDE)
-                .flat_map(|i| if i % SIDE + i / SIDE < SIDE - 1 { red } else { background })
+                .flat_map(|i| {
+                    if i % SIDE + i / SIDE < SIDE - 1 {
+                        red
+                    } else {
+                        background
+                    }
+                })
                 .collect::<Vec<_>>()
         };
         let fully_green = green.repeat((SIDE * SIDE) as usize);
@@ -13689,13 +13845,19 @@ mod tests {
             let mut mem = GuestMemory::new();
             mem.map(0x1_0000, vs.len(), Perms::READ, vs).unwrap();
             mem.map(0x1_1000, fs.len(), Perms::READ, fs).unwrap();
-            mem.map(0x2_0000, vertices.len(), Perms::READ, &vertices).unwrap();
-            mem.map(0x3_0000, fully_green.len(), Perms::READ_WRITE, &[]).unwrap();
+            mem.map(0x2_0000, vertices.len(), Perms::READ, &vertices)
+                .unwrap();
+            mem.map(0x3_0000, fully_green.len(), Perms::READ_WRITE, &[])
+                .unwrap();
             let mut gl = GuestGlesContext::new();
             assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
             gl.create_surface(SIDE, SIDE).unwrap();
-            let vertex = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len()).unwrap();
-            let fragment = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len()).unwrap();
+            let vertex = gl
+                .compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len())
+                .unwrap();
+            let fragment = gl
+                .compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len())
+                .unwrap();
             let program = gl.create_program(vertex, fragment).unwrap();
             gl.use_program(program).unwrap();
             gl.set_uniform_4f("u_color", [1.0, 0.0, 0.0, 1.0]).unwrap();
@@ -13706,7 +13868,10 @@ mod tests {
             gl.clear_color(0.0, 0.0, 1.0, 1.0);
             gl.clear().unwrap();
             gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
-            assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), triangle(blue));
+            assert_eq!(
+                read_square_software_pixels(&gl, &mut mem, SIDE),
+                triangle(blue)
+            );
 
             if overlay {
                 gl.render_rgba8_frame(&fully_green, SIDE, SIDE).unwrap();
@@ -13714,7 +13879,10 @@ mod tests {
                 gl.clear_color(0.0, 1.0, 0.0, 1.0);
                 gl.clear().unwrap();
             }
-            assert_eq!(read_square_software_pixels(&gl, &mut mem, SIDE), fully_green);
+            assert_eq!(
+                read_square_software_pixels(&gl, &mut mem, SIDE),
+                fully_green
+            );
             gl.draw_arrays(DrawMode::Triangles, 0, 3).unwrap();
             let pixels = read_square_software_pixels(&gl, &mut mem, SIDE);
             assert_eq!(&pixels[4 * (SIDE as usize + 1)..][..4], &red);
@@ -13728,8 +13896,10 @@ mod tests {
         const SIDE: u32 = 8;
         let mut mem = GuestMemory::new();
         let storage = [0u8; 48];
-        mem.map(0x2_0000, storage.len(), Perms::READ, &storage).unwrap();
-        mem.map(0x3_0000, (SIDE * SIDE * 4) as usize, Perms::READ_WRITE, &[]).unwrap();
+        mem.map(0x2_0000, storage.len(), Perms::READ, &storage)
+            .unwrap();
+        mem.map(0x3_0000, (SIDE * SIDE * 4) as usize, Perms::READ_WRITE, &[])
+            .unwrap();
         let mut gl = GuestGlesContext::new();
         gl.create_surface(SIDE, SIDE).unwrap();
 
@@ -13740,7 +13910,8 @@ mod tests {
         gl.vertex_attrib_divisor(0, 2).unwrap();
         let uv = gl.upload_buffer(&mem, 0x2_0000, storage.len(), 16).unwrap();
         gl.bind_buffer(uv).unwrap();
-        gl.vertex_attrib_i_pointer(1, 2, IntAttribType::UnsignedInt, 16, 8).unwrap();
+        gl.vertex_attrib_i_pointer(1, 2, IntAttribType::UnsignedInt, 16, 8)
+            .unwrap();
         gl.vertex_attrib_divisor(1, 3).unwrap();
         gl.vertex_attrib_pointer(7, 4, 16, 0).unwrap();
         gl.enable_vertex_attrib_array(7, true).unwrap();
@@ -13815,8 +13986,10 @@ mod tests {
                     gl.framebuffer_texture_2d(Some(texture)).unwrap();
                     targets[index] = Some(fbo);
                 }
-                gl.bind_framebuffer_target(FramebufferTarget::Draw, targets[draw]).unwrap();
-                gl.bind_framebuffer_target(FramebufferTarget::Read, targets[src]).unwrap();
+                gl.bind_framebuffer_target(FramebufferTarget::Draw, targets[draw])
+                    .unwrap();
+                gl.bind_framebuffer_target(FramebufferTarget::Read, targets[src])
+                    .unwrap();
                 assert_eq!(read(&mut gl, &mut mem, false), before[draw]);
                 assert_eq!(read(&mut gl, &mut mem, true), before[src]);
 
@@ -13827,19 +14000,24 @@ mod tests {
                 if gl.bound_read_framebuffer != targets[src] || actual != after[src] {
                     wrong_read.push(format!(
                         "DRAW {draw}, READ {src}: first RGBA {:?}, expected {:?}",
-                        &actual[..4], &after[src][..4]
+                        &actual[..4],
+                        &after[src][..4]
                     ));
                 }
                 // Only the default surface may change. Verify the whole default and both FBO
                 // color attachments after each of the nine binding combinations.
                 for (index, &target) in targets.iter().enumerate() {
-                    gl.bind_framebuffer_target(FramebufferTarget::Read, target).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Read, target)
+                        .unwrap();
                     assert_eq!(read(&mut gl, &mut mem, true), after[index]);
                 }
                 assert_eq!(gl.bound_framebuffer, targets[draw]);
             }
         }
-        assert!(wrong_read.is_empty(), "read binding lost after overlay: {wrong_read:#?}");
+        assert!(
+            wrong_read.is_empty(),
+            "read binding lost after overlay: {wrong_read:#?}"
+        );
     }
 
     const DRAW_BUFFER_RED: [u8; 4] = [255, 0, 0, 255];
@@ -13871,7 +14049,8 @@ mod tests {
                 Ok(GlesCommandResult::Unit)
             ));
         } else {
-            gl.read_pixels_rgba8(mem, DRAW_BUFFER_ADDR + 4, 2, 2).unwrap();
+            gl.read_pixels_rgba8(mem, DRAW_BUFFER_ADDR + 4, 2, 2)
+                .unwrap();
         }
         mem.read(DRAW_BUFFER_ADDR, &mut out).unwrap();
         assert_eq!(&out[..4], &[0xa5; 4]);
@@ -13883,9 +14062,13 @@ mod tests {
     fn draw_buffer_fixture_fbo(gl: &mut GuestGlesContext, mem: &GuestMemory) -> u32 {
         let texture = gl.upload_texture_rgba8(mem, 0x1_0000, 2, 2).unwrap();
         let fbo = gl.create_framebuffer().unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fbo))
+            .unwrap();
         gl.framebuffer_texture_2d(Some(texture)).unwrap();
-        assert_eq!(gl.check_framebuffer_status().unwrap(), FramebufferStatus::Complete);
+        assert_eq!(
+            gl.check_framebuffer_status().unwrap(),
+            FramebufferStatus::Complete
+        );
         fbo
     }
 
@@ -13900,8 +14083,10 @@ mod tests {
         assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
         gl.create_surface(2, 2).unwrap();
         let mut mem = GuestMemory::new();
-        mem.map(0x1_0000, 16, Perms::READ, &[17, 34, 51, 255].repeat(4)).unwrap();
-        mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[]).unwrap();
+        mem.map(0x1_0000, 16, Perms::READ, &[17, 34, 51, 255].repeat(4))
+            .unwrap();
+        mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[])
+            .unwrap();
         // Explicitly enable every target so cross-target tests do not depend on default state.
         gl.draw_buffers(&[GL_BACK]).unwrap();
         draw_buffer_clear(&mut gl, DRAW_BUFFER_BLUE);
@@ -13916,10 +14101,18 @@ mod tests {
 
     #[test]
     fn software_color_blit_obeys_destination_draw_buffer_selection() {
-        let tex = [11, 22, 33, 0, 44, 55, 66, 85, 77, 88, 99, 170, 123, 134, 145, 255];
-        let blue = [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255];
-        let tex_into_blue_right = [0, 0, 255, 255, 44, 55, 66, 85, 0, 0, 255, 255, 123, 134, 145, 255];
-        let blue_into_tex_right = [11, 22, 33, 0, 0, 0, 255, 255, 77, 88, 99, 170, 0, 0, 255, 255];
+        let tex = [
+            11, 22, 33, 0, 44, 55, 66, 85, 77, 88, 99, 170, 123, 134, 145, 255,
+        ];
+        let blue = [
+            0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        let tex_into_blue_right = [
+            0, 0, 255, 255, 44, 55, 66, 85, 0, 0, 255, 255, 123, 134, 145, 255,
+        ];
+        let blue_into_tex_right = [
+            11, 22, 33, 0, 0, 0, 255, 255, 77, 88, 99, 170, 0, 0, 255, 255,
+        ];
         let mut wrong = Vec::new();
         for from_fbo in [true, false] {
             for filter in [TextureFilter::Nearest, TextureFilter::Linear] {
@@ -13931,34 +14124,76 @@ mod tests {
                             gl.create_surface(2, 2).unwrap();
                             let mut mem = GuestMemory::new();
                             mem.map(0x1_0000, tex.len(), Perms::READ, &tex).unwrap();
-                            mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[]).unwrap();
+                            mem.map(DRAW_BUFFER_ADDR, 24, Perms::READ_WRITE, &[])
+                                .unwrap();
                             draw_buffer_clear(&mut gl, DRAW_BUFFER_BLUE);
                             let fbo = draw_buffer_fixture_fbo(&mut gl, &mem);
                             let (src, dst, src_pixels, dst_pixels, partial, src_enum, dst_enum) =
                                 if from_fbo {
-                                    (Some(fbo), None, tex, blue, tex_into_blue_right, GL_COLOR_ATTACHMENT0, GL_BACK)
+                                    (
+                                        Some(fbo),
+                                        None,
+                                        tex,
+                                        blue,
+                                        tex_into_blue_right,
+                                        GL_COLOR_ATTACHMENT0,
+                                        GL_BACK,
+                                    )
                                 } else {
-                                    (None, Some(fbo), blue, tex, blue_into_tex_right, GL_BACK, GL_COLOR_ATTACHMENT0)
+                                    (
+                                        None,
+                                        Some(fbo),
+                                        blue,
+                                        tex,
+                                        blue_into_tex_right,
+                                        GL_BACK,
+                                        GL_COLOR_ATTACHMENT0,
+                                    )
                                 };
                             // The source object's draw selector must not affect READ.
-                            gl.bind_framebuffer_target(FramebufferTarget::Draw, src).unwrap();
-                            gl.draw_buffers(&[if src_on { src_enum } else { GL_NONE }]).unwrap();
-                            gl.bind_framebuffer_target(FramebufferTarget::Draw, dst).unwrap();
-                            gl.draw_buffers(&[if dst_on { dst_enum } else { GL_NONE }]).unwrap();
-                            gl.bind_framebuffer_target(FramebufferTarget::Read, src).unwrap();
+                            gl.bind_framebuffer_target(FramebufferTarget::Draw, src)
+                                .unwrap();
+                            gl.draw_buffers(&[if src_on { src_enum } else { GL_NONE }])
+                                .unwrap();
+                            gl.bind_framebuffer_target(FramebufferTarget::Draw, dst)
+                                .unwrap();
+                            gl.draw_buffers(&[if dst_on { dst_enum } else { GL_NONE }])
+                                .unwrap();
+                            gl.bind_framebuffer_target(FramebufferTarget::Read, src)
+                                .unwrap();
                             assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), src_pixels);
                             assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), dst_pixels);
                             gl.scissor(1, 0, 1, 2).unwrap();
                             gl.set_scissor_test(scissored);
-                            gl.dispatch_command(&mut mem, &GlesCommand::BlitFramebuffer {
-                                src_x0: 0, src_y0: 0, src_x1: 2, src_y1: 2,
-                                dst_x0: 0, dst_y0: 0, dst_x1: 2, dst_y1: 2, filter,
-                            }).unwrap();
+                            gl.dispatch_command(
+                                &mut mem,
+                                &GlesCommand::BlitFramebuffer {
+                                    src_x0: 0,
+                                    src_y0: 0,
+                                    src_x1: 2,
+                                    src_y1: 2,
+                                    dst_x0: 0,
+                                    dst_y0: 0,
+                                    dst_x1: 2,
+                                    dst_y1: 2,
+                                    filter,
+                                },
+                            )
+                            .unwrap();
                             // The helper checks full readback guards and sticky errors.
                             assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), src_pixels);
-                            assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (dst, src));
+                            assert_eq!(
+                                (gl.bound_framebuffer, gl.bound_read_framebuffer),
+                                (dst, src)
+                            );
                             let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
-                            let expected = if !dst_on { dst_pixels } else if scissored { partial } else { src_pixels };
+                            let expected = if !dst_on {
+                                dst_pixels
+                            } else if scissored {
+                                partial
+                            } else {
+                                src_pixels
+                            };
                             if actual != expected {
                                 wrong.push(format!(
                                     "from FBO: {from_fbo}, filter: {filter:?}, source DRAW on: {src_on}, destination DRAW on: {dst_on}, scissor: {scissored}: {actual:?}, expected {expected:?}"
@@ -13969,7 +14204,10 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "color blit selector mismatches: {wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "color blit selector mismatches: {wrong:#?}"
+        );
     }
 
     #[test]
@@ -13982,14 +14220,20 @@ mod tests {
                 let vs = b"#version 300 es\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position=vec4(pos,0.0,1.0); }\n";
                 let fs = b"#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nout vec4 o;\nvoid main(){ o=u_color; }\n";
                 let verts: Vec<u8> = [
-                    -1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0,
-                    -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
-                ].into_iter().flat_map(|v| v.to_le_bytes()).collect();
+                    -1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+                ]
+                .into_iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
                 mem.map(0x1_1000, vs.len(), Perms::READ, vs).unwrap();
                 mem.map(0x1_2000, fs.len(), Perms::READ, fs).unwrap();
                 mem.map(0x1_3000, verts.len(), Perms::READ, &verts).unwrap();
-                let v = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_1000, vs.len()).unwrap();
-                let f = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_2000, fs.len()).unwrap();
+                let v = gl
+                    .compile_shader(&mem, ShaderKind::Vertex, 0x1_1000, vs.len())
+                    .unwrap();
+                let f = gl
+                    .compile_shader(&mem, ShaderKind::Fragment, 0x1_2000, fs.len())
+                    .unwrap();
                 let p = gl.create_program(v, f).unwrap();
                 gl.use_program(p).unwrap();
                 let vbo = gl.upload_buffer(&mem, 0x1_3000, verts.len(), 8).unwrap();
@@ -14002,9 +14246,15 @@ mod tests {
                 match method {
                     "clear_mask" => draw_buffer_clear(gl, color),
                     "ClearBufferFv" => {
-                        gl.dispatch_command(mem, &GlesCommand::ClearBufferFv {
-                            buffer: GL_COLOR, drawbuffer: 0, values: rgba.to_vec(),
-                        }).unwrap();
+                        gl.dispatch_command(
+                            mem,
+                            &GlesCommand::ClearBufferFv {
+                                buffer: GL_COLOR,
+                                drawbuffer: 0,
+                                values: rgba.to_vec(),
+                            },
+                        )
+                        .unwrap();
                     }
                     "DrawArrays" => {
                         gl.set_uniform_4f("u_color", rgba).unwrap();
@@ -14016,40 +14266,85 @@ mod tests {
             };
             let mut compare = |stage: &str, observed: Vec<u8>, expected: [u8; 4]| {
                 if observed != expected.repeat(4) {
-                    wrong.push(format!("{method}, {stage}: {:?}, expected {:?}", observed, expected.repeat(4)));
+                    wrong.push(format!(
+                        "{method}, {stage}: {:?}, expected {:?}",
+                        observed,
+                        expected.repeat(4)
+                    ));
                 }
             };
 
             gl.bind_framebuffer(Some(a)).unwrap();
-            gl.dispatch_command(&mut mem, &GlesCommand::DrawBuffers(vec![GL_NONE])).unwrap();
+            gl.dispatch_command(&mut mem, &GlesCommand::DrawBuffers(vec![GL_NONE]))
+                .unwrap();
             write(&mut gl, &mut mem, DRAW_BUFFER_YELLOW);
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
-            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_RED.repeat(4)
+            );
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b))
+                .unwrap();
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, true),
+                DRAW_BUFFER_GREEN.repeat(4)
+            );
             write(&mut gl, &mut mem, DRAW_BUFFER_WHITE);
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_RED.repeat(4)
+            );
 
             // B and the default were already enabled. A selecting NONE must not disable them.
-            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b)).unwrap();
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b))
+                .unwrap();
             write(&mut gl, &mut mem, DRAW_BUFFER_MAGENTA);
-            compare("B preserved-enabled", draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_MAGENTA);
-            gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
+            compare(
+                "B preserved-enabled",
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_MAGENTA,
+            );
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, None)
+                .unwrap();
             write(&mut gl, &mut mem, DRAW_BUFFER_CYAN);
-            compare("default preserved-BACK", draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_CYAN);
+            compare(
+                "default preserved-BACK",
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_CYAN,
+            );
 
-            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b)).unwrap();
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(b))
+                .unwrap();
             gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
             write(&mut gl, &mut mem, DRAW_BUFFER_MAGENTA);
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_MAGENTA.repeat(4));
-            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(a)).unwrap();
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_RED.repeat(4));
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_MAGENTA.repeat(4)
+            );
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(a))
+                .unwrap();
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, true),
+                DRAW_BUFFER_RED.repeat(4)
+            );
             write(&mut gl, &mut mem, DRAW_BUFFER_YELLOW);
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_YELLOW.repeat(4));
-            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, false),
+                DRAW_BUFFER_YELLOW.repeat(4)
+            );
+            gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a))
+                .unwrap();
             write(&mut gl, &mut mem, DRAW_BUFFER_WHITE);
-            compare("A restored-NONE", draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_RED);
-            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
-            assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_YELLOW.repeat(4));
+            compare(
+                "A restored-NONE",
+                draw_buffer_pixels(&mut gl, &mut mem, true),
+                DRAW_BUFFER_RED,
+            );
+            gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b))
+                .unwrap();
+            assert_eq!(
+                draw_buffer_pixels(&mut gl, &mut mem, true),
+                DRAW_BUFFER_YELLOW.repeat(4)
+            );
         }
         assert!(wrong.is_empty(), "draw buffer state leaked: {wrong:#?}");
     }
@@ -14062,77 +14357,140 @@ mod tests {
             for fbo_enabled in [false, true] {
                 for draw_default in [false, true] {
                     let (mut gl, mut mem, a, b) = draw_buffer_scene();
-                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
-                    gl.draw_buffers(&[if default_enabled { GL_BACK } else { GL_NONE }]).unwrap();
-                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
-                    gl.draw_buffers(&[if fbo_enabled { GL_COLOR_ATTACHMENT0 } else { GL_NONE }]).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None)
+                        .unwrap();
+                    gl.draw_buffers(&[if default_enabled { GL_BACK } else { GL_NONE }])
+                        .unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a))
+                        .unwrap();
+                    gl.draw_buffers(&[if fbo_enabled {
+                        GL_COLOR_ATTACHMENT0
+                    } else {
+                        GL_NONE
+                    }])
+                    .unwrap();
                     let draw = if draw_default { None } else { Some(a) };
-                    gl.bind_framebuffer_target(FramebufferTarget::Draw, draw).unwrap();
-                    gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, draw)
+                        .unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b))
+                        .unwrap();
 
                     gl.render_rgba8_frame(&overlay, 2, 2).unwrap();
-                    assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (draw, Some(b)));
-                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+                    assert_eq!(
+                        (gl.bound_framebuffer, gl.bound_read_framebuffer),
+                        (draw, Some(b))
+                    );
+                    assert_eq!(
+                        draw_buffer_pixels(&mut gl, &mut mem, true),
+                        DRAW_BUFFER_GREEN.repeat(4)
+                    );
                     let context = (default_enabled, fbo_enabled, draw_default);
                     if !draw_default {
-                        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+                        assert_eq!(
+                            draw_buffer_pixels(&mut gl, &mut mem, false),
+                            DRAW_BUFFER_RED.repeat(4)
+                        );
                     }
 
-                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None).unwrap();
-                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, false), overlay, "{context:?}");
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, None)
+                        .unwrap();
+                    assert_eq!(
+                        draw_buffer_pixels(&mut gl, &mut mem, false),
+                        overlay,
+                        "{context:?}"
+                    );
                     draw_buffer_clear(&mut gl, DRAW_BUFFER_WHITE);
-                    let expected = if default_enabled { DRAW_BUFFER_WHITE.repeat(4) } else { overlay.clone() };
+                    let expected = if default_enabled {
+                        DRAW_BUFFER_WHITE.repeat(4)
+                    } else {
+                        overlay.clone()
+                    };
                     let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
                     if actual != expected {
-                        wrong.push(format!("{context:?} default selection: {actual:?}, expected {expected:?}"));
+                        wrong.push(format!(
+                            "{context:?} default selection: {actual:?}, expected {expected:?}"
+                        ));
                     }
 
-                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+                    gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a))
+                        .unwrap();
                     draw_buffer_clear(&mut gl, DRAW_BUFFER_YELLOW);
-                    let expected = if fbo_enabled { DRAW_BUFFER_YELLOW } else { DRAW_BUFFER_RED }.repeat(4);
+                    let expected = if fbo_enabled {
+                        DRAW_BUFFER_YELLOW
+                    } else {
+                        DRAW_BUFFER_RED
+                    }
+                    .repeat(4);
                     let actual = draw_buffer_pixels(&mut gl, &mut mem, false);
                     if actual != expected {
-                        wrong.push(format!("{context:?} FBO selection: {actual:?}, expected {expected:?}"));
+                        wrong.push(format!(
+                            "{context:?} FBO selection: {actual:?}, expected {expected:?}"
+                        ));
                     }
-                    assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+                    assert_eq!(
+                        draw_buffer_pixels(&mut gl, &mut mem, true),
+                        DRAW_BUFFER_GREEN.repeat(4)
+                    );
                 }
             }
         }
-        assert!(wrong.is_empty(), "overlay draw buffer selection leaked: {wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "overlay draw buffer selection leaked: {wrong:#?}"
+        );
     }
 
     #[test]
     fn software_draw_buffers_preserve_default_and_fresh_fbo_state_on_delete() {
         let (mut gl, mut mem, a, b) = draw_buffer_scene();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a))
+            .unwrap();
         gl.draw_buffers(&[GL_NONE]).unwrap();
         let fresh = draw_buffer_fixture_fbo(&mut gl, &mem);
         draw_buffer_clear(&mut gl, DRAW_BUFFER_MAGENTA);
         let fresh_pixels = draw_buffer_pixels(&mut gl, &mut mem, false);
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(a))
+            .unwrap();
         gl.draw_buffers(&[GL_NONE]).unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Read, Some(b))
+            .unwrap();
         gl.delete_framebuffer(a).unwrap();
-        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, Some(b)));
+        assert_eq!(
+            (gl.bound_framebuffer, gl.bound_read_framebuffer),
+            (None, Some(b))
+        );
         draw_buffer_clear(&mut gl, DRAW_BUFFER_WHITE);
         let default_after_delete = draw_buffer_pixels(&mut gl, &mut mem, false);
-        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+        assert_eq!(
+            draw_buffer_pixels(&mut gl, &mut mem, true),
+            DRAW_BUFFER_GREEN.repeat(4)
+        );
 
         // A disabled default must still be disabled after deleting an enabled DRAW FBO.
         gl.draw_buffers(&[GL_NONE]).unwrap();
-        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fresh)).unwrap();
+        gl.bind_framebuffer_target(FramebufferTarget::Draw, Some(fresh))
+            .unwrap();
         gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]).unwrap();
         gl.delete_framebuffer(fresh).unwrap();
         draw_buffer_clear(&mut gl, DRAW_BUFFER_CYAN);
         let default_after_second_delete = draw_buffer_pixels(&mut gl, &mut mem, false);
-        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), DRAW_BUFFER_GREEN.repeat(4));
+        assert_eq!(
+            draw_buffer_pixels(&mut gl, &mut mem, true),
+            DRAW_BUFFER_GREEN.repeat(4)
+        );
 
         // Deleting only the READ target does not change the default DRAW selector.
         gl.draw_buffers(&[GL_NONE]).unwrap();
         gl.delete_framebuffer(b).unwrap();
-        assert_eq!((gl.bound_framebuffer, gl.bound_read_framebuffer), (None, None));
+        assert_eq!(
+            (gl.bound_framebuffer, gl.bound_read_framebuffer),
+            (None, None)
+        );
         draw_buffer_clear(&mut gl, DRAW_BUFFER_YELLOW);
-        assert_eq!(draw_buffer_pixels(&mut gl, &mut mem, true), default_after_second_delete);
+        assert_eq!(
+            draw_buffer_pixels(&mut gl, &mut mem, true),
+            default_after_second_delete
+        );
 
         // Replacing pixel storage on the same context does not change its selector.
         gl.create_surface(2, 2).unwrap();
@@ -14142,11 +14500,22 @@ mod tests {
         let mut fresh_context = GuestGlesContext::new();
         fresh_context.create_surface(2, 2).unwrap();
         draw_buffer_clear(&mut fresh_context, DRAW_BUFFER_RED);
-        assert_eq!(draw_buffer_pixels(&mut fresh_context, &mut mem, false), DRAW_BUFFER_RED.repeat(4));
+        assert_eq!(
+            draw_buffer_pixels(&mut fresh_context, &mut mem, false),
+            DRAW_BUFFER_RED.repeat(4)
+        );
 
         assert_eq!(
-            (fresh_pixels, default_after_delete, default_after_second_delete),
-            (DRAW_BUFFER_MAGENTA.repeat(4), DRAW_BUFFER_WHITE.repeat(4), DRAW_BUFFER_WHITE.repeat(4)),
+            (
+                fresh_pixels,
+                default_after_delete,
+                default_after_second_delete
+            ),
+            (
+                DRAW_BUFFER_MAGENTA.repeat(4),
+                DRAW_BUFFER_WHITE.repeat(4),
+                DRAW_BUFFER_WHITE.repeat(4)
+            ),
         );
     }
 
@@ -14241,7 +14610,10 @@ mod tests {
         );
         assert_eq!(queue.peek(), Some(&QUEUED_MOVE));
         assert_eq!(queue.processed_count(), 1);
-        assert_eq!(queue.dispatch_next_to_window(&mut window), Ok(Some(QUEUED_MOVE)));
+        assert_eq!(
+            queue.dispatch_next_to_window(&mut window),
+            Ok(Some(QUEUED_MOVE))
+        );
         assert_eq!(queue.dispatch_next_to_window(&mut window), Ok(None));
         assert_eq!((queue.processed_count(), queue.dropped_count()), (2, 1));
         assert_eq!(
@@ -14258,21 +14630,27 @@ mod tests {
         let vs = b"#version 300 es\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position=vec4(pos,0.0,1.0); }\n";
         let fs = b"#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\nout vec4 o;\nvoid main(){ o=u_color; }\n";
         let verts: Vec<u8> = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0]
-            .iter().flat_map(|f| f.to_le_bytes()).collect();
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
         let tex = [
-            18, 34, 56, 0, 92, 107, 120, 64,
-            125, 144, 169, 192, 202, 222, 244, 255,
+            18, 34, 56, 0, 92, 107, 120, 64, 125, 144, 169, 192, 202, 222, 244, 255,
         ];
         mem.map(0x1_0000, vs.len(), Perms::READ, vs).unwrap();
         mem.map(0x1_1000, fs.len(), Perms::READ, fs).unwrap();
         mem.map(0x1_2000, verts.len(), Perms::READ, &verts).unwrap();
         mem.map(0x1_3000, tex.len(), Perms::READ, &tex).unwrap();
-        mem.map(0x3_0000, tex.len(), Perms::READ_WRITE, &[]).unwrap();
+        mem.map(0x3_0000, tex.len(), Perms::READ_WRITE, &[])
+            .unwrap();
         let mut gl = GuestGlesContext::new();
         assert_eq!(gl.backend_kind(), RenderBackendKind::Software);
         gl.create_surface(2, 2).unwrap();
-        let vertex = gl.compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len()).unwrap();
-        let fragment = gl.compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len()).unwrap();
+        let vertex = gl
+            .compile_shader(&mem, ShaderKind::Vertex, 0x1_0000, vs.len())
+            .unwrap();
+        let fragment = gl
+            .compile_shader(&mem, ShaderKind::Fragment, 0x1_1000, fs.len())
+            .unwrap();
         let program = gl.create_program(vertex, fragment).unwrap();
         gl.use_program(program).unwrap();
         let buffer = gl.upload_buffer(&mem, 0x1_2000, verts.len(), 8).unwrap();
@@ -14348,7 +14726,10 @@ mod tests {
                         ..DrawStats::default()
                     },
                 );
-                assert_eq!(observed, expected, "stencil enabled: {enabled}, full scissor enabled: {scissored}");
+                assert_eq!(
+                    observed, expected,
+                    "stencil enabled: {enabled}, full scissor enabled: {scissored}"
+                );
             }
         }
     }

@@ -20,15 +20,15 @@ type ProbeConfig = Option<owned_garden_jlong::Binding>;
 type ProbeConfig = ();
 
 const MAX_CODE_UNITS: usize = 65_536;
-const MAX_CALL_DEPTH: usize = 32;
+const MAX_CALL_DEPTH: usize = 64;
 const MAX_TRACE_HEAD: usize = 32;
 const MAX_TRACE_TAIL: usize = 32;
-const MAX_HEAP: usize = 16_384;
-const MAX_ARRAYS: usize = 512;
+const MAX_HEAP: usize = 65_536;
+const MAX_ARRAYS: usize = 4_096;
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_COLLECTION_ITEMS: usize = 1_024;
 const MAX_STRING_BYTES: usize = 65_536;
-pub const MAX_FUEL: u64 = 100_000;
+pub const MAX_FUEL: u64 = 500_000;
 const ACC_NATIVE: u32 = 0x0100;
 const ACC_ABSTRACT: u32 = 0x0400;
 
@@ -197,6 +197,7 @@ struct DexImage<'a> {
 }
 
 struct ClassMeta {
+    access_flags: u32,
     superclass: Option<String>,
     interfaces: Vec<String>,
     class_data_off: usize,
@@ -272,6 +273,7 @@ impl<'a> DexImage<'a> {
                 .checked_add(i * 32)
                 .ok_or_else(|| ProbeError("class_def overflow".into()))?;
             let class_idx = u32_at(b, p)? as usize;
+            let access_flags = u32_at(b, p + 4)?;
             let super_idx = u32_at(b, p + 8)?;
             let ifaces_off = u32_at(b, p + 12)? as usize;
             let class_data_off = u32_at(b, p + 24)? as usize;
@@ -296,6 +298,7 @@ impl<'a> DexImage<'a> {
             classes.insert(
                 name,
                 ClassMeta {
+                    access_flags,
                     superclass,
                     interfaces,
                     class_data_off,
@@ -376,6 +379,72 @@ impl<'a> DexImage<'a> {
         let ty = self.type_name(u16_at(self.b, p + 2)? as usize)?;
         let name = self.string(u32_at(self.b, p + 4)? as usize)?;
         Ok(FieldSig { class, name, ty })
+    }
+
+    fn find_field(&self, class: &str, name: &str) -> Result<Option<(String, u32)>, ProbeError> {
+        let Some(meta) = self.classes.get(class) else {
+            return Ok(None);
+        };
+        if meta.class_data_off == 0 {
+            return Ok(None);
+        }
+        let mut p = meta.class_data_off;
+        let sf = uleb128(self.b, &mut p)? as usize;
+        let inf = uleb128(self.b, &mut p)? as usize;
+        let _dm = uleb128(self.b, &mut p)?;
+        let _vm = uleb128(self.b, &mut p)?;
+        for count in [sf, inf] {
+            let mut fid = 0u32;
+            for _ in 0..count {
+                fid = fid
+                    .checked_add(uleb128(self.b, &mut p)?)
+                    .ok_or_else(|| ProbeError("field_idx overflow".into()))?;
+                let access = uleb128(self.b, &mut p)?;
+                let fsig = self.field_sig(fid as usize)?;
+                if fsig.name == name {
+                    return Ok(Some((fsig.ty, access)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_method_proto_by_params(
+        &self,
+        class: &str,
+        name: &str,
+        param_prefix: &str,
+    ) -> Result<Option<String>, ProbeError> {
+        let Some(meta) = self.classes.get(class) else {
+            return Ok(None);
+        };
+        if meta.class_data_off == 0 {
+            return Ok(None);
+        }
+        let mut p = meta.class_data_off;
+        let sf = uleb128(self.b, &mut p)? as usize;
+        let inf = uleb128(self.b, &mut p)? as usize;
+        let dm = uleb128(self.b, &mut p)? as usize;
+        let vm = uleb128(self.b, &mut p)? as usize;
+        for _ in 0..(sf + inf) {
+            let _ = uleb128(self.b, &mut p)?;
+            let _ = uleb128(self.b, &mut p)?;
+        }
+        for count in [dm, vm] {
+            let mut mid = 0u32;
+            for _ in 0..count {
+                mid = mid
+                    .checked_add(uleb128(self.b, &mut p)?)
+                    .ok_or_else(|| ProbeError("method_idx overflow".into()))?;
+                let _access = uleb128(self.b, &mut p)?;
+                let _code_off = uleb128(self.b, &mut p)?;
+                let sig = self.method_sig(mid as usize)?;
+                if sig.name == name && sig.proto.starts_with(param_prefix) {
+                    return Ok(Some(sig.proto));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn find_method(
@@ -493,6 +562,32 @@ impl<'a> DexImage<'a> {
         }
         Ok(None)
     }
+
+    fn is_r8_api_outline_stub(&self, desc: &str) -> bool {
+        if !desc.starts_with("Landroid/") || desc.starts_with("Landroid/support/") {
+            return false;
+        }
+        let Ok(Some((_, Some(code)))) = self.find_method(desc, "<clinit>", "()V") else {
+            return false;
+        };
+        if code.insns_len != 6 {
+            return false;
+        }
+        let Ok(w0) = u16_at(self.b, code.insns_off) else {
+            return false;
+        };
+        let Ok(tidx) = u16_at(self.b, code.insns_off + 2) else {
+            return false;
+        };
+        let Ok(w5) = u16_at(self.b, code.insns_off + 10) else {
+            return false;
+        };
+        w0 == 0x0022
+            && w5 == 0x0027
+            && self
+                .type_name(tidx as usize)
+                .is_ok_and(|t| t == "Ljava/lang/NoClassDefFoundError;")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -581,7 +676,7 @@ fn view_kind_for_tag(tag: &str) -> ViewKind {
     match short {
         "TextView" | "AppCompatTextView" => ViewKind::TextView,
         "Button" | "AppCompatButton" => ViewKind::Button,
-        "LinearLayout" | "FrameLayout" | "RelativeLayout" | "ConstraintLayout"
+        "merge" | "LinearLayout" | "FrameLayout" | "RelativeLayout" | "ConstraintLayout"
         | "CoordinatorLayout" | "ScrollView" | "ViewGroup" | "Toolbar" => ViewKind::ViewGroup,
         _ if short.ends_with("Layout") || short.ends_with("ViewGroup") => ViewKind::ViewGroup,
         _ => ViewKind::View,
@@ -593,6 +688,7 @@ fn class_desc_for_tag(tag: &str) -> String {
         format!("L{};", tag.replace('.', "/"))
     } else {
         match tag {
+            "merge" => "Landroid/widget/FrameLayout;".to_owned(),
             "View" | "ViewStub" | "SurfaceView" | "TextureView" => {
                 format!("Landroid/view/{tag};")
             }
@@ -612,6 +708,7 @@ fn node_at_path_mut<'t>(
     Some(node)
 }
 
+#[derive(Clone)]
 struct HeapObj {
     class: String,
     view: ViewKind,
@@ -1297,6 +1394,7 @@ enum IterKind {
     Deque(usize),
 }
 
+#[derive(Clone, Copy)]
 struct IterState {
     kind: IterKind,
     next_idx: usize,
@@ -1320,7 +1418,10 @@ struct DecimalSymbols {
 }
 
 impl DecimalSymbols {
-    const ROOT: Self = Self { decimal: b'.' as u16, grouping: b',' as u16 };
+    const ROOT: Self = Self {
+        decimal: b'.' as u16,
+        grouping: b',' as u16,
+    };
 }
 
 struct Vm<'a> {
@@ -1332,6 +1433,9 @@ struct Vm<'a> {
     class_owner: HashMap<String, usize>,
     clinit_state: HashMap<String, ClinitState>,
     resources: Option<&'a [u8]>,
+    validated_resources:
+        std::cell::OnceCell<Result<arsc_label::ValidatedArsc<'a>, arsc_label::ArscLabelError>>,
+    next_view_id: i32,
     heap: Vec<HeapObj>,
     arrays: Vec<HeapArr>,
     statics: HashMap<(String, String), Value>,
@@ -1359,8 +1463,21 @@ struct Vm<'a> {
     optional_empty_obj: Option<usize>,
     runtime_obj: Option<usize>,
     content_resolver_obj: Option<usize>,
+    window_obj: Option<usize>,
+    decor_view_obj: Option<usize>,
+    layout_inflater_obj: Option<usize>,
+    inflated_views: HashMap<usize, (u32, String, axml_layout::InflatedNode)>,
+    view_children: HashMap<usize, Vec<usize>>,
+    sparse_arrays: HashMap<usize, Vec<(i32, Value)>>,
+    long_sparse_arrays: HashMap<usize, Vec<(i64, Value)>>,
+    rng_state: HashMap<usize, u64>,
+    proxy_handlers: HashMap<usize, (usize, Vec<String>)>,
+    unsafe_offsets: Vec<(String, String)>,
     pending_runnables: Vec<Value>,
     executors: HashMap<usize, bool>,
+    in_park_pump: bool,
+    yield_coop_worker: bool,
+    park_calls: usize,
     steps: u64,
     fuel: u64,
     calls_head: Vec<String>,
@@ -1393,6 +1510,11 @@ impl<'a> Vm<'a> {
         let mut class_owner = HashMap::new();
         for (idx, img) in images.iter().enumerate() {
             for cls in img.classes.keys() {
+                // On API 34, bootclasspath framework classes take precedence over
+                // R8 synthetic NoClassDefFoundError API-outline stubs in classes.dex.
+                if img.is_r8_api_outline_stub(cls) {
+                    continue;
+                }
                 if class_owner.insert(cls.clone(), idx).is_some() {
                     return err(format!("duplicate class definition: {cls}"));
                 }
@@ -1475,21 +1597,124 @@ impl<'a> Vm<'a> {
                 Value::Obj(tid),
             );
         }
-        // Modeled API-level constants (does not claim full Android OS/framework support).
-        statics.insert(
+        // Modeled API-level and sandboxed Build constants (never queries host OS).
+        let mut arrays = Vec::new();
+        let abi64_arr = arrays.len();
+        arrays.push(HeapArr {
+            desc: "[Ljava/lang/String;".to_owned(),
+            is_wide: false,
+            wide_items: Vec::new(),
+            items: vec![Value::Str("arm64-v8a".to_owned())],
+        });
+        let abi32_arr = arrays.len();
+        arrays.push(HeapArr {
+            desc: "[Ljava/lang/String;".to_owned(),
+            is_wide: false,
+            wide_items: Vec::new(),
+            items: Vec::new(),
+        });
+        for (field, val) in [
+            ("MANUFACTURER", Value::Str("A64".to_owned())),
+            ("BRAND", Value::Str("A64".to_owned())),
+            ("MODEL", Value::Str("A64 Sandboxed Runtime".to_owned())),
+            ("DEVICE", Value::Str("a64_arm64".to_owned())),
+            ("PRODUCT", Value::Str("a64_arm64".to_owned())),
+            ("HARDWARE", Value::Str("a64".to_owned())),
+            ("BOARD", Value::Str("a64".to_owned())),
+            ("ID", Value::Str("UP1A.231005.007".to_owned())),
+            ("DISPLAY", Value::Str("UP1A.231005.007".to_owned())),
             (
-                "Landroid/os/Build$VERSION;".to_owned(),
-                "SDK_INT".to_owned(),
+                "FINGERPRINT",
+                Value::Str(
+                    "A64/a64_arm64/a64_arm64:14/UP1A.231005.007/1:user/release-keys".to_owned(),
+                ),
             ),
-            Value::Int(34),
-        );
-        statics.insert(
+            ("TAGS", Value::Str("release-keys".to_owned())),
+            ("TYPE", Value::Str("user".to_owned())),
+            ("USER", Value::Str("sandbox".to_owned())),
+            ("HOST", Value::Str("sandbox".to_owned())),
+            ("BOOTLOADER", Value::Str("unknown".to_owned())),
+            ("SOC_MANUFACTURER", Value::Str("A64".to_owned())),
+            ("SOC_MODEL", Value::Str("A64".to_owned())),
+            ("CPU_ABI", Value::Str("arm64-v8a".to_owned())),
+            ("CPU_ABI2", Value::Str(String::new())),
+            ("TIME", Value::Wide(1_700_000_000_000)),
+            ("SUPPORTED_ABIS", Value::Arr(abi64_arr)),
+            ("SUPPORTED_64_BIT_ABIS", Value::Arr(abi64_arr)),
+            ("SUPPORTED_32_BIT_ABIS", Value::Arr(abi32_arr)),
+        ] {
+            statics.insert(("Landroid/os/Build;".to_owned(), field.to_owned()), val);
+        }
+        for (field, val) in [
+            ("SDK_INT", Value::Int(34)),
+            ("PREVIEW_SDK_INT", Value::Int(0)),
+            ("RELEASE", Value::Str("14".to_owned())),
+            ("SDK", Value::Str("34".to_owned())),
+            ("CODENAME", Value::Str("REL".to_owned())),
+            ("INCREMENTAL", Value::Str("1".to_owned())),
+            ("BASE_OS", Value::Str(String::new())),
+            ("SECURITY_PATCH", Value::Str("2024-01-01".to_owned())),
+        ] {
+            statics.insert(
+                ("Landroid/os/Build$VERSION;".to_owned(), field.to_owned()),
+                val,
+            );
+        }
+        let mut executors = HashMap::new();
+        for field in ["THREAD_POOL_EXECUTOR", "SERIAL_EXECUTOR"] {
+            let eid = heap.len();
+            heap.push(HeapObj {
+                class: "Ljava/util/concurrent/ThreadPoolExecutor;".to_owned(),
+                view: ViewKind::None,
+                text: None,
+                listener: None,
+                attached: false,
+                tree_path: None,
+                fields: HashMap::new(),
+            });
+            executors.insert(eid, false);
+            statics.insert(
+                ("Landroid/os/AsyncTask;".to_owned(), field.to_owned()),
+                Value::Obj(eid),
+            );
+        }
+        for (cls_desc, field_name, obj_cls) in [
             (
-                "Landroid/os/Build$VERSION;".to_owned(),
-                "RELEASE".to_owned(),
+                "Ljava/net/CookiePolicy;",
+                "ACCEPT_ALL",
+                "Ljava/net/CookiePolicy;",
             ),
-            Value::Str("14".to_owned()),
-        );
+            (
+                "Ljava/net/CookiePolicy;",
+                "ACCEPT_NONE",
+                "Ljava/net/CookiePolicy;",
+            ),
+            (
+                "Ljava/net/CookiePolicy;",
+                "ACCEPT_ORIGINAL_SERVER",
+                "Ljava/net/CookiePolicy;",
+            ),
+            (
+                "Lorg/json/JSONObject;",
+                "NULL",
+                "Lorg/json/JSONObject$Null;",
+            ),
+        ] {
+            let sid = heap.len();
+            heap.push(HeapObj {
+                class: obj_cls.to_owned(),
+                view: ViewKind::None,
+                text: None,
+                listener: None,
+                attached: false,
+                tree_path: None,
+                fields: HashMap::new(),
+            });
+            statics.insert(
+                (cls_desc.to_owned(), field_name.to_owned()),
+                Value::Obj(sid),
+            );
+        }
         Ok(Self {
             package,
             archive,
@@ -1499,8 +1724,10 @@ impl<'a> Vm<'a> {
             class_owner,
             clinit_state: HashMap::new(),
             resources,
+            validated_resources: std::cell::OnceCell::new(),
+            next_view_id: 1,
             heap,
-            arrays: Vec::new(),
+            arrays,
             statics,
             resources_obj: None,
             shared_prefs: HashMap::new(),
@@ -1526,8 +1753,21 @@ impl<'a> Vm<'a> {
             optional_empty_obj: None,
             runtime_obj: None,
             content_resolver_obj: None,
+            window_obj: None,
+            decor_view_obj: None,
+            layout_inflater_obj: None,
+            inflated_views: HashMap::new(),
+            view_children: HashMap::new(),
+            sparse_arrays: HashMap::new(),
+            long_sparse_arrays: HashMap::new(),
+            rng_state: HashMap::new(),
+            proxy_handlers: HashMap::new(),
+            unsafe_offsets: Vec::new(),
             pending_runnables: Vec::new(),
-            executors: HashMap::new(),
+            executors,
+            in_park_pump: false,
+            yield_coop_worker: false,
+            park_calls: 0,
             steps: 0,
             fuel,
             calls_head: Vec::new(),
@@ -1639,31 +1879,105 @@ impl<'a> Vm<'a> {
     fn alloc_inflated_tree(
         &mut self,
         node: &axml_layout::InflatedNode,
+        parent_obj: Option<usize>,
         tree_path: &mut Vec<usize>,
-    ) -> Result<(), ProbeError> {
+        seen_ids: &mut std::collections::HashSet<u32>,
+        custom_views: &mut Vec<(usize, String)>,
+    ) -> Result<usize, ProbeError> {
         if self.heap.len() >= MAX_HEAP {
             return err("probe heap limit reached");
         }
         let obj_id = self.heap.len();
+        let cls_desc = class_desc_for_tag(&node.tag);
+        let mut fields = HashMap::new();
+        if let Some(pid) = parent_obj {
+            fields.insert(
+                ("Landroid/view/View;".to_owned(), "parent".into()),
+                Value::Obj(pid),
+            );
+        }
+        if let Some(rid) = node.id {
+            fields.insert(
+                ("Landroid/view/View;".to_owned(), "id".into()),
+                Value::Int(rid as i32),
+            );
+            if seen_ids.insert(rid) {
+                self.id_map.insert(rid, obj_id);
+            }
+        }
+        let is_custom = self.class_owner.contains_key(&cls_desc);
         self.heap.push(HeapObj {
-            class: class_desc_for_tag(&node.tag),
+            class: cls_desc.clone(),
             view: view_kind_for_tag(&node.tag),
             text: node.text.clone(),
             listener: None,
             attached: true,
             tree_path: Some(tree_path.clone()),
-            fields: HashMap::new(),
+            fields,
         });
-        if let Some(rid) = node.id {
-            self.id_map.entry(rid).or_insert(obj_id);
+        if is_custom {
+            custom_views.push((obj_id, cls_desc));
         }
+        let mut child_ids = Vec::with_capacity(node.children.len());
         for (idx, child) in node.children.iter().enumerate() {
             tree_path.push(idx);
-            let res = self.alloc_inflated_tree(child, tree_path);
+            let res =
+                self.alloc_inflated_tree(child, Some(obj_id), tree_path, seen_ids, custom_views);
             tree_path.pop();
-            res?;
+            child_ids.push(res?);
         }
-        Ok(())
+        if !child_ids.is_empty() {
+            self.view_children.insert(obj_id, child_ids);
+        }
+        Ok(obj_id)
+    }
+
+    fn ensure_window(&mut self) -> Result<usize, ProbeError> {
+        if let Some(id) = self.window_obj {
+            return Ok(id);
+        }
+        let id = self.alloc("Landroid/view/Window;")?;
+        self.window_obj = Some(id);
+        Ok(id)
+    }
+
+    fn ensure_decor_view(&mut self) -> Result<usize, ProbeError> {
+        if let Some(id) = self.decor_view_obj {
+            return Ok(id);
+        }
+        let id = self.alloc("Landroid/widget/FrameLayout;")?;
+        if let Some(obj) = self.heap.get_mut(id) {
+            obj.view = ViewKind::ViewGroup;
+            obj.attached = true;
+        }
+        // Pre-populate android.R.id.content (0x01020002) inside the decor view so
+        // AppCompatDelegateImpl.createSubDecor() finds a valid FrameLayout container.
+        let content_id = self.alloc("Landroid/widget/FrameLayout;")?;
+        if let Some(cobj) = self.heap.get_mut(content_id) {
+            cobj.view = ViewKind::ViewGroup;
+            cobj.attached = true;
+            cobj.fields.insert(
+                ("Landroid/view/View;".to_owned(), "id".into()),
+                Value::Int(0x0102_0002),
+            );
+            cobj.fields.insert(
+                ("Landroid/view/View;".to_owned(), "parent".into()),
+                Value::Obj(id),
+            );
+        }
+        self.view_children.insert(id, vec![content_id]);
+        self.id_map.entry(0x0102_0002).or_insert(content_id);
+        self.decor_view_obj = Some(id);
+        Ok(id)
+    }
+
+    fn ensure_layout_inflater(&mut self) -> Result<usize, ProbeError> {
+        if let Some(id) = self.layout_inflater_obj {
+            return Ok(id);
+        }
+        let id = self.alloc("Landroid/view/LayoutInflater;")?;
+        self.layout_inflater_obj = Some(id);
+        Ok(id)
     }
 
     fn superclass_of(&self, class: &str) -> Option<&'a str> {
@@ -1677,6 +1991,7 @@ impl<'a> Vm<'a> {
             "Ljava/lang/String;"
             | "Ljava/lang/Class;"
             | "Ljava/lang/Throwable;"
+            | "Ljava/lang/Character;"
             | "Ljava/lang/Integer;"
             | "Ljava/lang/Long;"
             | "Ljava/lang/Boolean;"
@@ -1684,15 +1999,32 @@ impl<'a> Vm<'a> {
             | "Ljava/lang/StringBuilder;"
             | "Landroid/content/Context;"
             | "Landroid/view/View;" => Some("Ljava/lang/Object;"),
+            "Ljava/lang/Float;" | "Ljava/lang/Double;" | "Ljava/lang/Byte;"
+            | "Ljava/lang/Short;" => Some("Ljava/lang/Number;"),
+            "Ljava/util/concurrent/ScheduledThreadPoolExecutor;" => {
+                Some("Ljava/util/concurrent/ThreadPoolExecutor;")
+            }
+            "Ljava/util/concurrent/ThreadPoolExecutor;" => {
+                Some("Ljava/util/concurrent/AbstractExecutorService;")
+            }
+            "Ljava/util/concurrent/AbstractExecutorService;" => Some("Ljava/lang/Object;"),
             "Ljava/lang/Exception;" | "Ljava/lang/Error;" => Some("Ljava/lang/Throwable;"),
             "Ljava/lang/LinkageError;" => Some("Ljava/lang/Error;"),
-            "Ljava/lang/IncompatibleClassChangeError;" => Some("Ljava/lang/LinkageError;"),
+            "Ljava/lang/UnsatisfiedLinkError;" | "Ljava/lang/IncompatibleClassChangeError;" => {
+                Some("Ljava/lang/LinkageError;")
+            }
             "Ljava/lang/NoSuchFieldError;" | "Ljava/lang/NoSuchMethodError;" => {
                 Some("Ljava/lang/IncompatibleClassChangeError;")
             }
-            "Ljava/lang/ClassNotFoundException;" | "Ljava/lang/InstantiationException;" => {
-                Some("Ljava/lang/Exception;")
+            "Ljava/lang/ClassNotFoundException;"
+            | "Ljava/lang/InstantiationException;"
+            | "Ljava/lang/NoSuchMethodException;"
+            | "Ljava/lang/NoSuchFieldException;"
+            | "Ljava/lang/IllegalAccessException;"
+            | "Ljava/lang/reflect/InvocationTargetException;" => {
+                Some("Ljava/lang/ReflectiveOperationException;")
             }
+            "Ljava/lang/ReflectiveOperationException;" => Some("Ljava/lang/Exception;"),
             "Ljava/lang/RuntimeException;"
             | "Ljava/io/IOException;"
             | "Landroid/util/AndroidException;" => Some("Ljava/lang/Exception;"),
@@ -1715,7 +2047,11 @@ impl<'a> Vm<'a> {
             "Ljava/util/concurrent/RejectedExecutionException;" => {
                 Some("Ljava/lang/RuntimeException;")
             }
-            "Ljava/util/NoSuchElementException;" => Some("Ljava/lang/RuntimeException;"),
+            "Ljava/util/NoSuchElementException;"
+            | "Landroid/content/res/Resources$NotFoundException;" => {
+                Some("Ljava/lang/RuntimeException;")
+            }
+            "Ljava/lang/AssertionError;" => Some("Ljava/lang/Error;"),
             "Ljava/io/FileNotFoundException;" => Some("Ljava/io/IOException;"),
             "Ljava/lang/NumberFormatException;" | "Ljava/util/regex/PatternSyntaxException;" => {
                 Some("Ljava/lang/IllegalArgumentException;")
@@ -1723,7 +2059,142 @@ impl<'a> Vm<'a> {
             "Ljava/lang/Thread;"
             | "Ljava/lang/ThreadLocal;"
             | "Ljava/util/AbstractCollection;"
+            | "Ljava/util/AbstractMap;"
+            | "Ljava/util/Random;"
+            | "Ljava/util/concurrent/FutureTask;"
+            | "Landroid/os/AsyncTask;"
+            | "Landroid/webkit/WebViewClient;"
+            | "Landroid/webkit/WebChromeClient;"
+            | "Landroid/animation/AnimatorListenerAdapter;"
+            | "Landroid/content/ContentProvider;"
+            | "Landroid/database/ContentObserver;"
+            | "Landroid/database/DataSetObserver;"
+            | "Landroid/database/Observable;"
+            | "Landroid/database/AbstractCursor;"
+            | "Landroid/database/sqlite/SQLiteOpenHelper;"
+            | "Landroid/database/sqlite/SQLiteClosable;"
+            | "Landroid/view/WindowInsetsAnimation$Callback;"
+            | "Landroid/app/AppComponentFactory;"
+            | "Landroid/widget/Toast$Callback;"
+            | "Landroid/view/ActionMode$Callback2;"
+            | "Landroid/view/ActionMode;"
+            | "Ljavax/net/ssl/SSLSocketFactory;"
+            | "Ljava/util/logging/Handler;"
             | "Ljava/lang/Enum;" => Some("Ljava/lang/Object;"),
+            "Ljavax/net/ssl/X509TrustManager;" => Some("Ljavax/net/ssl/TrustManager;"),
+            "Ljavax/net/ssl/SSLException;" => Some("Ljava/io/IOException;"),
+            "Ljavax/net/ssl/SSLPeerUnverifiedException;"
+            | "Ljavax/net/ssl/SSLHandshakeException;" => Some("Ljavax/net/ssl/SSLException;"),
+            "Ljava/security/GeneralSecurityException;" => Some("Ljava/lang/Exception;"),
+            "Ljava/security/KeyStoreException;"
+            | "Ljava/security/NoSuchAlgorithmException;"
+            | "Ljava/security/KeyManagementException;"
+            | "Ljava/security/cert/CertificateException;" => {
+                Some("Ljava/security/GeneralSecurityException;")
+            }
+            "Ljava/lang/NoClassDefFoundError;" => Some("Ljava/lang/LinkageError;"),
+            "Landroid/database/DataSetObservable;" => Some("Landroid/database/Observable;"),
+            "Landroid/database/MatrixCursor;" | "Landroid/database/sqlite/SQLiteCursor;" => {
+                Some("Landroid/database/AbstractCursor;")
+            }
+            "Landroid/database/sqlite/SQLiteDatabase;"
+            | "Landroid/database/sqlite/SQLiteProgram;" => {
+                Some("Landroid/database/sqlite/SQLiteClosable;")
+            }
+            "Landroid/database/sqlite/SQLiteStatement;"
+            | "Landroid/database/sqlite/SQLiteQuery;" => {
+                Some("Landroid/database/sqlite/SQLiteProgram;")
+            }
+            "Landroid/database/SQLException;"
+            | "Landroid/database/CursorIndexOutOfBoundsException;" => {
+                Some("Ljava/lang/RuntimeException;")
+            }
+            "Landroid/database/sqlite/SQLiteException;" => Some("Landroid/database/SQLException;"),
+            "Landroid/view/ViewGroup$MarginLayoutParams;" => {
+                Some("Landroid/view/ViewGroup$LayoutParams;")
+            }
+            "Landroid/widget/FrameLayout$LayoutParams;"
+            | "Landroid/widget/LinearLayout$LayoutParams;"
+            | "Landroid/widget/RelativeLayout$LayoutParams;" => {
+                Some("Landroid/view/ViewGroup$MarginLayoutParams;")
+            }
+            "Ljava/util/GregorianCalendar;" => Some("Ljava/util/Calendar;"),
+            "Ljava/text/SimpleDateFormat;" => Some("Ljava/text/DateFormat;"),
+            "Ljava/net/URISyntaxException;" => Some("Ljava/lang/Exception;"),
+            "Ljava/net/MalformedURLException;" => Some("Ljava/io/IOException;"),
+            "Ljava/text/ParseException;" => Some("Ljava/lang/Exception;"),
+            "Landroid/webkit/WebView;" => Some("Landroid/view/ViewGroup;"),
+            "Landroid/app/AlertDialog;" | "Landroid/app/ProgressDialog;" => {
+                Some("Landroid/app/Dialog;")
+            }
+            "Landroid/graphics/drawable/ColorDrawable;"
+            | "Landroid/graphics/drawable/GradientDrawable;"
+            | "Landroid/graphics/drawable/LayerDrawable;"
+            | "Landroid/graphics/drawable/AnimationDrawable;"
+            | "Landroid/graphics/drawable/BitmapDrawable;"
+            | "Landroid/graphics/drawable/StateListDrawable;"
+            | "Landroid/graphics/drawable/RippleDrawable;"
+            | "Landroid/graphics/drawable/InsetDrawable;"
+            | "Landroid/graphics/drawable/VectorDrawable;" => {
+                Some("Landroid/graphics/drawable/Drawable;")
+            }
+            "Landroid/text/TextPaint;" => Some("Landroid/graphics/Paint;"),
+            "Landroid/graphics/PorterDuffXfermode;" => Some("Landroid/graphics/Xfermode;"),
+            "Landroid/graphics/Xfermode;" => Some("Ljava/lang/Object;"),
+            "Landroid/view/animation/AnimationSet;"
+            | "Landroid/view/animation/AlphaAnimation;"
+            | "Landroid/view/animation/ScaleAnimation;"
+            | "Landroid/view/animation/TranslateAnimation;" => {
+                Some("Landroid/view/animation/Animation;")
+            }
+            "Landroid/graphics/Paint;"
+            | "Landroid/graphics/drawable/Drawable;"
+            | "Landroid/view/animation/Animation;"
+            | "Landroid/content/BroadcastReceiver;"
+            | "Landroid/view/autofill/AutofillManager$AutofillCallback;" => {
+                Some("Ljava/lang/Object;")
+            }
+            "Ljava/util/Hashtable;" => Some("Ljava/util/AbstractMap;"),
+            "Ljava/util/AbstractSet;"
+            | "Ljava/util/AbstractList;"
+            | "Ljava/util/AbstractQueue;" => Some("Ljava/util/AbstractCollection;"),
+            "Ljava/util/AbstractSequentialList;" => Some("Ljava/util/AbstractList;"),
+            "Ljava/util/ArrayList;" | "Ljava/util/concurrent/CopyOnWriteArrayList;" => {
+                Some("Ljava/util/AbstractList;")
+            }
+            "Ljava/util/HashSet;"
+            | "Ljava/util/LinkedHashSet;"
+            | "Ljava/util/TreeSet;"
+            | "Ljava/util/concurrent/CopyOnWriteArraySet;" => Some("Ljava/util/AbstractSet;"),
+            "Ljava/lang/VirtualMachineError;" | "Ljava/util/ServiceConfigurationError;" => {
+                Some("Ljava/lang/Error;")
+            }
+            "Ljava/lang/InterruptedException;" => Some("Ljava/lang/Exception;"),
+            "Ljava/net/UnknownHostException;" | "Ljava/nio/file/FileSystemException;" => {
+                Some("Ljava/io/IOException;")
+            }
+            "Ljava/nio/file/NoSuchFileException;" => Some("Ljava/nio/file/FileSystemException;"),
+            "Ljava/util/concurrent/ThreadLocalRandom;" => Some("Ljava/util/Random;"),
+            "Ljava/util/Vector;" => Some("Ljava/util/AbstractList;"),
+            "Ljava/lang/OutOfMemoryError;"
+            | "Ljava/lang/StackOverflowError;"
+            | "Ljava/lang/InternalError;" => Some("Ljava/lang/VirtualMachineError;"),
+            "Landroid/util/AndroidRuntimeException;" => Some("Ljava/lang/RuntimeException;"),
+            "Ljava/util/HashMap;"
+            | "Ljava/util/LinkedHashMap;"
+            | "Ljava/util/TreeMap;"
+            | "Ljava/util/IdentityHashMap;"
+            | "Ljava/util/WeakHashMap;"
+            | "Ljava/util/EnumMap;"
+            | "Ljava/util/concurrent/ConcurrentHashMap;" => Some("Ljava/util/AbstractMap;"),
+            "Landroid/os/HandlerThread;" => Some("Ljava/lang/Thread;"),
+            "Ljava/util/concurrent/CancellationException;" => {
+                Some("Ljava/lang/IllegalStateException;")
+            }
+            "Ljava/util/concurrent/ExecutionException;"
+            | "Ljava/util/concurrent/TimeoutException;"
+            | "Lorg/json/JSONException;" => Some("Ljava/lang/Exception;"),
+            "Ljava/security/SecureRandom;" => Some("Ljava/util/Random;"),
             "Ljava/lang/InheritableThreadLocal;" => Some("Ljava/lang/ThreadLocal;"),
             "Landroid/content/pm/PackageManager$NameNotFoundException;"
             | "Landroid/provider/Settings$SettingNotFoundException;" => {
@@ -1734,8 +2205,42 @@ impl<'a> Vm<'a> {
             "Landroid/app/Activity;" | "Landroid/app/Application;" | "Landroid/app/Service;" => {
                 Some("Landroid/view/ContextThemeWrapper;")
             }
-            "Landroid/view/ViewGroup;" | "Landroid/widget/TextView;" => Some("Landroid/view/View;"),
-            "Landroid/widget/Button;" => Some("Landroid/widget/TextView;"),
+            "Landroid/view/ViewGroup;"
+            | "Landroid/widget/TextView;"
+            | "Landroid/widget/ImageView;"
+            | "Landroid/widget/ProgressBar;"
+            | "Landroid/widget/Space;"
+            | "Landroid/view/ViewStub;"
+            | "Landroid/view/SurfaceView;"
+            | "Landroid/view/TextureView;" => Some("Landroid/view/View;"),
+            "Landroid/widget/FrameLayout;"
+            | "Landroid/widget/LinearLayout;"
+            | "Landroid/widget/RelativeLayout;"
+            | "Landroid/widget/AdapterView;" => Some("Landroid/view/ViewGroup;"),
+            "Landroid/widget/AbsListView;" | "Landroid/widget/AbsSpinner;" => {
+                Some("Landroid/widget/AdapterView;")
+            }
+            "Landroid/widget/ListView;" | "Landroid/widget/GridView;" => {
+                Some("Landroid/widget/AbsListView;")
+            }
+            "Landroid/widget/Spinner;" => Some("Landroid/widget/AbsSpinner;"),
+            "Landroid/widget/ScrollView;"
+            | "Landroid/widget/HorizontalScrollView;"
+            | "Landroid/widget/ViewFlipper;" => Some("Landroid/widget/FrameLayout;"),
+            "Landroid/widget/RadioGroup;" => Some("Landroid/widget/LinearLayout;"),
+            "Landroid/widget/Button;"
+            | "Landroid/widget/EditText;"
+            | "Landroid/widget/CompoundButton;"
+            | "Landroid/widget/CheckedTextView;" => Some("Landroid/widget/TextView;"),
+            "Landroid/widget/AutoCompleteTextView;" => Some("Landroid/widget/EditText;"),
+            "Landroid/widget/CheckBox;"
+            | "Landroid/widget/RadioButton;"
+            | "Landroid/widget/Switch;"
+            | "Landroid/widget/ToggleButton;" => Some("Landroid/widget/CompoundButton;"),
+            "Landroid/widget/ImageButton;" => Some("Landroid/widget/ImageView;"),
+            "Landroid/widget/SeekBar;" | "Landroid/widget/RatingBar;" => {
+                Some("Landroid/widget/ProgressBar;")
+            }
             _ => None,
         }
     }
@@ -1762,6 +2267,23 @@ impl<'a> Vm<'a> {
             },
         });
         Ok(id)
+    }
+
+    fn collect_collection_items(&self, val: Option<&Value>) -> Option<Vec<Value>> {
+        match val {
+            Some(Value::Obj(cid)) => {
+                if let Some(l) = self.lists.get(cid) {
+                    Some(l.clone())
+                } else if let Some(s) = self.sets.get(cid) {
+                    Some(s.clone())
+                } else if let Some(d) = self.deques.get(cid) {
+                    Some(d.iter().cloned().collect())
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            _ => None,
+        }
     }
 
     fn value_class_desc(&self, val: &Value) -> Option<String> {
@@ -1805,15 +2327,14 @@ impl<'a> Vm<'a> {
             sub,
             "Ljava/util/concurrent/LinkedBlockingQueue;"
                 | "Ljava/util/concurrent/ArrayBlockingQueue;"
-        )
-            && matches!(
-                target,
-                "Ljava/util/concurrent/BlockingQueue;"
-                    | "Ljava/util/Queue;"
-                    | "Ljava/util/Collection;"
-                    | "Ljava/lang/Iterable;"
-            )
-        {
+                | "Ljava/util/concurrent/SynchronousQueue;"
+        ) && matches!(
+            target,
+            "Ljava/util/concurrent/BlockingQueue;"
+                | "Ljava/util/Queue;"
+                | "Ljava/util/Collection;"
+                | "Ljava/lang/Iterable;"
+        ) {
             return true;
         }
         if sub == "Ljava/util/concurrent/LinkedBlockingDeque;"
@@ -1859,11 +2380,40 @@ impl<'a> Vm<'a> {
                 for iface in &meta.interfaces {
                     queue.push(iface.clone());
                 }
-            } else if let Some(sup) = Self::framework_superclass(&cur) {
-                queue.push(sup.to_owned());
+            } else {
+                if let Some(sup) = Self::framework_superclass(&cur) {
+                    queue.push(sup.to_owned());
+                }
+                for iface in Self::framework_interfaces(&cur) {
+                    queue.push((*iface).to_owned());
+                }
             }
         }
         false
+    }
+
+    fn framework_interfaces(class: &str) -> &'static [&'static str] {
+        match class {
+            "Landroid/view/ViewGroup;" => {
+                &["Landroid/view/ViewParent;", "Landroid/view/ViewManager;"]
+            }
+            "Ljava/lang/String;" | "Ljava/lang/StringBuilder;" => &["Ljava/lang/CharSequence;"],
+            "Ljava/util/AbstractList;" => &["Ljava/util/List;"],
+            "Ljava/util/AbstractSet;" => &["Ljava/util/Set;"],
+            "Ljava/util/AbstractQueue;" => &["Ljava/util/Queue;"],
+            "Ljava/util/AbstractCollection;"
+            | "Ljava/util/List;"
+            | "Ljava/util/Set;"
+            | "Ljava/util/Queue;" => &["Ljava/util/Collection;"],
+            "Ljava/util/Collection;" => &["Ljava/lang/Iterable;"],
+            "Ljava/util/AbstractMap;" => &["Ljava/util/Map;"],
+            "Landroid/database/AbstractCursor;" => &[
+                "Landroid/database/Cursor;",
+                "Ljava/io/Closeable;",
+                "Ljava/lang/AutoCloseable;",
+            ],
+            _ => &[],
+        }
     }
 
     fn alloc_exception(&mut self, class: &str, msg: &str) -> Result<Value, ProbeError> {
@@ -2312,6 +2862,244 @@ impl<'a> Vm<'a> {
         Ok(CallOutcome::Returned(Some(Value::Arr(dst_id))))
     }
 
+    fn format_java_string(&self, fmt_str: &str, fargs: &[Value]) -> Result<String, ProbeError> {
+        let mut out = String::new();
+        let bytes = fmt_str.as_bytes();
+        let mut i = 0usize;
+        let mut seq_idx = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                let ch = fmt_str[i..].chars().next().unwrap();
+                if out.len() + ch.len_utf8() > MAX_STRING_BYTES {
+                    return err("formatted string exceeds byte limit");
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            if i >= bytes.len() {
+                out.push('%');
+                break;
+            }
+            if bytes[i] == b'%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'n' {
+                out.push('\n');
+                i += 1;
+                continue;
+            }
+            let mut arg_pos = None;
+            let save = i;
+            let mut num = 0usize;
+            let mut saw_digit = false;
+            while i < bytes.len()
+                && ((bytes[i].is_ascii_digit() && bytes[i] != b'0')
+                    || (saw_digit && bytes[i].is_ascii_digit()))
+            {
+                saw_digit = true;
+                num = num
+                    .saturating_mul(10)
+                    .saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+            }
+            if saw_digit && i < bytes.len() && bytes[i] == b'$' {
+                arg_pos = num.checked_sub(1);
+                i += 1;
+            } else {
+                i = save;
+            }
+            let mut left_align = false;
+            let mut zero_pad = false;
+            let mut plus_sign = false;
+            while i < bytes.len()
+                && matches!(bytes[i], b'-' | b'+' | b'0' | b' ' | b',' | b'#' | b'(')
+            {
+                match bytes[i] {
+                    b'-' => left_align = true,
+                    b'0' => zero_pad = true,
+                    b'+' => plus_sign = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut width = 0usize;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((bytes[i] - b'0') as usize)
+                    .min(MAX_STRING_BYTES);
+                i += 1;
+            }
+            let mut prec: Option<usize> = None;
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let mut p = 0usize;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add((bytes[i] - b'0') as usize)
+                        .min(MAX_STRING_BYTES);
+                    i += 1;
+                }
+                prec = Some(p);
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let conv = fmt_str[i..].chars().next().unwrap();
+            i += conv.len_utf8();
+            let idx = arg_pos.unwrap_or_else(|| {
+                let cur = seq_idx;
+                seq_idx += 1;
+                cur
+            });
+            let val = fargs.get(idx).unwrap_or(&Value::Null);
+            let unbox_i64 = |v: &Value| -> i64 {
+                match v {
+                    Value::Int(n) => i64::from(*n),
+                    Value::Wide(w) => *w as i64,
+                    Value::Obj(oid) => self
+                        .heap
+                        .get(*oid)
+                        .and_then(|o| {
+                            o.fields
+                                .iter()
+                                .find(|((_, fname), _)| fname == "value")
+                                .map(|(_, fv)| match fv {
+                                    Value::Wide(w) => *w as i64,
+                                    other => i64::from(other.as_i32()),
+                                })
+                        })
+                        .unwrap_or(0),
+                    _ => 0,
+                }
+            };
+            let unbox_f64 = |v: &Value| -> f64 {
+                match v {
+                    Value::Wide(w) => f64::from_bits(*w),
+                    Value::Int(n) => f64::from(f32::from_bits(*n as u32)),
+                    Value::Obj(oid) => self
+                        .heap
+                        .get(*oid)
+                        .and_then(|o| {
+                            if o.class == "Ljava/lang/Float;" {
+                                o.fields
+                                    .get(&("Ljava/lang/Float;".into(), "value".into()))
+                                    .map(|fv| f64::from(f32::from_bits(fv.as_i32() as u32)))
+                            } else {
+                                o.fields
+                                    .get(&("Ljava/lang/Double;".into(), "value".into()))
+                                    .and_then(|fv| match fv {
+                                        Value::Wide(w) => Some(f64::from_bits(*w)),
+                                        _ => None,
+                                    })
+                            }
+                        })
+                        .unwrap_or(0.0),
+                    _ => 0.0,
+                }
+            };
+            let mut piece = match conv {
+                's' | 'S' => {
+                    let mut s = if val.is_null_ref() {
+                        "null".to_owned()
+                    } else {
+                        self.value_to_java_string(val)
+                    };
+                    if let Some(p) = prec {
+                        s = s.chars().take(p).collect();
+                    }
+                    if conv == 'S' { s.to_uppercase() } else { s }
+                }
+                'd' => {
+                    let n = unbox_i64(val);
+                    if plus_sign && n >= 0 {
+                        format!("+{n}")
+                    } else {
+                        n.to_string()
+                    }
+                }
+                'x' | 'X' => {
+                    let n = unbox_i64(val) as u64;
+                    if conv == 'X' {
+                        format!("{n:X}")
+                    } else {
+                        format!("{n:x}")
+                    }
+                }
+                'o' => format!("{:o}", unbox_i64(val) as u64),
+                'b' | 'B' => {
+                    let bval = match val {
+                        Value::Null => false,
+                        Value::Obj(oid) => self
+                            .heap
+                            .get(*oid)
+                            .and_then(|o| {
+                                (o.class == "Ljava/lang/Boolean;")
+                                    .then(|| {
+                                        o.fields
+                                            .get(&("Ljava/lang/Boolean;".into(), "value".into()))
+                                    })
+                                    .flatten()
+                            })
+                            .map_or(true, |fv| fv.as_i32() != 0),
+                        Value::Int(n) => *n != 0,
+                        _ => true,
+                    };
+                    let s = if bval { "true" } else { "false" };
+                    if conv == 'B' {
+                        s.to_uppercase()
+                    } else {
+                        s.to_owned()
+                    }
+                }
+                'c' | 'C' => {
+                    let cp = (unbox_i64(val) as u32) & 0x10_FFFF;
+                    let ch = char::from_u32(cp).unwrap_or('?');
+                    if conv == 'C' {
+                        ch.to_uppercase().collect()
+                    } else {
+                        ch.to_string()
+                    }
+                }
+                'f' | 'e' | 'E' | 'g' | 'G' => {
+                    let f = unbox_f64(val);
+                    let p = prec.unwrap_or(6).min(32);
+                    format!("{f:.p$}")
+                }
+                _ => self.value_to_java_string(val),
+            };
+            let char_len = piece.chars().count();
+            if width > char_len {
+                let pad_count = width - char_len;
+                let pad_ch =
+                    if zero_pad && !left_align && matches!(conv, 'd' | 'x' | 'X' | 'o' | 'f') {
+                        '0'
+                    } else {
+                        ' '
+                    };
+                let padding: String = std::iter::repeat_n(pad_ch, pad_count).collect();
+                if left_align {
+                    piece.push_str(&padding);
+                } else if pad_ch == '0' && piece.starts_with(['-', '+']) {
+                    let sign = piece.remove(0);
+                    piece = format!("{sign}{padding}{piece}");
+                } else {
+                    piece = format!("{padding}{piece}");
+                }
+            }
+            if out.len().saturating_add(piece.len()) > MAX_STRING_BYTES {
+                return err("formatted string exceeds byte limit");
+            }
+            out.push_str(&piece);
+        }
+        Ok(out)
+    }
+
     fn handle_system_arraycopy(
         &mut self,
         caller_class: &str,
@@ -2600,6 +3388,36 @@ impl<'a> Vm<'a> {
             let id = self.ensure_main_thread()?;
             return Ok(CallOutcome::Returned(Some(Value::Obj(id))));
         }
+        if name == "getDefaultUncaughtExceptionHandler"
+            && proto == "()Ljava/lang/Thread$UncaughtExceptionHandler;"
+        {
+            let h = self
+                .statics
+                .get(&(cls, "defaultUncaughtHandler".into()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Ok(CallOutcome::Returned(Some(h)));
+        }
+        if name == "setDefaultUncaughtExceptionHandler"
+            && proto == "(Ljava/lang/Thread$UncaughtExceptionHandler;)V"
+        {
+            let h = args.first().cloned().unwrap_or(Value::Null);
+            self.statics
+                .insert((cls, "defaultUncaughtHandler".into()), h);
+            return Ok(CallOutcome::Returned(None));
+        }
+        if name == "interrupted" && proto == "()Z" {
+            return Ok(CallOutcome::Returned(Some(Value::Int(0))));
+        }
+        if name == "dumpStack" && proto == "()V" {
+            return Ok(CallOutcome::Returned(None));
+        }
+        if name == "sleep" && matches!(proto, "(J)V" | "(JI)V") {
+            return Ok(CallOutcome::Returned(None));
+        }
+        if name == "yield" && proto == "()V" {
+            return Ok(CallOutcome::Returned(None));
+        }
         let Some(Value::Obj(id)) = args.first() else {
             let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "Thread null")?;
             return Ok(CallOutcome::Thrown(exc));
@@ -2685,7 +3503,19 @@ impl<'a> Vm<'a> {
                     .map_or(0, Value::as_i32);
                 Ok(CallOutcome::Returned(Some(Value::Int(i32::from(d != 0)))))
             }
-            ("isAlive", "()Z") => Ok(CallOutcome::Returned(Some(Value::Int(0)))),
+            ("isAlive", "()Z") | ("isInterrupted", "()Z") => {
+                Ok(CallOutcome::Returned(Some(Value::Int(0))))
+            }
+            ("interrupt", "()V")
+            | ("setPriority", "(I)V")
+            | ("setUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V") => {
+                Ok(CallOutcome::Returned(None))
+            }
+            ("getPriority", "()I") => Ok(CallOutcome::Returned(Some(Value::Int(5)))),
+            ("getId", "()J") => Ok(CallOutcome::Returned(Some(Value::Wide((*id as u64) + 1)))),
+            ("getUncaughtExceptionHandler", "()Ljava/lang/Thread$UncaughtExceptionHandler;") => {
+                Ok(CallOutcome::Returned(Some(Value::Null)))
+            }
             ("getStackTrace", "()[Ljava/lang/StackTraceElement;") => {
                 let aid = self.alloc_array("[Ljava/lang/StackTraceElement;", 0)?;
                 Ok(CallOutcome::Returned(Some(Value::Arr(aid))))
@@ -2739,8 +3569,10 @@ impl<'a> Vm<'a> {
         let id = self.alloc(&cls)?;
         let pkg = self.package.clone();
         if let Some(obj) = self.heap.get_mut(id) {
-            obj.fields.insert((cls.clone(), "packageName".into()), Value::Str(pkg.clone()));
-            obj.fields.insert((cls.clone(), "processName".into()), Value::Str(pkg.clone()));
+            obj.fields
+                .insert((cls.clone(), "packageName".into()), Value::Str(pkg.clone()));
+            obj.fields
+                .insert((cls.clone(), "processName".into()), Value::Str(pkg.clone()));
             obj.fields.insert(
                 (cls.clone(), "dataDir".into()),
                 Value::Str(format!("/data/user/0/{pkg}")),
@@ -2823,7 +3655,7 @@ impl<'a> Vm<'a> {
                 self.record_call(format!("hook Bundle.<init>(copy) -> obj#{id}"));
                 Ok(CallOutcome::Returned(None))
             }
-            ("putInt" | "putBoolean" | "putFloat", _) => {
+            ("putInt" | "putBoolean" | "putFloat" | "putChar" | "putShort" | "putByte", _) => {
                 let k = args.get(1).cloned().unwrap_or(Value::Null);
                 let v = Value::Int(args.get(2).map_or(0, Value::as_i32));
                 put_val(&mut self.maps, id, k, v)?;
@@ -2836,8 +3668,30 @@ impl<'a> Vm<'a> {
                 Ok(CallOutcome::Returned(None))
             }
             (
-                "putString" | "putCharSequence" | "putBundle" | "putStringArrayList"
-                | "putParcelable" | "putSerializable" | "putStringArray" | "putIntArray",
+                "putString"
+                | "putCharSequence"
+                | "putBundle"
+                | "putBinder"
+                | "putSize"
+                | "putSizeF"
+                | "putStringArrayList"
+                | "putIntegerArrayList"
+                | "putParcelableArrayList"
+                | "putCharSequenceArrayList"
+                | "putSparseParcelableArray"
+                | "putParcelable"
+                | "putParcelableArray"
+                | "putSerializable"
+                | "putStringArray"
+                | "putCharSequenceArray"
+                | "putIntArray"
+                | "putLongArray"
+                | "putFloatArray"
+                | "putDoubleArray"
+                | "putByteArray"
+                | "putCharArray"
+                | "putShortArray"
+                | "putBooleanArray",
                 _,
             ) => {
                 let k = args.get(1).cloned().unwrap_or(Value::Null);
@@ -2845,6 +3699,7 @@ impl<'a> Vm<'a> {
                 put_val(&mut self.maps, id, k, v)?;
                 Ok(CallOutcome::Returned(None))
             }
+            ("writeToParcel" | "readFromParcel", _) => Ok(CallOutcome::Returned(None)),
             ("putAll", "(Landroid/os/Bundle;)V" | "(Landroid/os/PersistableBundle;)V") => {
                 if let Some(Value::Obj(src)) = args.get(1)
                     && let Some(entries) = self.maps.get(src).cloned()
@@ -2885,8 +3740,31 @@ impl<'a> Vm<'a> {
                 Ok(CallOutcome::Returned(Some(val)))
             }
             (
-                "getString" | "getCharSequence" | "getBundle" | "getStringArrayList"
-                | "getParcelable" | "getSerializable" | "getStringArray" | "getIntArray" | "get",
+                "getString"
+                | "getCharSequence"
+                | "getBundle"
+                | "getBinder"
+                | "getSize"
+                | "getSizeF"
+                | "getStringArrayList"
+                | "getIntegerArrayList"
+                | "getParcelableArrayList"
+                | "getCharSequenceArrayList"
+                | "getSparseParcelableArray"
+                | "getParcelable"
+                | "getParcelableArray"
+                | "getSerializable"
+                | "getStringArray"
+                | "getIntArray"
+                | "getLongArray"
+                | "getFloatArray"
+                | "getDoubleArray"
+                | "getByteArray"
+                | "getCharArray"
+                | "getShortArray"
+                | "getBooleanArray"
+                | "getCharSequenceArray"
+                | "get",
                 _,
             ) => {
                 let k = args.get(1).unwrap_or(&Value::Null);
@@ -3078,6 +3956,1397 @@ impl<'a> Vm<'a> {
         }
     }
 
+    fn json_null_singleton(&self) -> Value {
+        self.statics
+            .get(&("Lorg/json/JSONObject;".to_owned(), "NULL".to_owned()))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn is_json_null(&self, v: &Value) -> bool {
+        match v {
+            Value::Null => true,
+            Value::Obj(id) => self
+                .heap
+                .get(*id)
+                .is_some_and(|o| o.class == "Lorg/json/JSONObject$Null;"),
+            _ => false,
+        }
+    }
+
+    fn box_json_primitive(
+        &mut self,
+        proto_arg: &str,
+        args: &[Value],
+        idx: usize,
+    ) -> Result<Value, ProbeError> {
+        match proto_arg {
+            "Z" => {
+                let b = args.get(idx).map_or(0, Value::as_i32) != 0;
+                Ok(Value::Obj(if b {
+                    self.boolean_true_obj
+                } else {
+                    self.boolean_false_obj
+                }))
+            }
+            "I" => {
+                let v = args.get(idx).map_or(0, Value::as_i32);
+                let id = self.alloc("Ljava/lang/Integer;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Integer;".to_owned(), "value".into()),
+                        Value::Int(v),
+                    );
+                }
+                Ok(Value::Obj(id))
+            }
+            "J" => {
+                let w = arg_wide(args, idx);
+                let id = self.alloc("Ljava/lang/Long;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Long;".to_owned(), "value".into()),
+                        Value::Wide(w),
+                    );
+                }
+                Ok(Value::Obj(id))
+            }
+            "D" => {
+                let w = arg_wide(args, idx);
+                let id = self.alloc("Ljava/lang/Double;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Double;".to_owned(), "value".into()),
+                        Value::Wide(w),
+                    );
+                }
+                Ok(Value::Obj(id))
+            }
+            _ => Ok(args.get(idx).cloned().unwrap_or(Value::Null)),
+        }
+    }
+
+    fn parse_json_text(
+        &mut self,
+        src: &str,
+        pos: &mut usize,
+        depth: usize,
+    ) -> Result<Result<Value, &'static str>, ProbeError> {
+        if depth > 32 {
+            return Ok(Err("JSON nesting depth exceeded"));
+        }
+        let bytes = src.as_bytes();
+        let skip_ws = |p: &mut usize| {
+            while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t' | b'\r' | b'\n') {
+                *p += 1;
+            }
+        };
+        let parse_str = |p: &mut usize| -> Result<String, &'static str> {
+            if *p >= bytes.len() || bytes[*p] != b'"' {
+                return Err("expected JSON string");
+            }
+            *p += 1;
+            let mut out = String::new();
+            while *p < bytes.len() {
+                let c = bytes[*p];
+                if c == b'"' {
+                    *p += 1;
+                    return Ok(out);
+                }
+                if c == b'\\' {
+                    *p += 1;
+                    if *p >= bytes.len() {
+                        return Err("unterminated escape");
+                    }
+                    match bytes[*p] {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if *p + 4 >= bytes.len() {
+                                return Err("short unicode escape");
+                            }
+                            let hex = &src[*p + 1..*p + 5];
+                            let Ok(cp) = u32::from_str_radix(hex, 16) else {
+                                return Err("invalid unicode escape");
+                            };
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            *p += 4;
+                        }
+                        other => out.push(other as char),
+                    }
+                    *p += 1;
+                } else {
+                    let Some(ch) = src[*p..].chars().next() else {
+                        return Err("invalid utf8");
+                    };
+                    out.push(ch);
+                    *p += ch.len_utf8();
+                }
+            }
+            Err("unterminated JSON string")
+        };
+        skip_ws(pos);
+        if *pos >= bytes.len() {
+            return Ok(Err("Unexpected end of JSON input"));
+        }
+        match bytes[*pos] {
+            b'{' => {
+                *pos += 1;
+                let oid = self.alloc("Lorg/json/JSONObject;")?;
+                let mut entries: Vec<(Value, Value)> = Vec::new();
+                skip_ws(pos);
+                if *pos < bytes.len() && bytes[*pos] == b'}' {
+                    *pos += 1;
+                    self.maps.insert(oid, entries);
+                    return Ok(Ok(Value::Obj(oid)));
+                }
+                loop {
+                    skip_ws(pos);
+                    let key = match parse_str(pos) {
+                        Ok(k) => k,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    skip_ws(pos);
+                    if *pos >= bytes.len() || bytes[*pos] != b':' {
+                        return Ok(Err("expected ':' in JSONObject"));
+                    }
+                    *pos += 1;
+                    let val = match self.parse_json_text(src, pos, depth + 1)? {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    if let Some(slot) = entries
+                        .iter_mut()
+                        .find(|(k, _)| matches!(k, Value::Str(ks) if ks == &key))
+                    {
+                        slot.1 = val;
+                    } else if entries.len() < MAX_COLLECTION_ITEMS {
+                        entries.push((Value::Str(key), val));
+                    }
+                    skip_ws(pos);
+                    if *pos >= bytes.len() {
+                        return Ok(Err("unterminated JSONObject"));
+                    }
+                    if bytes[*pos] == b'}' {
+                        *pos += 1;
+                        break;
+                    }
+                    if bytes[*pos] != b',' {
+                        return Ok(Err("expected ',' or '}' in JSONObject"));
+                    }
+                    *pos += 1;
+                }
+                self.maps.insert(oid, entries);
+                Ok(Ok(Value::Obj(oid)))
+            }
+            b'[' => {
+                *pos += 1;
+                let aid = self.alloc("Lorg/json/JSONArray;")?;
+                let mut items: Vec<Value> = Vec::new();
+                skip_ws(pos);
+                if *pos < bytes.len() && bytes[*pos] == b']' {
+                    *pos += 1;
+                    self.lists.insert(aid, items);
+                    return Ok(Ok(Value::Obj(aid)));
+                }
+                loop {
+                    let val = match self.parse_json_text(src, pos, depth + 1)? {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    if items.len() < MAX_COLLECTION_ITEMS {
+                        items.push(val);
+                    }
+                    skip_ws(pos);
+                    if *pos >= bytes.len() {
+                        return Ok(Err("unterminated JSONArray"));
+                    }
+                    if bytes[*pos] == b']' {
+                        *pos += 1;
+                        break;
+                    }
+                    if bytes[*pos] != b',' {
+                        return Ok(Err("expected ',' or ']' in JSONArray"));
+                    }
+                    *pos += 1;
+                }
+                self.lists.insert(aid, items);
+                Ok(Ok(Value::Obj(aid)))
+            }
+            b'"' => Ok(parse_str(pos).map(Value::Str)),
+            b't' if src[*pos..].starts_with("true") => {
+                *pos += 4;
+                Ok(Ok(Value::Obj(self.boolean_true_obj)))
+            }
+            b'f' if src[*pos..].starts_with("false") => {
+                *pos += 5;
+                Ok(Ok(Value::Obj(self.boolean_false_obj)))
+            }
+            b'n' if src[*pos..].starts_with("null") => {
+                *pos += 4;
+                Ok(Ok(self.json_null_singleton()))
+            }
+            c if c == b'-' || c.is_ascii_digit() => {
+                let start = *pos;
+                while *pos < bytes.len()
+                    && matches!(bytes[*pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    *pos += 1;
+                }
+                let tok = &src[start..*pos];
+                if !tok.contains(['.', 'e', 'E']) {
+                    if let Ok(i) = tok.parse::<i32>() {
+                        let id = self.alloc("Ljava/lang/Integer;")?;
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert(
+                                ("Ljava/lang/Integer;".to_owned(), "value".into()),
+                                Value::Int(i),
+                            );
+                        }
+                        return Ok(Ok(Value::Obj(id)));
+                    }
+                    if let Ok(l) = tok.parse::<i64>() {
+                        let id = self.alloc("Ljava/lang/Long;")?;
+                        if let Some(obj) = self.heap.get_mut(id) {
+                            obj.fields.insert(
+                                ("Ljava/lang/Long;".to_owned(), "value".into()),
+                                Value::Wide(l as u64),
+                            );
+                        }
+                        return Ok(Ok(Value::Obj(id)));
+                    }
+                }
+                if let Ok(d) = tok.parse::<f64>() {
+                    let id = self.alloc("Ljava/lang/Double;")?;
+                    if let Some(obj) = self.heap.get_mut(id) {
+                        obj.fields.insert(
+                            ("Ljava/lang/Double;".to_owned(), "value".into()),
+                            Value::Wide(d.to_bits()),
+                        );
+                    }
+                    return Ok(Ok(Value::Obj(id)));
+                }
+                Ok(Err("invalid JSON number"))
+            }
+            _ => Ok(Err("unexpected token in JSON")),
+        }
+    }
+
+    fn format_json_value(&self, v: &Value, depth: usize) -> String {
+        if depth > 16 || self.is_json_null(v) {
+            return "null".to_owned();
+        }
+        let escape_str = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        match v {
+            Value::Str(s) => escape_str(s),
+            Value::Obj(id) => {
+                let Some(obj) = self.heap.get(*id) else {
+                    return "null".to_owned();
+                };
+                match obj.class.as_str() {
+                    "Lorg/json/JSONObject;" => {
+                        let parts: Vec<String> = self
+                            .maps
+                            .get(id)
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(k, val)| {
+                                        let ks = self.value_to_java_string(k);
+                                        format!(
+                                            "{}:{}",
+                                            escape_str(&ks),
+                                            self.format_json_value(val, depth + 1)
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        format!("{{{}}}", parts.join(","))
+                    }
+                    "Lorg/json/JSONArray;" => {
+                        let parts: Vec<String> = self
+                            .lists
+                            .get(id)
+                            .map(|l| {
+                                l.iter()
+                                    .map(|x| self.format_json_value(x, depth + 1))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        format!("[{}]", parts.join(","))
+                    }
+                    "Ljava/lang/Boolean;" => {
+                        let b = obj
+                            .fields
+                            .get(&("Ljava/lang/Boolean;".to_owned(), "value".into()))
+                            .map_or(0, Value::as_i32)
+                            != 0;
+                        if b { "true" } else { "false" }.to_owned()
+                    }
+                    "Ljava/lang/Integer;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;" => obj
+                        .fields
+                        .iter()
+                        .find(|((_, k), _)| k == "value")
+                        .map_or_else(|| "0".to_owned(), |(_, x)| x.as_i32().to_string()),
+                    "Ljava/lang/Long;" => obj
+                        .fields
+                        .get(&("Ljava/lang/Long;".to_owned(), "value".into()))
+                        .map_or_else(
+                            || "0".to_owned(),
+                            |x| match x {
+                                Value::Wide(w) => (*w as i64).to_string(),
+                                other => other.as_i32().to_string(),
+                            },
+                        ),
+                    "Ljava/lang/Float;" => {
+                        let f = obj
+                            .fields
+                            .get(&("Ljava/lang/Float;".to_owned(), "value".into()))
+                            .map_or(0.0f32, |x| f32::from_bits(x.as_i32() as u32));
+                        if f.is_finite() {
+                            f.to_string()
+                        } else {
+                            "null".to_owned()
+                        }
+                    }
+                    "Ljava/lang/Double;" => {
+                        let d = obj
+                            .fields
+                            .get(&("Ljava/lang/Double;".to_owned(), "value".into()))
+                            .map_or(0.0f64, |x| match x {
+                                Value::Wide(w) => f64::from_bits(*w),
+                                other => f64::from(other.as_i32()),
+                            });
+                        if d.is_finite() {
+                            d.to_string()
+                        } else {
+                            "null".to_owned()
+                        }
+                    }
+                    _ => escape_str(&self.value_to_java_string(v)),
+                }
+            }
+            _ => escape_str(&self.value_to_java_string(v)),
+        }
+    }
+
+    fn json_val_to_bool(&self, v: &Value) -> Option<bool> {
+        match v {
+            Value::Obj(id) => {
+                let o = self.heap.get(*id)?;
+                if o.class == "Ljava/lang/Boolean;" {
+                    Some(
+                        o.fields
+                            .get(&("Ljava/lang/Boolean;".to_owned(), "value".into()))
+                            .map_or(0, Value::as_i32)
+                            != 0,
+                    )
+                } else {
+                    None
+                }
+            }
+            Value::Str(s) if s.eq_ignore_ascii_case("true") => Some(true),
+            Value::Str(s) if s.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        }
+    }
+
+    fn json_val_to_f64(&self, v: &Value) -> Option<f64> {
+        match v {
+            Value::Obj(id) => {
+                let o = self.heap.get(*id)?;
+                match o.class.as_str() {
+                    "Ljava/lang/Integer;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;" => o
+                        .fields
+                        .iter()
+                        .find(|((_, k), _)| k == "value")
+                        .map(|(_, x)| f64::from(x.as_i32())),
+                    "Ljava/lang/Long;" => o
+                        .fields
+                        .get(&("Ljava/lang/Long;".to_owned(), "value".into()))
+                        .map(|x| match x {
+                            Value::Wide(w) => (*w as i64) as f64,
+                            other => f64::from(other.as_i32()),
+                        }),
+                    "Ljava/lang/Float;" => o
+                        .fields
+                        .get(&("Ljava/lang/Float;".to_owned(), "value".into()))
+                        .map(|x| f64::from(f32::from_bits(x.as_i32() as u32))),
+                    "Ljava/lang/Double;" => o
+                        .fields
+                        .get(&("Ljava/lang/Double;".to_owned(), "value".into()))
+                        .map(|x| match x {
+                            Value::Wide(w) => f64::from_bits(*w),
+                            other => f64::from(other.as_i32()),
+                        }),
+                    _ => None,
+                }
+            }
+            Value::Str(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn json_val_to_i64(&self, v: &Value) -> Option<i64> {
+        if let Value::Obj(id) = v
+            && let Some(o) = self.heap.get(*id)
+        {
+            match o.class.as_str() {
+                "Ljava/lang/Integer;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;" => {
+                    return o
+                        .fields
+                        .iter()
+                        .find(|((_, k), _)| k == "value")
+                        .map(|(_, x)| i64::from(x.as_i32()));
+                }
+                "Ljava/lang/Long;" => {
+                    return o
+                        .fields
+                        .get(&("Ljava/lang/Long;".to_owned(), "value".into()))
+                        .map(|x| match x {
+                            Value::Wide(w) => *w as i64,
+                            other => i64::from(other.as_i32()),
+                        });
+                }
+                _ => {}
+            }
+        }
+        if let Value::Str(s) = v
+            && let Ok(l) = s.trim().parse::<i64>()
+        {
+            return Some(l);
+        }
+        self.json_val_to_f64(v).map(|d| d as i64)
+    }
+
+    fn handle_org_json_op(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> Result<Option<CallOutcome>, ProbeError> {
+        if class == "Lorg/json/JSONObject;"
+            && name == "wrap"
+            && proto == "(Ljava/lang/Object;)Ljava/lang/Object;"
+        {
+            let Some(val) = args.first() else {
+                return Ok(Some(CallOutcome::Returned(Some(
+                    self.json_null_singleton(),
+                ))));
+            };
+            if self.is_json_null(val) {
+                return Ok(Some(CallOutcome::Returned(Some(
+                    self.json_null_singleton(),
+                ))));
+            }
+            match val {
+                Value::Str(_) => return Ok(Some(CallOutcome::Returned(Some(val.clone())))),
+                Value::Arr(aid) => {
+                    let items = self.arrays[*aid].items.clone();
+                    let jid = self.alloc("Lorg/json/JSONArray;")?;
+                    self.lists.insert(jid, items);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(jid)))));
+                }
+                Value::Obj(oid) => {
+                    let cls = self
+                        .heap
+                        .get(*oid)
+                        .map_or("", |o| o.class.as_str())
+                        .to_owned();
+                    if matches!(
+                        cls.as_str(),
+                        "Lorg/json/JSONObject;"
+                            | "Lorg/json/JSONArray;"
+                            | "Ljava/lang/Boolean;"
+                            | "Ljava/lang/Integer;"
+                            | "Ljava/lang/Long;"
+                            | "Ljava/lang/Float;"
+                            | "Ljava/lang/Double;"
+                            | "Ljava/lang/Byte;"
+                            | "Ljava/lang/Short;"
+                    ) {
+                        return Ok(Some(CallOutcome::Returned(Some(val.clone()))));
+                    }
+                    if let Some(entries) = self.maps.get(oid).cloned() {
+                        let jid = self.alloc("Lorg/json/JSONObject;")?;
+                        self.maps.insert(jid, entries);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(jid)))));
+                    }
+                    if let Some(items) = self.collect_collection_items(Some(val))
+                        && (self.lists.contains_key(oid)
+                            || self.sets.contains_key(oid)
+                            || self.deques.contains_key(oid))
+                    {
+                        let jid = self.alloc("Lorg/json/JSONArray;")?;
+                        self.lists.insert(jid, items);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(jid)))));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                        self.value_to_java_string(val),
+                    )))));
+                }
+                _ => {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                        self.value_to_java_string(val),
+                    )))));
+                }
+            }
+        }
+
+        let Some(&Value::Obj(id)) = args.first() else {
+            let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "org.json null")?;
+            return Ok(Some(CallOutcome::Thrown(exc)));
+        };
+
+        if class == "Lorg/json/JSONTokener;" {
+            match (name, proto) {
+                ("<init>", "(Ljava/lang/String;)V") => {
+                    let s = match args.get(1) {
+                        Some(Value::Str(st)) => st.clone(),
+                        _ => String::new(),
+                    };
+                    if let Some(obj) = self.heap.get_mut(id) {
+                        obj.fields.insert(
+                            ("Lorg/json/JSONTokener;".to_owned(), "src".into()),
+                            Value::Str(s),
+                        );
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("nextValue", "()Ljava/lang/Object;") => {
+                    let src = self
+                        .heap
+                        .get(id)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Lorg/json/JSONTokener;".into(), "src".into()))
+                        })
+                        .and_then(|v| match v {
+                            Value::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let mut pos = 0usize;
+                    match self.parse_json_text(&src, &mut pos, 0)? {
+                        Ok(val) => return Ok(Some(CallOutcome::Returned(Some(val)))),
+                        Err(msg) => {
+                            let exc = self.alloc_exception("Lorg/json/JSONException;", msg)?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if class == "Lorg/json/JSONObject;" {
+            match (name, proto) {
+                ("<init>", "()V") => {
+                    self.maps.entry(id).or_default();
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("<init>", "(Ljava/util/Map;)V") => {
+                    let entries = match args.get(1) {
+                        Some(Value::Obj(mid)) => self
+                            .maps
+                            .get(mid)
+                            .map(|m| {
+                                m.iter()
+                                    .filter_map(|(k, v)| {
+                                        if k.is_null_ref() {
+                                            None
+                                        } else {
+                                            Some((
+                                                Value::Str(self.value_to_java_string(k)),
+                                                v.clone(),
+                                            ))
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    self.maps.insert(id, entries);
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("<init>", "(Ljava/lang/String;)V") => {
+                    let Some(Value::Str(src)) = args.get(1) else {
+                        let exc =
+                            self.alloc_exception("Lorg/json/JSONException;", "JSONObject(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let src_owned = src.clone();
+                    let mut pos = 0usize;
+                    match self.parse_json_text(&src_owned, &mut pos, 0)? {
+                        Ok(Value::Obj(parsed_id))
+                            if self
+                                .heap
+                                .get(parsed_id)
+                                .is_some_and(|o| o.class == "Lorg/json/JSONObject;") =>
+                        {
+                            let entries = self.maps.remove(&parsed_id).unwrap_or_default();
+                            self.maps.insert(id, entries);
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        Ok(_) => {
+                            let exc = self.alloc_exception(
+                                "Lorg/json/JSONException;",
+                                "Value cannot be converted to JSONObject",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        Err(msg) => {
+                            let exc = self.alloc_exception("Lorg/json/JSONException;", msg)?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                    }
+                }
+                ("length", "()I") => {
+                    let n = self.maps.get(&id).map_or(0, Vec::len);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(n as i32)))));
+                }
+                ("has", "(Ljava/lang/String;)Z") => {
+                    let has = match args.get(1) {
+                        Some(Value::Str(k)) => self.maps.get(&id).is_some_and(|m| {
+                            m.iter()
+                                .any(|(ek, _)| matches!(ek, Value::Str(s) if s == k))
+                        }),
+                        _ => false,
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        has,
+                    ))))));
+                }
+                ("isNull", "(Ljava/lang/String;)Z") => {
+                    let is_n = match args.get(1) {
+                        Some(Value::Str(k)) => self
+                            .maps
+                            .get(&id)
+                            .and_then(|m| {
+                                m.iter()
+                                    .find(|(ek, _)| matches!(ek, Value::Str(s) if s == k))
+                                    .map(|(_, v)| v)
+                            })
+                            .is_none_or(|v| self.is_json_null(v)),
+                        _ => true,
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        is_n,
+                    ))))));
+                }
+                ("keys", "()Ljava/util/Iterator;") => {
+                    let keys: Vec<Value> = self
+                        .maps
+                        .get(&id)
+                        .map(|m| m.iter().map(|(k, _)| k.clone()).collect())
+                        .unwrap_or_default();
+                    let lid = self.alloc("Ljava/util/ArrayList;")?;
+                    self.lists.insert(lid, keys);
+                    let iid = self.alloc("Ljava/util/Iterator;")?;
+                    self.iterators.insert(
+                        iid,
+                        IterState {
+                            kind: IterKind::List(lid),
+                            next_idx: 0,
+                            last_returned: None,
+                        },
+                    );
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+                }
+                (
+                    "put" | "putOpt",
+                    "(Ljava/lang/String;Ljava/lang/Object;)Lorg/json/JSONObject;"
+                    | "(Ljava/lang/String;Z)Lorg/json/JSONObject;"
+                    | "(Ljava/lang/String;I)Lorg/json/JSONObject;"
+                    | "(Ljava/lang/String;J)Lorg/json/JSONObject;"
+                    | "(Ljava/lang/String;D)Lorg/json/JSONObject;",
+                ) => {
+                    let Some(Value::Str(key)) = args.get(1).cloned() else {
+                        if name == "putOpt" {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                        }
+                        let exc = self.alloc_exception("Lorg/json/JSONException;", "Null key.")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let val_desc = proto
+                        .strip_prefix("(Ljava/lang/String;")
+                        .and_then(|s| s.split_once(')'))
+                        .map_or("Ljava/lang/Object;", |(p, _)| p);
+                    let boxed = self.box_json_primitive(val_desc, args, 2)?;
+                    if boxed.is_null_ref() {
+                        if name == "put" {
+                            if let Some(m) = self.maps.get_mut(&id) {
+                                m.retain(|(ek, _)| !matches!(ek, Value::Str(s) if s == &key));
+                            }
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                    }
+                    let entries = self.maps.entry(id).or_default();
+                    if let Some(slot) = entries
+                        .iter_mut()
+                        .find(|(ek, _)| matches!(ek, Value::Str(s) if s == &key))
+                    {
+                        slot.1 = boxed;
+                    } else if entries.len() < MAX_COLLECTION_ITEMS {
+                        entries.push((Value::Str(key), boxed));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
+                ("remove", "(Ljava/lang/String;)Ljava/lang/Object;") => {
+                    let removed = if let Some(Value::Str(k)) = args.get(1)
+                        && let Some(m) = self.maps.get_mut(&id)
+                        && let Some(pos) = m
+                            .iter()
+                            .position(|(ek, _)| matches!(ek, Value::Str(s) if s == k))
+                    {
+                        m.remove(pos).1
+                    } else {
+                        Value::Null
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(removed))));
+                }
+                ("toString", "()Ljava/lang/String;" | "(I)Ljava/lang/String;") => {
+                    let s = self.format_json_value(&Value::Obj(id), 0);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+                }
+                _ => {
+                    let found = match args.get(1) {
+                        Some(Value::Str(k)) => self.maps.get(&id).and_then(|m| {
+                            m.iter()
+                                .find(|(ek, _)| matches!(ek, Value::Str(s) if s == k))
+                                .map(|(_, v)| v.clone())
+                        }),
+                        _ => None,
+                    };
+                    match (name, proto) {
+                        ("opt", "(Ljava/lang/String;)Ljava/lang/Object;") => {
+                            return Ok(Some(CallOutcome::Returned(Some(
+                                found.unwrap_or(Value::Null),
+                            ))));
+                        }
+                        ("get", "(Ljava/lang/String;)Ljava/lang/Object;") => {
+                            if let Some(v) = found {
+                                return Ok(Some(CallOutcome::Returned(Some(v))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "No value")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        (
+                            "optString",
+                            "(Ljava/lang/String;)Ljava/lang/String;"
+                            | "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                        ) => {
+                            let fallback =
+                                if proto.ends_with(";Ljava/lang/String;)Ljava/lang/String;") {
+                                    args.get(2).cloned().unwrap_or(Value::Null)
+                                } else {
+                                    Value::Str(String::new())
+                                };
+                            let out = match found {
+                                Some(v) if !self.is_json_null(&v) => {
+                                    Value::Str(self.value_to_java_string(&v))
+                                }
+                                _ => fallback,
+                            };
+                            return Ok(Some(CallOutcome::Returned(Some(out))));
+                        }
+                        ("getString", "(Ljava/lang/String;)Ljava/lang/String;") => {
+                            if let Some(v) = found
+                                && !self.is_json_null(&v)
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                                    self.value_to_java_string(&v),
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "No string")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optBoolean", "(Ljava/lang/String;)Z" | "(Ljava/lang/String;Z)Z") => {
+                            let fb = if proto == "(Ljava/lang/String;Z)Z" {
+                                args.get(2).map_or(0, Value::as_i32) != 0
+                            } else {
+                                false
+                            };
+                            let b = found
+                                .as_ref()
+                                .and_then(|v| self.json_val_to_bool(v))
+                                .unwrap_or(fb);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(b))))));
+                        }
+                        ("getBoolean", "(Ljava/lang/String;)Z") => {
+                            if let Some(b) = found.as_ref().and_then(|v| self.json_val_to_bool(v)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                                    i32::from(b),
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not boolean")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optInt", "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I") => {
+                            let fb = args.get(2).map_or(0, Value::as_i32);
+                            let v = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_i64(x))
+                                .map_or(fb, |l| l as i32);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+                        }
+                        ("getInt", "(Ljava/lang/String;)I") => {
+                            if let Some(l) = found.as_ref().and_then(|x| self.json_val_to_i64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(l as i32)))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not int")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optLong", "(Ljava/lang/String;)J" | "(Ljava/lang/String;J)J") => {
+                            let fb = if proto == "(Ljava/lang/String;J)J" {
+                                arg_wide(args, 2) as i64
+                            } else {
+                                0
+                            };
+                            let l = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_i64(x))
+                                .unwrap_or(fb);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Wide(l as u64)))));
+                        }
+                        ("getLong", "(Ljava/lang/String;)J") => {
+                            if let Some(l) = found.as_ref().and_then(|x| self.json_val_to_i64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                                    l as u64,
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not long")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optDouble", "(Ljava/lang/String;)D" | "(Ljava/lang/String;D)D") => {
+                            let fb = if proto == "(Ljava/lang/String;D)D" {
+                                f64::from_bits(arg_wide(args, 2))
+                            } else {
+                                f64::NAN
+                            };
+                            let d = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_f64(x))
+                                .unwrap_or(fb);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Wide(d.to_bits())))));
+                        }
+                        ("getDouble", "(Ljava/lang/String;)D") => {
+                            if let Some(d) = found.as_ref().and_then(|x| self.json_val_to_f64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                                    d.to_bits(),
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not double")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        (
+                            "optJSONObject" | "getJSONObject",
+                            "(Ljava/lang/String;)Lorg/json/JSONObject;",
+                        ) => {
+                            if let Some(Value::Obj(oid)) = found
+                                && self
+                                    .heap
+                                    .get(oid)
+                                    .is_some_and(|o| o.class == "Lorg/json/JSONObject;")
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(oid)))));
+                            }
+                            if name == "optJSONObject" {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not JSONObject")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        (
+                            "optJSONArray" | "getJSONArray",
+                            "(Ljava/lang/String;)Lorg/json/JSONArray;",
+                        ) => {
+                            if let Some(Value::Obj(oid)) = found
+                                && self
+                                    .heap
+                                    .get(oid)
+                                    .is_some_and(|o| o.class == "Lorg/json/JSONArray;")
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(oid)))));
+                            }
+                            if name == "optJSONArray" {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not JSONArray")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+        }
+
+        if class == "Lorg/json/JSONArray;" {
+            match (name, proto) {
+                ("<init>", "()V") => {
+                    self.lists.entry(id).or_default();
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("<init>", "(Ljava/util/Collection;)V") => {
+                    let items = self
+                        .collect_collection_items(args.get(1))
+                        .unwrap_or_default();
+                    self.lists.insert(id, items);
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("<init>", "(Ljava/lang/Object;)V") => {
+                    let Some(&Value::Arr(aid)) = args.get(1) else {
+                        let exc = self.alloc_exception(
+                            "Lorg/json/JSONException;",
+                            "JSONArray initial value should be a primitive array",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let items = self.arrays[aid].items.clone();
+                    self.lists.insert(id, items);
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("<init>", "(Ljava/lang/String;)V") => {
+                    let Some(Value::Str(src)) = args.get(1) else {
+                        let exc =
+                            self.alloc_exception("Lorg/json/JSONException;", "JSONArray(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let src_owned = src.clone();
+                    let mut pos = 0usize;
+                    match self.parse_json_text(&src_owned, &mut pos, 0)? {
+                        Ok(Value::Obj(parsed_id))
+                            if self
+                                .heap
+                                .get(parsed_id)
+                                .is_some_and(|o| o.class == "Lorg/json/JSONArray;") =>
+                        {
+                            let items = self.lists.remove(&parsed_id).unwrap_or_default();
+                            self.lists.insert(id, items);
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        Ok(_) => {
+                            let exc = self.alloc_exception(
+                                "Lorg/json/JSONException;",
+                                "Value cannot be converted to JSONArray",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        Err(msg) => {
+                            let exc = self.alloc_exception("Lorg/json/JSONException;", msg)?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                    }
+                }
+                ("length", "()I") => {
+                    let n = self.lists.get(&id).map_or(0, Vec::len);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(n as i32)))));
+                }
+                ("remove", "(I)Ljava/lang/Object;") => {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    let out = if idx >= 0
+                        && let Some(l) = self.lists.get_mut(&id)
+                        && (idx as usize) < l.len()
+                    {
+                        l.remove(idx as usize)
+                    } else {
+                        Value::Null
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(out))));
+                }
+                (
+                    "put",
+                    "(Ljava/lang/Object;)Lorg/json/JSONArray;"
+                    | "(Z)Lorg/json/JSONArray;"
+                    | "(I)Lorg/json/JSONArray;"
+                    | "(J)Lorg/json/JSONArray;"
+                    | "(D)Lorg/json/JSONArray;",
+                ) => {
+                    let pdesc = proto
+                        .strip_prefix('(')
+                        .and_then(|s| s.split_once(')'))
+                        .map_or("Ljava/lang/Object;", |(p, _)| p);
+                    let boxed = self.box_json_primitive(pdesc, args, 1)?;
+                    let val = if boxed.is_null_ref() {
+                        self.json_null_singleton()
+                    } else {
+                        boxed
+                    };
+                    let list = self.lists.entry(id).or_default();
+                    if list.len() < MAX_COLLECTION_ITEMS {
+                        list.push(val);
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
+                (
+                    "put",
+                    "(ILjava/lang/Object;)Lorg/json/JSONArray;"
+                    | "(IZ)Lorg/json/JSONArray;"
+                    | "(II)Lorg/json/JSONArray;"
+                    | "(IJ)Lorg/json/JSONArray;"
+                    | "(ID)Lorg/json/JSONArray;",
+                ) => {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    if idx < 0 || (idx as usize) >= MAX_COLLECTION_ITEMS {
+                        let exc = self.alloc_exception("Lorg/json/JSONException;", "index < 0")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let pdesc = proto
+                        .strip_prefix("(I")
+                        .and_then(|s| s.split_once(')'))
+                        .map_or("Ljava/lang/Object;", |(p, _)| p);
+                    let boxed = self.box_json_primitive(pdesc, args, 2)?;
+                    let val = if boxed.is_null_ref() {
+                        self.json_null_singleton()
+                    } else {
+                        boxed
+                    };
+                    let null_sing = self.json_null_singleton();
+                    let list = self.lists.entry(id).or_default();
+                    let u = idx as usize;
+                    while list.len() <= u {
+                        list.push(null_sing.clone());
+                    }
+                    list[u] = val;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
+                ("toString", "()Ljava/lang/String;" | "(I)Ljava/lang/String;") => {
+                    let s = self.format_json_value(&Value::Obj(id), 0);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+                }
+                _ => {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    let found = if idx >= 0 {
+                        self.lists
+                            .get(&id)
+                            .and_then(|l| l.get(idx as usize).cloned())
+                    } else {
+                        None
+                    };
+                    match (name, proto) {
+                        ("opt", "(I)Ljava/lang/Object;") => {
+                            return Ok(Some(CallOutcome::Returned(Some(
+                                found.unwrap_or(Value::Null),
+                            ))));
+                        }
+                        ("get", "(I)Ljava/lang/Object;") => {
+                            if let Some(v) = found {
+                                return Ok(Some(CallOutcome::Returned(Some(v))));
+                            }
+                            let exc = self.alloc_exception(
+                                "Lorg/json/JSONException;",
+                                "Index out of range",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        (
+                            "optString",
+                            "(I)Ljava/lang/String;" | "(ILjava/lang/String;)Ljava/lang/String;",
+                        ) => {
+                            let fb = if proto == "(ILjava/lang/String;)Ljava/lang/String;" {
+                                args.get(2).cloned().unwrap_or(Value::Null)
+                            } else {
+                                Value::Str(String::new())
+                            };
+                            let out = match found {
+                                Some(v) if !self.is_json_null(&v) => {
+                                    Value::Str(self.value_to_java_string(&v))
+                                }
+                                _ => fb,
+                            };
+                            return Ok(Some(CallOutcome::Returned(Some(out))));
+                        }
+                        ("getString", "(I)Ljava/lang/String;") => {
+                            if let Some(v) = found
+                                && !self.is_json_null(&v)
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                                    self.value_to_java_string(&v),
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not string")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optInt", "(I)I" | "(II)I") => {
+                            let fb = args.get(2).map_or(0, Value::as_i32);
+                            let v = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_i64(x))
+                                .map_or(fb, |l| l as i32);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+                        }
+                        ("getInt", "(I)I") => {
+                            if let Some(l) = found.as_ref().and_then(|x| self.json_val_to_i64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Int(l as i32)))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not int")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optLong", "(I)J" | "(IJ)J") => {
+                            let fb = if proto == "(IJ)J" {
+                                arg_wide(args, 2) as i64
+                            } else {
+                                0
+                            };
+                            let l = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_i64(x))
+                                .unwrap_or(fb);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Wide(l as u64)))));
+                        }
+                        ("getLong", "(I)J") => {
+                            if let Some(l) = found.as_ref().and_then(|x| self.json_val_to_i64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                                    l as u64,
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not long")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optDouble", "(I)D" | "(ID)D") => {
+                            let fb = if proto == "(ID)D" {
+                                f64::from_bits(arg_wide(args, 2))
+                            } else {
+                                f64::NAN
+                            };
+                            let d = found
+                                .as_ref()
+                                .and_then(|x| self.json_val_to_f64(x))
+                                .unwrap_or(fb);
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Wide(d.to_bits())))));
+                        }
+                        ("getDouble", "(I)D") => {
+                            if let Some(d) = found.as_ref().and_then(|x| self.json_val_to_f64(x)) {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                                    d.to_bits(),
+                                )))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not double")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optJSONObject" | "getJSONObject", "(I)Lorg/json/JSONObject;") => {
+                            if let Some(Value::Obj(oid)) = found
+                                && self
+                                    .heap
+                                    .get(oid)
+                                    .is_some_and(|o| o.class == "Lorg/json/JSONObject;")
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(oid)))));
+                            }
+                            if name == "optJSONObject" {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not JSONObject")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        ("optJSONArray" | "getJSONArray", "(I)Lorg/json/JSONArray;") => {
+                            if let Some(Value::Obj(oid)) = found
+                                && self
+                                    .heap
+                                    .get(oid)
+                                    .is_some_and(|o| o.class == "Lorg/json/JSONArray;")
+                            {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(oid)))));
+                            }
+                            if name == "optJSONArray" {
+                                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                            }
+                            let exc =
+                                self.alloc_exception("Lorg/json/JSONException;", "Not JSONArray")?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn compare_object_values(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        cmp_opt: Option<&Value>,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        depth: usize,
+    ) -> Result<Result<std::cmp::Ordering, CallOutcome>, ProbeError> {
+        if let Some(cmp_val @ Value::Obj(cid)) = cmp_opt {
+            let ccls = self
+                .heap
+                .get(*cid)
+                .map_or("", |o| o.class.as_str())
+                .to_owned();
+            if ccls == "Ljava/lang/String$CaseInsensitiveComparator;" {
+                let sa = self.value_to_java_string(a).to_ascii_lowercase();
+                let sb = self.value_to_java_string(b).to_ascii_lowercase();
+                return Ok(Ok(sa.cmp(&sb)));
+            }
+            if ccls == "Ljava/util/Collections$ReverseComparator;" {
+                return Ok(self.compare_object_values(
+                    b,
+                    a,
+                    None,
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    depth,
+                )?);
+            }
+            let csig = MethodSig {
+                class: "Ljava/util/Comparator;".into(),
+                name: "compare".into(),
+                proto: "(Ljava/lang/Object;Ljava/lang/Object;)I".into(),
+            };
+            return match self.invoke(
+                caller_class,
+                caller_method,
+                caller_pc,
+                0x72,
+                &csig,
+                &[cmp_val.clone(), a.clone(), b.clone()],
+                depth + 1,
+            )? {
+                CallOutcome::Returned(Some(v)) => Ok(Ok(v.as_i32().cmp(&0))),
+                CallOutcome::Returned(None) => Ok(Ok(std::cmp::Ordering::Equal)),
+                other => Ok(Err(other)),
+            };
+        }
+        match (a, b) {
+            (Value::Str(sa), Value::Str(sb)) => Ok(Ok(sa.cmp(sb))),
+            (Value::Obj(ia), Value::Obj(ib)) => {
+                let ca = self
+                    .heap
+                    .get(*ia)
+                    .map_or("", |o| o.class.as_str())
+                    .to_owned();
+                if self
+                    .resolve_virtual(&ca, "compareTo", "(Ljava/lang/Object;)I")?
+                    .is_some()
+                {
+                    let csig = MethodSig {
+                        class: "Ljava/lang/Comparable;".into(),
+                        name: "compareTo".into(),
+                        proto: "(Ljava/lang/Object;)I".into(),
+                    };
+                    return match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &csig,
+                        &[a.clone(), b.clone()],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => Ok(Ok(v.as_i32().cmp(&0))),
+                        CallOutcome::Returned(None) => Ok(Ok(std::cmp::Ordering::Equal)),
+                        other => Ok(Err(other)),
+                    };
+                }
+                if self.is_assignable_to(&ca, "Ljava/lang/Enum;") {
+                    let oa = self
+                        .heap
+                        .get(*ia)
+                        .and_then(|o| o.fields.get(&("Ljava/lang/Enum;".into(), "ordinal".into())))
+                        .map_or(0, Value::as_i32);
+                    let ob = self
+                        .heap
+                        .get(*ib)
+                        .and_then(|o| o.fields.get(&("Ljava/lang/Enum;".into(), "ordinal".into())))
+                        .map_or(0, Value::as_i32);
+                    return Ok(Ok(oa.cmp(&ob)));
+                }
+                if let (Some(fa), Some(fb)) = (self.json_val_to_f64(a), self.json_val_to_f64(b)) {
+                    return Ok(Ok(fa.total_cmp(&fb)));
+                }
+                let sa = self.value_to_java_string(a);
+                let sb = self.value_to_java_string(b);
+                Ok(Ok(sa.cmp(&sb)))
+            }
+            _ => {
+                let sa = self.value_to_java_string(a);
+                let sb = self.value_to_java_string(b);
+                Ok(Ok(sa.cmp(&sb)))
+            }
+        }
+    }
+
+    fn sort_object_values(
+        &mut self,
+        items: &mut [Value],
+        cmp_opt: Option<&Value>,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        depth: usize,
+    ) -> Result<Option<CallOutcome>, ProbeError> {
+        let cmp_cloned = cmp_opt.filter(|v| !v.is_null_ref()).cloned();
+        for i in 1..items.len() {
+            let mut j = i;
+            while j > 0 {
+                let ord = match self.compare_object_values(
+                    &items[j - 1],
+                    &items[j],
+                    cmp_cloned.as_ref(),
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    depth,
+                )? {
+                    Ok(o) => o,
+                    Err(outcome) => return Ok(Some(outcome)),
+                };
+                if ord == std::cmp::Ordering::Greater {
+                    items.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn handle_file_op(
         &mut self,
         caller_class: &str,
@@ -3088,6 +5357,40 @@ impl<'a> Vm<'a> {
         args: &[Value],
     ) -> Result<CallOutcome, ProbeError> {
         let cls = "Ljava/io/File;".to_owned();
+        if let (
+            "createTempFile",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;"
+            | "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;",
+        ) = (name, proto)
+        {
+            let pref = args
+                .first()
+                .map_or_else(|| "tmp".into(), |v| self.value_to_java_string(v));
+            let suf = args
+                .get(1)
+                .map_or_else(|| ".tmp".into(), |v| self.value_to_java_string(v));
+            let base = args
+                .get(2)
+                .and_then(|v| match v {
+                    Value::Obj(did) => self.heap.get(*did),
+                    _ => None,
+                })
+                .and_then(|o| o.fields.get(&("Ljava/io/File;".into(), "path".into())))
+                .map_or_else(
+                    || format!("/data/user/0/{}/cache", self.package),
+                    |v| self.value_to_java_string(v),
+                );
+            let full = format!(
+                "{}/{}{}_{}{}",
+                base.trim_end_matches('/'),
+                pref,
+                self.steps,
+                self.heap.len(),
+                suf
+            );
+            let fid = self.alloc_sandboxed_file(&full)?;
+            return Ok(CallOutcome::Returned(Some(Value::Obj(fid))));
+        }
         let Some(Value::Obj(id)) = args.first() else {
             let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "File null")?;
             return Ok(CallOutcome::Thrown(exc));
@@ -3225,6 +5528,56 @@ impl<'a> Vm<'a> {
                 Ok(CallOutcome::Returned(Some(Value::Int(java_string_hash(
                     &p,
                 )))))
+            }
+            ("getCanonicalPath", "()Ljava/lang/String;") => {
+                let p = get_path(&self.heap, *id);
+                Ok(CallOutcome::Returned(Some(Value::Str(p))))
+            }
+            ("getCanonicalFile" | "getAbsoluteFile", "()Ljava/io/File;") => {
+                let p = get_path(&self.heap, *id);
+                let fid = self.alloc_sandboxed_file(&p)?;
+                Ok(CallOutcome::Returned(Some(Value::Obj(fid))))
+            }
+            ("toPath", "()Ljava/nio/file/Path;") => {
+                let p = get_path(&self.heap, *id);
+                let pid = self.alloc("Ljava/nio/file/Path;")?;
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields.insert(
+                        ("Ljava/nio/file/Path;".into(), "path".into()),
+                        Value::Str(p),
+                    );
+                }
+                Ok(CallOutcome::Returned(Some(Value::Obj(pid))))
+            }
+            (
+                "renameTo" | "setWritable" | "setReadable" | "setExecutable" | "setLastModified",
+                _,
+            ) => Ok(CallOutcome::Returned(Some(Value::Int(0)))),
+            ("deleteOnExit", "()V") => Ok(CallOutcome::Returned(None)),
+            ("lastModified" | "getTotalSpace" | "getUsableSpace" | "getFreeSpace", "()J") => {
+                let v = if name == "lastModified" {
+                    0
+                } else {
+                    1024 * 1024 * 1024
+                };
+                Ok(CallOutcome::Returned(Some(Value::Wide(v))))
+            }
+            ("listFiles", _) => {
+                let aid = self.alloc_array("[Ljava/io/File;", 0)?;
+                Ok(CallOutcome::Returned(Some(Value::Arr(aid))))
+            }
+            ("compareTo", "(Ljava/io/File;)I") => {
+                let p1 = get_path(&self.heap, *id);
+                let p2 = match args.get(1) {
+                    Some(Value::Obj(oid)) => get_path(&self.heap, *oid),
+                    _ => String::new(),
+                };
+                let cmp = match p1.cmp(&p2) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                Ok(CallOutcome::Returned(Some(Value::Int(cmp))))
             }
             _ => {
                 self.stop_at(
@@ -3491,7 +5844,9 @@ impl<'a> Vm<'a> {
         // Constructors for ArrayList / CopyOnWriteArrayList / HashMap / LinkedHashMap / ConcurrentHashMap / HashSet / LinkedHashSet / CopyOnWriteArraySet
         if name == "<init>" {
             match class {
-                "Ljava/util/ArrayList;" | "Ljava/util/concurrent/CopyOnWriteArrayList;" => {
+                "Ljava/util/ArrayList;"
+                | "Ljava/util/Vector;"
+                | "Ljava/util/concurrent/CopyOnWriteArrayList;" => {
                     let mut items = Vec::new();
                     if proto == "(Ljava/util/Collection;)V"
                         && let Some(Value::Obj(src)) = args.get(1)
@@ -3510,12 +5865,15 @@ impl<'a> Vm<'a> {
                 }
                 "Ljava/util/HashMap;"
                 | "Ljava/util/LinkedHashMap;"
+                | "Ljava/util/TreeMap;"
+                | "Ljava/util/IdentityHashMap;"
                 | "Ljava/util/WeakHashMap;"
                 | "Ljava/util/EnumMap;"
+                | "Ljava/util/Hashtable;"
                 | "Ljava/util/concurrent/ConcurrentHashMap;"
                 | "Landroid/util/ArrayMap;" => {
                     let mut entries = Vec::new();
-                    if proto == "(Ljava/util/Map;)V"
+                    if matches!(proto, "(Ljava/util/Map;)V" | "(Ljava/util/SortedMap;)V")
                         && let Some(Value::Obj(src)) = args.get(1)
                         && let Some(m) = self.maps.get(src)
                     {
@@ -3527,6 +5885,7 @@ impl<'a> Vm<'a> {
                 }
                 "Ljava/util/HashSet;"
                 | "Ljava/util/LinkedHashSet;"
+                | "Ljava/util/TreeSet;"
                 | "Ljava/util/concurrent/CopyOnWriteArraySet;"
                 | "Landroid/util/ArraySet;" => {
                     let mut items = Vec::new();
@@ -3555,17 +5914,21 @@ impl<'a> Vm<'a> {
                 }
                 "Ljava/util/concurrent/LinkedBlockingQueue;"
                 | "Ljava/util/concurrent/LinkedBlockingDeque;"
-                | "Ljava/util/concurrent/ArrayBlockingQueue;" => {
+                | "Ljava/util/concurrent/ArrayBlockingQueue;"
+                | "Ljava/util/concurrent/SynchronousQueue;" => {
                     let kind = if class == "Ljava/util/concurrent/LinkedBlockingDeque;" {
                         "LinkedBlockingDeque"
                     } else if class == "Ljava/util/concurrent/ArrayBlockingQueue;" {
                         "ArrayBlockingQueue"
+                    } else if class == "Ljava/util/concurrent/SynchronousQueue;" {
+                        "SynchronousQueue"
                     } else {
                         "LinkedBlockingQueue"
                     };
                     let mut cap = MAX_COLLECTION_ITEMS;
                     let mut items = VecDeque::new();
-                    if proto == "(I)V" || proto == "(IZ)V" || proto == "(IZLjava/util/Collection;)V" {
+                    if proto == "(I)V" || proto == "(IZ)V" || proto == "(IZLjava/util/Collection;)V"
+                    {
                         let req = args.get(1).map_or(0, Value::as_i32);
                         if req <= 0 {
                             let exc = self.alloc_exception(
@@ -3644,6 +6007,21 @@ impl<'a> Vm<'a> {
                     }
                     self.deques.insert(id, items);
                     self.record_call(format!("hook ArrayDeque.<init>() -> obj#{id}"));
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                "Ljava/util/concurrent/ScheduledThreadPoolExecutor;" => {
+                    let core = args.get(1).map_or(0, Value::as_i32);
+                    if core < 0 {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "ScheduledThreadPoolExecutor corePoolSize < 0",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    self.executors.insert(id, false);
+                    self.record_call(format!(
+                        "hook ScheduledThreadPoolExecutor.<init>(core={core}) -> obj#{id} [queued mode]"
+                    ));
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
                 "Ljava/util/concurrent/ThreadPoolExecutor;" => {
@@ -3745,6 +6123,101 @@ impl<'a> Vm<'a> {
                     if let Some(st) = self.iterators.get_mut(&id) {
                         st.last_returned = None;
                         st.next_idx = st.next_idx.saturating_sub(1);
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("hasPrevious", "()Z") => {
+                    let has = self.iterators[&id].next_idx > 0;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        has,
+                    ))))));
+                }
+                ("nextIndex", "()I") => {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                        self.iterators[&id].next_idx as i32,
+                    )))));
+                }
+                ("previousIndex", "()I") => {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                        self.iterators[&id].next_idx as i32 - 1,
+                    )))));
+                }
+                ("previous", "()Ljava/lang/Object;") => {
+                    let (kind, next_idx) = {
+                        let st = &self.iterators[&id];
+                        (st.kind, st.next_idx)
+                    };
+                    if next_idx == 0 {
+                        let exc = self.alloc_exception(
+                            "Ljava/util/NoSuchElementException;",
+                            "ListIterator at start",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let prev_idx = next_idx - 1;
+                    let val_opt = match kind {
+                        IterKind::List(c) => {
+                            self.lists.get(&c).and_then(|v| v.get(prev_idx)).cloned()
+                        }
+                        IterKind::Set(c) => {
+                            self.sets.get(&c).and_then(|v| v.get(prev_idx)).cloned()
+                        }
+                        IterKind::Deque(c) => {
+                            self.deques.get(&c).and_then(|v| v.get(prev_idx)).cloned()
+                        }
+                    };
+                    let Some(val) = val_opt else {
+                        let exc = self.alloc_exception(
+                            "Ljava/util/NoSuchElementException;",
+                            "ListIterator out of bounds",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    if let Some(st) = self.iterators.get_mut(&id) {
+                        st.next_idx = prev_idx;
+                        st.last_returned = Some(prev_idx);
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(val))));
+                }
+                ("set", "(Ljava/lang/Object;)V") => {
+                    let (kind, last) = {
+                        let st = &self.iterators[&id];
+                        (st.kind, st.last_returned)
+                    };
+                    let Some(ridx) = last else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalStateException;",
+                            "ListIterator.set before next/previous",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let v = args.get(1).cloned().unwrap_or(Value::Null);
+                    if let IterKind::List(c) = kind
+                        && let Some(list) = self.lists.get_mut(&c)
+                        && ridx < list.len()
+                    {
+                        list[ridx] = v;
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("add", "(Ljava/lang/Object;)V") => {
+                    let (kind, next_idx) = {
+                        let st = &self.iterators[&id];
+                        (st.kind, st.next_idx)
+                    };
+                    let v = args.get(1).cloned().unwrap_or(Value::Null);
+                    if let IterKind::List(c) = kind
+                        && let Some(list) = self.lists.get_mut(&c)
+                    {
+                        if list.len() >= MAX_COLLECTION_ITEMS {
+                            return err("ListIterator.add exceeds item limit");
+                        }
+                        let ins = next_idx.min(list.len());
+                        list.insert(ins, v);
+                        if let Some(st) = self.iterators.get_mut(&id) {
+                            st.next_idx = ins + 1;
+                            st.last_returned = None;
+                        }
                     }
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
@@ -3895,8 +6368,108 @@ impl<'a> Vm<'a> {
                         .map_or(-1, |i| i as i32);
                     return Ok(Some(CallOutcome::Returned(Some(Value::Int(pos)))));
                 }
+                ("lastIndexOf", "(Ljava/lang/Object;)I") => {
+                    let target = args.get(1).cloned().unwrap_or(Value::Null);
+                    let pos = self.lists[&id]
+                        .iter()
+                        .rposition(|x| x.same_ref(&target))
+                        .map_or(-1, |i| i as i32);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(pos)))));
+                }
+                ("addAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "List.addAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    if items.is_empty() {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                    }
+                    let list = self.lists.get_mut(&id).unwrap();
+                    if list.len().saturating_add(items.len()) > MAX_COLLECTION_ITEMS {
+                        return err("ArrayList exceeds item limit");
+                    }
+                    list.extend(items);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                }
+                ("addAll", "(ILjava/util/Collection;)Z") => {
+                    let idx = args.get(1).map_or(0, Value::as_i32);
+                    let len = self.lists[&id].len();
+                    if idx < 0 || (idx as usize) > len {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            &format!("index={idx} size={len}"),
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let Some(items) = self.collect_collection_items(args.get(2)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "List.addAll(index, null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    if items.is_empty() {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                    }
+                    let list = self.lists.get_mut(&id).unwrap();
+                    if list.len().saturating_add(items.len()) > MAX_COLLECTION_ITEMS {
+                        return err("ArrayList exceeds item limit");
+                    }
+                    list.splice(idx as usize..idx as usize, items);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                }
+                ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "List.removeAll/retainAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let keep_matching = name == "retainAll";
+                    let list = self.lists.get_mut(&id).unwrap();
+                    let before = list.len();
+                    list.retain(|x| items.iter().any(|y| y.same_ref(x)) == keep_matching);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        list.len() != before,
+                    ))))));
+                }
+                ("containsAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "List.containsAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let list = &self.lists[&id];
+                    let ok = items.iter().all(|y| list.iter().any(|x| x.same_ref(y)));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+                }
+                ("subList", "(II)Ljava/util/List;") => {
+                    let from = args.get(1).map_or(0, Value::as_i32);
+                    let to = args.get(2).map_or(0, Value::as_i32);
+                    let len = self.lists[&id].len();
+                    if from < 0 || to < from || (to as usize) > len {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            &format!("from={from} to={to} size={len}"),
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let slice = self.lists[&id][from as usize..to as usize].to_vec();
+                    let sid = self.alloc("Ljava/util/ArrayList;")?;
+                    self.lists.insert(sid, slice);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+                }
                 ("clear", "()V") => {
                     self.lists.get_mut(&id).unwrap().clear();
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("trimToSize", "()V") | ("ensureCapacity", "(I)V") => {
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
                 ("toArray", "()[Ljava/lang/Object;") => {
@@ -3905,13 +6478,57 @@ impl<'a> Vm<'a> {
                     self.arrays[aid].items = snap;
                     return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
                 }
-                ("iterator", "()Ljava/util/Iterator;") => {
-                    let iid = self.alloc("Ljava/util/Iterator;")?;
+                ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;") => {
+                    let Some(&Value::Arr(dst_id)) = args.get(1) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "List.toArray(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let snap = self.lists[&id].clone();
+                    let dst_desc = self.arrays[dst_id].desc.clone();
+                    if self.arrays[dst_id].items.len() >= snap.len() {
+                        for (i, v) in snap.iter().cloned().enumerate() {
+                            self.arrays[dst_id].items[i] = v;
+                        }
+                        if self.arrays[dst_id].items.len() > snap.len() {
+                            self.arrays[dst_id].items[snap.len()] = Value::Null;
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Arr(dst_id)))));
+                    }
+                    let aid = self.alloc_array(&dst_desc, snap.len())?;
+                    self.arrays[aid].items = snap;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                }
+                ("iterator", "()Ljava/util/Iterator;")
+                | ("listIterator", "()Ljava/util/ListIterator;")
+                | ("listIterator", "(I)Ljava/util/ListIterator;") => {
+                    let start = if proto == "(I)Ljava/util/ListIterator;" {
+                        let s = args.get(1).map_or(0, Value::as_i32);
+                        let len = self.lists[&id].len();
+                        if s < 0 || (s as usize) > len {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                &format!("index={s} size={len}"),
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        s as usize
+                    } else {
+                        0
+                    };
+                    let cls_desc = if name == "listIterator" {
+                        "Ljava/util/ListIterator;"
+                    } else {
+                        "Ljava/util/Iterator;"
+                    };
+                    let iid = self.alloc(cls_desc)?;
                     self.iterators.insert(
                         iid,
                         IterState {
                             kind: IterKind::List(id),
-                            next_idx: 0,
+                            next_idx: start,
                             last_returned: None,
                         },
                     );
@@ -3980,9 +6597,83 @@ impl<'a> Vm<'a> {
                     self.sets.get_mut(&id).unwrap().clear();
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
+                ("addAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "Set.addAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let set = self.sets.get_mut(&id).unwrap();
+                    let mut changed = false;
+                    for v in items {
+                        if !set.iter().any(|x| x.same_ref(&v)) {
+                            if set.len() >= MAX_COLLECTION_ITEMS {
+                                return err("HashSet exceeds item limit");
+                            }
+                            set.push(v);
+                            changed = true;
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        changed,
+                    ))))));
+                }
+                ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "Set.removeAll/retainAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let keep_matching = name == "retainAll";
+                    let set = self.sets.get_mut(&id).unwrap();
+                    let before = set.len();
+                    set.retain(|x| items.iter().any(|y| y.same_ref(x)) == keep_matching);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        set.len() != before,
+                    ))))));
+                }
+                ("containsAll", "(Ljava/util/Collection;)Z") => {
+                    let Some(items) = self.collect_collection_items(args.get(1)) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "Set.containsAll(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let set = &self.sets[&id];
+                    let ok = items.iter().all(|y| set.iter().any(|x| x.same_ref(y)));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+                }
                 ("toArray", "()[Ljava/lang/Object;") => {
                     let snap = self.sets[&id].clone();
                     let aid = self.alloc_array("[Ljava/lang/Object;", snap.len())?;
+                    self.arrays[aid].items = snap;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                }
+                ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;") => {
+                    let Some(&Value::Arr(dst_id)) = args.get(1) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "Set.toArray(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let snap = self.sets[&id].clone();
+                    let dst_desc = self.arrays[dst_id].desc.clone();
+                    if self.arrays[dst_id].items.len() >= snap.len() {
+                        for (i, v) in snap.iter().cloned().enumerate() {
+                            self.arrays[dst_id].items[i] = v;
+                        }
+                        if self.arrays[dst_id].items.len() > snap.len() {
+                            self.arrays[dst_id].items[snap.len()] = Value::Null;
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Arr(dst_id)))));
+                    }
+                    let aid = self.alloc_array(&dst_desc, snap.len())?;
                     self.arrays[aid].items = snap;
                     return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
                 }
@@ -4093,6 +6784,58 @@ impl<'a> Vm<'a> {
                     };
                     return Ok(Some(CallOutcome::Returned(Some(prev))));
                 }
+                ("remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z") => {
+                    let k = args.get(1).cloned().unwrap_or(Value::Null);
+                    let v = args.get(2).cloned().unwrap_or(Value::Null);
+                    let matched_pos = self.maps[&id].iter().position(|(ek, ev)| {
+                        self.values_equal(ek, &k, 0) && self.values_equal(ev, &v, 0)
+                    });
+                    if let Some(pos) = matched_pos {
+                        self.maps.get_mut(&id).unwrap().remove(pos);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                }
+                ("replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
+                    let k = args.get(1).cloned().unwrap_or(Value::Null);
+                    let v = args.get(2).cloned().unwrap_or(Value::Null);
+                    if let Some(pos) = self.maps[&id]
+                        .iter()
+                        .position(|(ek, _)| self.values_equal(ek, &k, 0))
+                    {
+                        let prev =
+                            std::mem::replace(&mut self.maps.get_mut(&id).unwrap()[pos].1, v);
+                        return Ok(Some(CallOutcome::Returned(Some(prev))));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                }
+                ("replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z") => {
+                    let k = args.get(1).cloned().unwrap_or(Value::Null);
+                    let old_v = args.get(2).cloned().unwrap_or(Value::Null);
+                    let new_v = args.get(3).cloned().unwrap_or(Value::Null);
+                    if let Some(pos) = self.maps[&id].iter().position(|(ek, ev)| {
+                        self.values_equal(ek, &k, 0) && self.values_equal(ev, &old_v, 0)
+                    }) {
+                        self.maps.get_mut(&id).unwrap()[pos].1 = new_v;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                }
+                ("keys", "()Ljava/util/Enumeration;") => {
+                    let keys: Vec<Value> = self.maps[&id].iter().map(|(k, _)| k.clone()).collect();
+                    let lid = self.alloc("Ljava/util/ArrayList;")?;
+                    self.lists.insert(lid, keys);
+                    let iid = self.alloc("Ljava/util/Enumeration;")?;
+                    self.iterators.insert(
+                        iid,
+                        IterState {
+                            kind: IterKind::List(lid),
+                            next_idx: 0,
+                            last_returned: None,
+                        },
+                    );
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+                }
                 ("size", "()I") => {
                     return Ok(Some(CallOutcome::Returned(Some(Value::Int(
                         self.maps[&id].len() as i32,
@@ -4126,11 +6869,75 @@ impl<'a> Vm<'a> {
                     }
                     return Ok(Some(CallOutcome::Returned(None)));
                 }
-                ("keySet", "()Ljava/util/Set;") => {
-                    let keys: Vec<Value> = self.maps[&id].iter().map(|(k, _)| k.clone()).collect();
-                    let sid = self.alloc("Ljava/util/HashSet;")?;
+                ("keySet", "()Ljava/util/Set;")
+                | ("navigableKeySet", "()Ljava/util/NavigableSet;")
+                | ("descendingKeySet", "()Ljava/util/NavigableSet;") => {
+                    let mut keys: Vec<Value> =
+                        self.maps[&id].iter().map(|(k, _)| k.clone()).collect();
+                    let is_tree = self
+                        .heap
+                        .get(id)
+                        .is_some_and(|o| o.class == "Ljava/util/TreeMap;");
+                    if is_tree || name != "keySet" {
+                        keys.sort_by(|a, b| {
+                            let key_ord = |v: &Value| -> (u8, i64, String) {
+                                match v {
+                                    Value::Int(n) => (0, i64::from(*n), String::new()),
+                                    Value::Wide(w) => (0, *w as i64, String::new()),
+                                    Value::Str(s) => (1, 0, s.clone()),
+                                    Value::Obj(oid) => {
+                                        if let Some(o) = self.heap.get(*oid) {
+                                            if o.class == "Ljava/lang/Integer;" {
+                                                let n = o
+                                                    .fields
+                                                    .get(&(
+                                                        "Ljava/lang/Integer;".into(),
+                                                        "value".into(),
+                                                    ))
+                                                    .map_or(0, Value::as_i32);
+                                                return (0, i64::from(n), String::new());
+                                            }
+                                            if o.class == "Ljava/lang/Long;" {
+                                                let n = match o.fields.get(&(
+                                                    "Ljava/lang/Long;".into(),
+                                                    "value".into(),
+                                                )) {
+                                                    Some(Value::Wide(w)) => *w as i64,
+                                                    Some(other) => i64::from(other.as_i32()),
+                                                    None => 0,
+                                                };
+                                                return (0, n, String::new());
+                                            }
+                                        }
+                                        (2, *oid as i64, String::new())
+                                    }
+                                    _ => (3, 0, String::new()),
+                                }
+                            };
+                            key_ord(a).cmp(&key_ord(b))
+                        });
+                        if name == "descendingKeySet" {
+                            keys.reverse();
+                        }
+                    }
+                    let sid = self.alloc("Ljava/util/TreeSet;")?;
                     self.sets.insert(sid, keys);
                     return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+                }
+                ("firstKey" | "lastKey", "()Ljava/lang/Object;") => {
+                    if self.maps[&id].is_empty() {
+                        let exc = self.alloc_exception(
+                            "Ljava/util/NoSuchElementException;",
+                            "TreeMap empty",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let v = if name == "firstKey" {
+                        self.maps[&id].first().unwrap().0.clone()
+                    } else {
+                        self.maps[&id].last().unwrap().0.clone()
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(v))));
                 }
                 ("values", "()Ljava/util/Collection;") => {
                     let vals: Vec<Value> = self.maps[&id].iter().map(|(_, v)| v.clone()).collect();
@@ -4517,23 +7324,106 @@ impl<'a> Vm<'a> {
         args: &[Value],
     ) -> Result<Option<CallOutcome>, ProbeError> {
         let cls = "Landroid/content/Intent;".to_owned();
+        match (name, proto) {
+            (
+                "createChooser",
+                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"
+                | "(Landroid/content/Intent;Ljava/lang/CharSequence;Landroid/content/IntentSender;)Landroid/content/Intent;",
+            ) => {
+                let iid = self.alloc("Landroid/content/Intent;")?;
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                if let Some(obj) = self.heap.get_mut(iid) {
+                    obj.fields.insert(
+                        (cls.clone(), "action".into()),
+                        Value::Str("android.intent.action.CHOOSER".into()),
+                    );
+                    obj.fields.insert((cls, "extras".into()), Value::Obj(bid));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            ("makeMainActivity", "(Landroid/content/ComponentName;)Landroid/content/Intent;") => {
+                let cn = args.first().cloned().unwrap_or(Value::Null);
+                let iid = self.alloc("Landroid/content/Intent;")?;
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                if let Some(obj) = self.heap.get_mut(iid) {
+                    obj.fields.insert(
+                        (cls.clone(), "action".into()),
+                        Value::Str("android.intent.action.MAIN".into()),
+                    );
+                    obj.fields.insert((cls.clone(), "component".into()), cn);
+                    obj.fields.insert((cls, "extras".into()), Value::Obj(bid));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            ("parseUri", "(Ljava/lang/String;I)Landroid/content/Intent;") | ("parseIntent", _) => {
+                let iid = self.alloc("Landroid/content/Intent;")?;
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                if let Some(obj) = self.heap.get_mut(iid) {
+                    obj.fields.insert((cls, "extras".into()), Value::Obj(bid));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            ("normalizeMimeType", "(Ljava/lang/String;)Ljava/lang/String;") => {
+                let out = match args.first() {
+                    Some(Value::Str(s)) => Value::Str(s.trim().to_ascii_lowercase()),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            _ => {}
+        }
         let Some(Value::Obj(id)) = args.first() else {
             let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "Intent on null")?;
             return Ok(Some(CallOutcome::Thrown(exc)));
         };
         let id = *id;
         match (name, proto) {
-            ("<init>", "()V") | ("<init>", "(Ljava/lang/String;)V") => {
+            ("<init>", "()V")
+            | ("<init>", "(Ljava/lang/String;)V")
+            | ("<init>", "(Ljava/lang/String;Landroid/net/Uri;)V")
+            | (
+                "<init>",
+                "(Ljava/lang/String;Landroid/net/Uri;Landroid/content/Context;Ljava/lang/Class;)V",
+            )
+            | ("<init>", "(Landroid/content/Context;Ljava/lang/Class;)V")
+            | ("<init>", "(Landroid/content/Intent;)V") => {
                 let bid = self.alloc("Landroid/os/Bundle;")?;
                 self.maps.insert(bid, Vec::new());
                 if let Some(obj) = self.heap.get_mut(id) {
-                    if proto == "(Ljava/lang/String;)V" {
+                    if proto.starts_with("(Ljava/lang/String;") {
                         let act = args.get(1).cloned().unwrap_or(Value::Null);
                         obj.fields.insert((cls.clone(), "action".into()), act);
+                        if proto == "(Ljava/lang/String;Landroid/net/Uri;)V" {
+                            let uri = args.get(2).cloned().unwrap_or(Value::Null);
+                            obj.fields.insert((cls.clone(), "data".into()), uri);
+                        }
                     }
                     obj.fields
                         .insert((cls.clone(), "flags".into()), Value::Int(0));
-                    obj.fields.insert((cls, "extras".into()), Value::Obj(bid));
+                    obj.fields
+                        .insert((cls.clone(), "extras".into()), Value::Obj(bid));
+                }
+                if proto == "(Landroid/content/Context;Ljava/lang/Class;)V" {
+                    let target_cls = match args.get(2) {
+                        Some(Value::Class(d)) => class_name_dotted(d),
+                        _ => String::new(),
+                    };
+                    let cn = self.alloc("Landroid/content/ComponentName;")?;
+                    if let Some(cobj) = self.heap.get_mut(cn) {
+                        let ccls = "Landroid/content/ComponentName;".to_owned();
+                        cobj.fields.insert(
+                            (ccls.clone(), "pkg".into()),
+                            Value::Str(self.package.clone()),
+                        );
+                        cobj.fields
+                            .insert((ccls, "cls".into()), Value::Str(target_cls));
+                    }
+                    if let Some(obj) = self.heap.get_mut(id) {
+                        obj.fields.insert((cls, "component".into()), Value::Obj(cn));
+                    }
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -4546,8 +7436,213 @@ impl<'a> Vm<'a> {
                     .unwrap_or(Value::Null);
                 return Ok(Some(CallOutcome::Returned(Some(v))));
             }
-            ("getData", "()Landroid/net/Uri;") | ("getCategories", "()Ljava/util/Set;") => {
+            ("getData", "()Landroid/net/Uri;") => {
+                let v = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "data".into())))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(v))));
+            }
+            ("setData", "(Landroid/net/Uri;)Landroid/content/Intent;") => {
+                let v = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "data".into()), v);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;") => {
+                let v = args.get(1).cloned().unwrap_or(Value::Null);
+                let t = args.get(2).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls.clone(), "data".into()), v);
+                    obj.fields.insert((cls, "type".into()), t);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("setType", "(Ljava/lang/String;)Landroid/content/Intent;") => {
+                let t = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "type".into()), t);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("getType", "()Ljava/lang/String;") => {
+                let t = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "type".into())))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(t))));
+            }
+            ("setAction", "(Ljava/lang/String;)Landroid/content/Intent;") => {
+                let a = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "action".into()), a);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("getComponent", "()Landroid/content/ComponentName;") => {
+                let c = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "component".into())))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(c))));
+            }
+            ("setComponent", "(Landroid/content/ComponentName;)Landroid/content/Intent;") => {
+                let c = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "component".into()), c);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "setClass",
+                "(Landroid/content/Context;Ljava/lang/Class;)Landroid/content/Intent;",
+            )
+            | (
+                "setClassName",
+                "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;"
+                | "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            ) => {
+                let pkg = match args.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => self.package.clone(),
+                };
+                let target_cls = match args.get(2) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Class(d)) => class_name_dotted(d),
+                    _ => String::new(),
+                };
+                let cn = self.alloc("Landroid/content/ComponentName;")?;
+                if let Some(cobj) = self.heap.get_mut(cn) {
+                    let ccls = "Landroid/content/ComponentName;".to_owned();
+                    cobj.fields
+                        .insert((ccls.clone(), "pkg".into()), Value::Str(pkg));
+                    cobj.fields
+                        .insert((ccls, "cls".into()), Value::Str(target_cls));
+                }
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "component".into()), Value::Obj(cn));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("getDataString", "()Ljava/lang/String;") => {
+                let ds = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "data".into())))
+                    .and_then(|v| match v {
+                        Value::Obj(uid) => self
+                            .heap
+                            .get(*uid)
+                            .and_then(|uo| {
+                                uo.fields.get(&("Landroid/net/Uri;".into(), "raw".into()))
+                            })
+                            .cloned(),
+                        _ => None,
+                    })
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(ds))));
+            }
+            ("toUri", "(I)Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "intent:#Intent;end".into(),
+                )))));
+            }
+            ("removeExtra", "(Ljava/lang/String;)V") => {
+                let key = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(Value::Obj(bid)) = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "extras".into())))
+                    .cloned()
+                    && let Some(m) = self.maps.get_mut(&bid)
+                {
+                    m.retain(|(ek, _)| !ek.same_ref(&key));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("getCategories", "()Ljava/util/Set;")
+            | (
+                "resolveActivity",
+                "(Landroid/content/pm/PackageManager;)Landroid/content/ComponentName;",
+            ) => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("hasCategory", "(Ljava/lang/String;)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("addCategory", "(Ljava/lang/String;)Landroid/content/Intent;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("getLongExtra", "(Ljava/lang/String;J)J") => {
+                let key = args.get(1).cloned().unwrap_or(Value::Null);
+                let def = arg_wide(args, 2);
+                let v = self
+                    .heap
+                    .get(id)
+                    .and_then(|o| o.fields.get(&(cls, "extras".into())))
+                    .and_then(|v| match v {
+                        Value::Obj(bid) => self.maps.get(bid),
+                        _ => None,
+                    })
+                    .and_then(|m| m.iter().find(|(k, _)| k.same_ref(&key)))
+                    .map_or(def, |(_, val)| match val {
+                        Value::Wide(w) => *w,
+                        other => other.as_i32() as u64,
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(v)))));
+            }
+            (
+                "putExtras",
+                "(Landroid/os/Bundle;)Landroid/content/Intent;"
+                | "(Landroid/content/Intent;)Landroid/content/Intent;",
+            ) => {
+                let src_entries = match args.get(1) {
+                    Some(Value::Obj(sid)) => {
+                        if let Some(m) = self.maps.get(sid) {
+                            m.clone()
+                        } else if let Some(Value::Obj(ebid)) = self
+                            .heap
+                            .get(*sid)
+                            .and_then(|o| o.fields.get(&(cls.clone(), "extras".into())))
+                        {
+                            self.maps.get(ebid).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                if !src_entries.is_empty() {
+                    let bid = self
+                        .heap
+                        .get(id)
+                        .and_then(|o| o.fields.get(&(cls.clone(), "extras".into())))
+                        .and_then(|v| match v {
+                            Value::Obj(b) => Some(*b),
+                            _ => None,
+                        });
+                    if let Some(bid) = bid
+                        && let Some(m) = self.maps.get_mut(&bid)
+                    {
+                        for (k, val) in src_entries {
+                            if let Some((_, existing)) =
+                                m.iter_mut().find(|(ek, _)| ek.same_ref(&k))
+                            {
+                                *existing = val;
+                            } else if m.len() < MAX_COLLECTION_ITEMS {
+                                m.push((k, val));
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             ("setPackage", "(Ljava/lang/String;)Landroid/content/Intent;") => {
                 let p = args.get(1).cloned().unwrap_or(Value::Null);
@@ -4661,7 +7756,24 @@ impl<'a> Vm<'a> {
                     .map_or(def, |(_, val)| val.as_i32() != 0);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
             }
-            ("getSerializableExtra", "(Ljava/lang/String;)Ljava/io/Serializable;") => {
+            (
+                "getSerializableExtra"
+                | "getParcelableExtra"
+                | "getBundleExtra"
+                | "getCharSequenceExtra"
+                | "getByteArrayExtra"
+                | "getIntArrayExtra"
+                | "getLongArrayExtra"
+                | "getFloatArrayExtra"
+                | "getDoubleArrayExtra"
+                | "getStringArrayExtra"
+                | "getParcelableArrayExtra"
+                | "getStringArrayListExtra"
+                | "getIntegerArrayListExtra"
+                | "getParcelableArrayListExtra"
+                | "getCharSequenceArrayListExtra",
+                _,
+            ) if proto.starts_with("(Ljava/lang/String;)") => {
                 let key = args.get(1).cloned().unwrap_or(Value::Null);
                 let v = self
                     .heap
@@ -4677,9 +7789,12 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(v))));
             }
             (
-                "getSerializableExtra",
-                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/io/Serializable;",
-            ) => {
+                "getSerializableExtra"
+                | "getParcelableExtra"
+                | "getParcelableArrayListExtra"
+                | "getParcelableArrayExtra",
+                _,
+            ) if proto.starts_with("(Ljava/lang/String;Ljava/lang/Class;)") => {
                 let key = args.get(1).cloned().unwrap_or(Value::Null);
                 let target_cls = match args.get(2) {
                     Some(Value::Class(desc)) => Some(desc.as_str()),
@@ -4696,6 +7811,7 @@ impl<'a> Vm<'a> {
                     .and_then(|m| m.iter().find(|(k, _)| k.same_ref(&key)))
                     .map(|(_, val)| val.clone());
                 let out = match (found, target_cls) {
+                    (Some(val), _) if name.contains("ArrayList") => val,
                     (Some(val), Some(target))
                         if self
                             .value_class_desc(&val)
@@ -4707,7 +7823,48 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(out))));
             }
-            ("putExtra", _) if proto.ends_with(")Landroid/content/Intent;") && args.len() >= 3 => {
+            ("getClipData", "()Landroid/content/ClipData;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("hasFileDescriptors", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "setClipData"
+                | "setExtrasClassLoader"
+                | "setSelector"
+                | "removeFlags"
+                | "writeToParcel",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("setIdentifier", "(Ljava/lang/String;)Landroid/content/Intent;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("replaceExtras", "(Landroid/os/Bundle;)Landroid/content/Intent;") => {
+                let new_bid = match args.get(1) {
+                    Some(Value::Obj(b)) => *b,
+                    _ => {
+                        let b = self.alloc("Landroid/os/Bundle;")?;
+                        self.maps.insert(b, Vec::new());
+                        b
+                    }
+                };
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields
+                        .insert((cls, "extras".into()), Value::Obj(new_bid));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "putExtra"
+                | "putStringArrayListExtra"
+                | "putIntegerArrayListExtra"
+                | "putParcelableArrayListExtra"
+                | "putCharSequenceArrayListExtra",
+                _,
+            ) if proto.ends_with(")Landroid/content/Intent;") && args.len() >= 3 => {
                 let key = args[1].clone();
                 let val = args[2].clone();
                 let bid = self
@@ -5570,11 +8727,18 @@ impl<'a> Vm<'a> {
             }
         };
         match (name, proto) {
-            ("<init>", "(Z)V") => {
+            ("<init>", "(Z)V") | ("<init>", "(Ljava/lang/String;)V") => {
                 if let Some(Value::Obj(id)) = args.first()
                     && let Some(obj) = self.heap.get_mut(*id)
                 {
-                    let b = args.get(1).map_or(0, |v| i32::from(v.as_i32() != 0));
+                    let b = if proto == "(Z)V" {
+                        args.get(1).map_or(0, |v| i32::from(v.as_i32() != 0))
+                    } else {
+                        i32::from(matches!(
+                            args.get(1),
+                            Some(Value::Str(s)) if s.eq_ignore_ascii_case("true")
+                        ))
+                    };
                     obj.fields.insert(
                         ("Ljava/lang/Boolean;".to_owned(), "value".to_owned()),
                         Value::Int(b),
@@ -5733,16 +8897,178 @@ impl<'a> Vm<'a> {
         proto: &str,
     ) -> Result<Option<(usize, String, u32, Option<CodeItem>)>, ProbeError> {
         let mut cur = Some(start_class);
+        let mut iface_queue: Vec<String> = Vec::new();
         for _ in 0..32 {
             let Some(cls) = cur else { break };
-            if let Some(&owner) = self.class_owner.get(cls)
-                && let Some((access, code)) = self.images[owner].find_method(cls, name, proto)?
-            {
-                return Ok(Some((owner, cls.to_owned(), access, code)));
+            if let Some(&owner) = self.class_owner.get(cls) {
+                if let Some((access, code)) = self.images[owner].find_method(cls, name, proto)? {
+                    return Ok(Some((owner, cls.to_owned(), access, code)));
+                }
+                if let Some(meta) = self.images[owner].classes.get(cls) {
+                    for iface in &meta.interfaces {
+                        if !iface_queue.contains(iface) {
+                            iface_queue.push(iface.clone());
+                        }
+                    }
+                }
             }
             cur = self.superclass_of(cls);
         }
-        Ok(None)
+        // Java 8 default interface method resolution across implemented interfaces.
+        let mut qi = 0usize;
+        let mut abstract_hit: Option<(usize, String, u32, Option<CodeItem>)> = None;
+        while qi < iface_queue.len() && qi < 64 {
+            let icls = iface_queue[qi].clone();
+            qi += 1;
+            if let Some(&owner) = self.class_owner.get(&icls) {
+                if let Some((access, code)) = self.images[owner].find_method(&icls, name, proto)? {
+                    if code.is_some() && (access & 0x0400) == 0 {
+                        return Ok(Some((owner, icls, access, code)));
+                    }
+                    if abstract_hit.is_none() {
+                        abstract_hit = Some((owner, icls.clone(), access, code));
+                    }
+                }
+                if let Some(meta) = self.images[owner].classes.get(&icls) {
+                    for sup_if in &meta.interfaces {
+                        if !iface_queue.contains(sup_if) {
+                            iface_queue.push(sup_if.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(abstract_hit)
+    }
+
+    fn resolve_field_owner(&self, start_class: &str, name: &str) -> String {
+        let mut cur = Some(start_class.to_owned());
+        for _ in 0..32 {
+            let Some(cls) = cur else { break };
+            if let Some(&owner) = self.class_owner.get(&cls) {
+                if let Ok(Some(_)) = self.images[owner].find_field(&cls, name) {
+                    return cls;
+                }
+                if let Some(meta) = self.images[owner].classes.get(&cls) {
+                    for iface in &meta.interfaces {
+                        if let Some(&io) = self.class_owner.get(iface)
+                            && let Ok(Some(_)) = self.images[io].find_field(iface, name)
+                        {
+                            return iface.clone();
+                        }
+                    }
+                }
+            }
+            cur = self
+                .superclass_of(&cls)
+                .or_else(|| Self::framework_superclass(&cls))
+                .map(str::to_owned);
+        }
+        start_class.to_owned()
+    }
+
+    fn unbox_reflection_args(&self, proto: &str, items: &[Value], out: &mut Vec<Value>) {
+        let inner = proto
+            .strip_prefix('(')
+            .and_then(|s| s.split_once(')'))
+            .map_or("", |(p, _)| p);
+        let bytes = inner.as_bytes();
+        let mut bi = 0usize;
+        let mut ai = 0usize;
+        while bi < bytes.len() {
+            let item = items.get(ai).cloned().unwrap_or(Value::Null);
+            ai += 1;
+            match bytes[bi] {
+                b'[' => {
+                    while bi < bytes.len() && bytes[bi] == b'[' {
+                        bi += 1;
+                    }
+                    if bi < bytes.len() && bytes[bi] == b'L' {
+                        while bi < bytes.len() && bytes[bi] != b';' {
+                            bi += 1;
+                        }
+                    }
+                    bi += 1;
+                    out.push(item);
+                }
+                b'L' => {
+                    while bi < bytes.len() && bytes[bi] != b';' {
+                        bi += 1;
+                    }
+                    bi += 1;
+                    out.push(item);
+                }
+                b'J' | b'D' => {
+                    bi += 1;
+                    let w = match &item {
+                        Value::Wide(x) => *x,
+                        Value::Obj(oid) => self
+                            .heap
+                            .get(*oid)
+                            .and_then(|o| {
+                                o.fields.iter().find(|((_, fnm), _)| fnm == "value").map(
+                                    |(_, fv)| match fv {
+                                        Value::Wide(x) => *x,
+                                        other => other.as_i32() as i64 as u64,
+                                    },
+                                )
+                            })
+                            .unwrap_or(0),
+                        other => other.as_i32() as i64 as u64,
+                    };
+                    out.push(Value::Int(w as i32));
+                    out.push(Value::Int((w >> 32) as i32));
+                }
+                _ => {
+                    bi += 1;
+                    let v = match &item {
+                        Value::Obj(oid) => self
+                            .heap
+                            .get(*oid)
+                            .and_then(|o| {
+                                o.fields
+                                    .iter()
+                                    .find(|((_, fnm), _)| fnm == "value")
+                                    .map(|(_, fv)| fv.as_i32())
+                            })
+                            .unwrap_or(0),
+                        other => other.as_i32(),
+                    };
+                    out.push(Value::Int(v));
+                }
+            }
+        }
+    }
+
+    fn box_reflection_return(&mut self, proto: &str, val: Value) -> Result<Value, ProbeError> {
+        let ret = proto.rsplit_once(')').map_or("V", |(_, r)| r);
+        let box_cls = match ret {
+            "Z" => "Ljava/lang/Boolean;",
+            "B" => "Ljava/lang/Byte;",
+            "C" => "Ljava/lang/Character;",
+            "S" => "Ljava/lang/Short;",
+            "I" => "Ljava/lang/Integer;",
+            "F" => "Ljava/lang/Float;",
+            "J" => "Ljava/lang/Long;",
+            "D" => "Ljava/lang/Double;",
+            _ => return Ok(val),
+        };
+        let bid = self.alloc(box_cls)?;
+        let stored = if matches!(ret, "J" | "D") {
+            match val {
+                Value::Wide(w) => Value::Wide(w),
+                other => Value::Wide(other.as_i32() as i64 as u64),
+            }
+        } else if ret == "Z" {
+            Value::Int(i32::from(val.as_i32() != 0))
+        } else {
+            Value::Int(val.as_i32())
+        };
+        if let Some(obj) = self.heap.get_mut(bid) {
+            obj.fields
+                .insert((box_cls.to_owned(), "value".into()), stored);
+        }
+        Ok(Value::Obj(bid))
     }
 
     fn handle_set_text(
@@ -5786,6 +9112,238 @@ impl<'a> Vm<'a> {
         CallOutcome::Returned(None)
     }
 
+    fn validated_arsc(
+        &self,
+    ) -> Option<Result<arsc_label::ValidatedArsc<'a>, arsc_label::ArscLabelError>> {
+        let table = self.resources?;
+        Some(
+            *self
+                .validated_resources
+                .get_or_init(|| arsc_label::ValidatedArsc::new(table)),
+        )
+    }
+
+    fn resolve_arsc_string(&self, id: u32) -> Option<Result<String, arsc_label::ArscLabelError>> {
+        Some(match self.validated_arsc()? {
+            Ok(v) => v.resolve_string(id),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn resolve_arsc_layout_path(
+        &self,
+        id: u32,
+    ) -> Option<Result<String, arsc_label::ArscLabelError>> {
+        Some(match self.validated_arsc()? {
+            Ok(v) => v.resolve_layout_path(id),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn read_arsc_bool(&self, id: u32) -> Option<Result<bool, arsc_label::ArscLabelError>> {
+        Some(match self.validated_arsc()? {
+            Ok(v) => v.read_bool_resource(id),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn inflate_layout_resource(
+        &mut self,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        id: u32,
+        clear_ids: bool,
+        depth: usize,
+    ) -> Result<Result<Option<(usize, String, axml_layout::InflatedNode)>, CallOutcome>, ProbeError>
+    {
+        let Some(table) = self.resources else {
+            return Ok(Ok(None));
+        };
+        let Some(layout_res) = self.resolve_arsc_layout_path(id) else {
+            return Ok(Ok(None));
+        };
+        let validated_res = self.validated_arsc();
+        match layout_res {
+            Ok(path) => {
+                let xml = match apk::read_res_xml(self.archive, &path) {
+                    Ok(xml) => xml,
+                    Err(e) => {
+                        self.stop_at(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            format!("layout inflation failed: {e}"),
+                        );
+                        return Ok(Err(CallOutcome::Stopped));
+                    }
+                };
+                let archive = self.archive;
+                let (mut tree, stubs) =
+                    match axml_layout::inflate_layout_with_includes(&xml, Some(table), |inc_id| {
+                        let inc_res = match validated_res {
+                            Some(Ok(v)) => v.resolve_layout_path(inc_id),
+                            Some(Err(e)) => Err(e),
+                            None => return Ok(None),
+                        };
+                        match inc_res {
+                            Ok(inc_path) => apk::read_res_xml(archive, &inc_path)
+                                .map(|c| Some(c.into_owned()))
+                                .map_err(|_| {
+                                    axml_layout::AxmlError::Format("included layout missing")
+                                }),
+                            Err(arsc_label::ArscLabelError::NotFound) => Ok(None),
+                            Err(e) => Err(axml_layout::AxmlError::Resource(e)),
+                        }
+                    }) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.stop_at(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                format!("layout inflation failed: {e}"),
+                            );
+                            return Ok(Err(CallOutcome::Stopped));
+                        }
+                    };
+                if clear_ids {
+                    self.id_map.clear();
+                }
+                let mut tree_path = Vec::new();
+                let mut seen_ids = std::collections::HashSet::new();
+                let mut custom_views = Vec::new();
+                let root_id = self.alloc_inflated_tree(
+                    &tree,
+                    None,
+                    &mut tree_path,
+                    &mut seen_ids,
+                    &mut custom_views,
+                )?;
+                for stub in stubs {
+                    if let Some(&stub_obj) = self.id_map.get(&stub.stub_id)
+                        && let Some(sobj) = self.heap.get_mut(stub_obj)
+                    {
+                        if stub.layout_res != 0 {
+                            sobj.fields.insert(
+                                ("Landroid/view/ViewStub;".to_owned(), "layoutRes".into()),
+                                Value::Int(stub.layout_res as i32),
+                            );
+                        }
+                        if let Some(inf_id) = stub.inflated_id {
+                            sobj.fields.insert(
+                                ("Landroid/view/ViewStub;".to_owned(), "inflatedId".into()),
+                                Value::Int(inf_id as i32),
+                            );
+                        }
+                    }
+                }
+                if !custom_views.is_empty() && depth + 2 < MAX_CALL_DEPTH {
+                    let attrs_id = self.alloc("Landroid/util/AttributeSet;")?;
+                    let ctx_id = self.activity_obj.or(self.application_obj).unwrap_or(0);
+                    for (vid, cls_desc) in custom_views {
+                        match self.ensure_clinit(
+                            &cls_desc,
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Err(other)),
+                        }
+                        let Some(&owner) = self.class_owner.get(&cls_desc) else {
+                            continue;
+                        };
+                        let two_arg = "(Landroid/content/Context;Landroid/util/AttributeSet;)V";
+                        let one_arg = "(Landroid/content/Context;)V";
+                        let init_choice = if self.images[owner]
+                            .find_method(&cls_desc, "<init>", two_arg)?
+                            .is_some()
+                        {
+                            Some((
+                                two_arg,
+                                vec![Value::Obj(vid), Value::Obj(ctx_id), Value::Obj(attrs_id)],
+                            ))
+                        } else if self.images[owner]
+                            .find_method(&cls_desc, "<init>", one_arg)?
+                            .is_some()
+                        {
+                            Some((one_arg, vec![Value::Obj(vid), Value::Obj(ctx_id)]))
+                        } else {
+                            None
+                        };
+                        if let Some((proto, init_args)) = init_choice {
+                            let isig = MethodSig {
+                                class: cls_desc.clone(),
+                                name: "<init>".into(),
+                                proto: proto.into(),
+                            };
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x70,
+                                &isig,
+                                &init_args,
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(_) => {}
+                                other => return Ok(Err(other)),
+                            }
+                        }
+                        if self
+                            .resolve_virtual(&cls_desc, "onFinishInflate", "()V")?
+                            .is_some()
+                        {
+                            let fsig = MethodSig {
+                                class: cls_desc,
+                                name: "onFinishInflate".into(),
+                                proto: "()V".into(),
+                            };
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x6e,
+                                &fsig,
+                                &[Value::Obj(vid)],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(_) => {}
+                                other => return Ok(Err(other)),
+                            }
+                        }
+                        if let Some((_, _, sub_tree)) = self.inflated_views.get(&vid).cloned()
+                            && let Some(tp) = self.heap.get(vid).and_then(|o| o.tree_path.clone())
+                            && let Some(target_node) = node_at_path_mut(&mut tree, &tp)
+                            && target_node.children.is_empty()
+                        {
+                            if sub_tree.tag == "merge" {
+                                target_node.children = sub_tree.children;
+                            } else {
+                                target_node.children.push(sub_tree);
+                            }
+                        }
+                    }
+                }
+                self.inflated_views
+                    .insert(root_id, (id, path.clone(), tree.clone()));
+                Ok(Ok(Some((root_id, path, tree))))
+            }
+            Err(arsc_label::ArscLabelError::NotFound) => Ok(Ok(None)),
+            Err(e) => {
+                self.stop_at(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    format!("layout inflation failed: {e}"),
+                );
+                Ok(Err(CallOutcome::Stopped))
+            }
+        }
+    }
+
     fn handle_set_content_view_view(
         &mut self,
         caller_class: &str,
@@ -5799,6 +9357,20 @@ impl<'a> Vm<'a> {
         };
         if let Some(obj) = self.heap.get_mut(*id) {
             obj.attached = true;
+        }
+        if let Some((res_id, path, tree)) = self.inflated_views.get(id).cloned() {
+            self.layout_id = Some(res_id);
+            if self.ui_text.is_none() {
+                let joined = tree.collect_texts().join("\n");
+                if !joined.is_empty() {
+                    self.ui_text = Some(joined);
+                }
+            }
+            self.ui_tree = Some(tree);
+            self.record_call(format!(
+                "ui setContentView(View layout={res_id:#010x} path={path:?})"
+            ));
+            return CallOutcome::Returned(None);
         }
         let text = self
             .heap
@@ -5819,42 +9391,19 @@ impl<'a> Vm<'a> {
         caller_method: &str,
         caller_pc: usize,
         args: &[Value],
+        depth: usize,
     ) -> Result<CallOutcome, ProbeError> {
         let id = args.get(1).map_or(0, Value::as_i32) as u32;
         self.layout_id = Some(id);
-        let Some(table) = self.resources else {
-            self.record_call(format!("ui setContentView(layout={id:#010x})"));
-            return Ok(CallOutcome::Returned(None));
-        };
-        match arsc_label::resolve_layout_path(table, id) {
-            Ok(path) => {
-                let xml = match apk::read_res_xml(self.archive, &path) {
-                    Ok(xml) => xml,
-                    Err(e) => {
-                        self.stop_at(
-                            caller_class,
-                            caller_method,
-                            caller_pc,
-                            format!("layout inflation failed: {e}"),
-                        );
-                        return Ok(CallOutcome::Stopped);
-                    }
-                };
-                let tree = match axml_layout::inflate_layout(&xml, Some(table)) {
-                    Ok(tree) => tree,
-                    Err(e) => {
-                        self.stop_at(
-                            caller_class,
-                            caller_method,
-                            caller_pc,
-                            format!("layout inflation failed: {e}"),
-                        );
-                        return Ok(CallOutcome::Stopped);
-                    }
-                };
-                self.id_map.clear();
-                let mut tree_path = Vec::new();
-                self.alloc_inflated_tree(&tree, &mut tree_path)?;
+        match self.inflate_layout_resource(
+            caller_class,
+            caller_method,
+            caller_pc,
+            id,
+            true,
+            depth,
+        )? {
+            Ok(Some((_root_id, path, tree))) => {
                 if self.ui_text.is_none() {
                     let joined = tree.collect_texts().join("\n");
                     if !joined.is_empty() {
@@ -5867,19 +9416,11 @@ impl<'a> Vm<'a> {
                 ));
                 Ok(CallOutcome::Returned(None))
             }
-            Err(arsc_label::ArscLabelError::NotFound) => {
+            Ok(None) => {
                 self.record_call(format!("ui setContentView(layout={id:#010x})"));
                 Ok(CallOutcome::Returned(None))
             }
-            Err(e) => {
-                self.stop_at(
-                    caller_class,
-                    caller_method,
-                    caller_pc,
-                    format!("layout inflation failed: {e}"),
-                );
-                Ok(CallOutcome::Stopped)
-            }
+            Err(stopped) => Ok(stopped),
         }
     }
 
@@ -5908,27 +9449,242 @@ impl<'a> Vm<'a> {
         let key = (sig.class.as_str(), sig.name.as_str(), sig.proto.as_str());
         match key {
             ("Ljava/lang/Object;", "<init>", "()V")
+            | ("Ljava/lang/Number;", "<init>", "()V")
             | ("Landroid/app/Activity;", "<init>", "()V")
-            | ("Landroid/content/BroadcastReceiver;", "<init>", "()V")
-            | ("Landroid/content/ContextWrapper;", "<init>", "(Landroid/content/Context;)V")
-            | ("Landroid/app/Activity;", "onCreate", "(Landroid/os/Bundle;)V") => {
+            | ("Landroid/app/Fragment;", "<init>", "()V")
+            | ("Landroid/app/DialogFragment;", "<init>", "()V")
+            | ("Landroid/app/Service;", "<init>", "()V")
+            | ("Landroid/content/BroadcastReceiver;", "<init>", "()V") => {
                 self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/widget/TextView;", "<init>", "(Landroid/content/Context;)V")
-            | ("Landroid/widget/Button;", "<init>", "(Landroid/content/Context;)V") => {
+            (
+                "Landroid/app/Activity;",
+                "onCreate",
+                "(Landroid/os/Bundle;)V" | "(Landroid/os/Bundle;Landroid/os/PersistableBundle;)V",
+            ) => {
+                self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
+                if let Some(&Value::Obj(act_id)) = args.first() {
+                    let bundle = args.get(1).cloned().unwrap_or(Value::Null);
+                    let mut cbs = Vec::new();
+                    if let Some(app_id) = self.application_obj
+                        && let Some(list) = self.lists.get(&app_id)
+                    {
+                        cbs.extend(list.iter().cloned());
+                    }
+                    if let Some(list) = self.lists.get(&act_id) {
+                        for cb in list {
+                            if !cbs.iter().any(|x| x.same_ref(cb)) {
+                                cbs.push(cb.clone());
+                            }
+                        }
+                    }
+                    let lc_proto = "(Landroid/app/Activity;Landroid/os/Bundle;)V";
+                    for cb in cbs {
+                        let Some(cb_cls) = self.value_class_desc(&cb) else {
+                            continue;
+                        };
+                        for hook_name in ["onActivityPreCreated", "onActivityCreated"] {
+                            if self
+                                .resolve_virtual(&cb_cls, hook_name, lc_proto)?
+                                .is_some()
+                            {
+                                let cb_sig = MethodSig {
+                                    class: "Landroid/app/Application$ActivityLifecycleCallbacks;"
+                                        .into(),
+                                    name: hook_name.into(),
+                                    proto: lc_proto.into(),
+                                };
+                                match self.invoke(
+                                    caller_class,
+                                    caller_method,
+                                    caller_pc,
+                                    0x72,
+                                    &cb_sig,
+                                    &[cb.clone(), Value::Obj(act_id), bundle.clone()],
+                                    depth + 1,
+                                )? {
+                                    CallOutcome::Returned(_) => {}
+                                    other => return Ok(Some(other)),
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/ContextWrapper;" | "Landroid/view/ContextThemeWrapper;",
+                "<init>",
+                "()V"
+                | "(Landroid/content/Context;)V"
+                | "(Landroid/content/Context;I)V"
+                | "(Landroid/content/Context;Landroid/content/res/Resources$Theme;)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(base) = args.get(1).cloned()
+                    && !base.is_null_ref()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/ContextWrapper;".to_owned(),
+                            "mBase".into(),
+                        ),
+                        base,
+                    );
+                }
+                self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/View;"
+                | "Landroid/view/SurfaceView;"
+                | "Landroid/view/TextureView;"
+                | "Landroid/view/ViewStub;"
+                | "Landroid/widget/ImageView;"
+                | "Landroid/widget/ImageButton;"
+                | "Landroid/widget/ProgressBar;"
+                | "Landroid/widget/SeekBar;"
+                | "Landroid/widget/RatingBar;",
+                "<init>",
+                "(Landroid/content/Context;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;I)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;II)V",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    self.stop_at(caller_class, caller_method, caller_pc, "null View receiver");
+                    return Ok(Some(CallOutcome::Stopped));
+                };
+                if let Some(obj) = self.heap.get_mut(*id)
+                    && obj.view == ViewKind::None
+                {
+                    obj.view = ViewKind::View;
+                }
+                self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/ViewGroup;"
+                | "Landroid/widget/FrameLayout;"
+                | "Landroid/widget/LinearLayout;"
+                | "Landroid/widget/RelativeLayout;"
+                | "Landroid/widget/ScrollView;"
+                | "Landroid/widget/HorizontalScrollView;"
+                | "Landroid/widget/ListView;"
+                | "Landroid/widget/GridView;"
+                | "Landroid/widget/Spinner;"
+                | "Landroid/widget/RadioGroup;"
+                | "Landroid/widget/ViewFlipper;"
+                | "Landroid/widget/ExpandableListView;",
+                "<init>",
+                "(Landroid/content/Context;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;I)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;II)V",
+            ) => {
                 let Some(Value::Obj(id)) = args.first() else {
                     self.stop_at(caller_class, caller_method, caller_pc, "null View receiver");
                     return Ok(Some(CallOutcome::Stopped));
                 };
                 if let Some(obj) = self.heap.get_mut(*id) {
-                    obj.view = if sig.class == "Landroid/widget/Button;" {
+                    obj.view = ViewKind::ViewGroup;
+                }
+                self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;"
+                | "Landroid/widget/EditText;"
+                | "Landroid/widget/AutoCompleteTextView;"
+                | "Landroid/widget/MultiAutoCompleteTextView;"
+                | "Landroid/widget/CheckedTextView;"
+                | "Landroid/widget/CompoundButton;"
+                | "Landroid/widget/CheckBox;"
+                | "Landroid/widget/RadioButton;"
+                | "Landroid/widget/Switch;"
+                | "Landroid/widget/ToggleButton;"
+                | "Landroid/widget/Button;",
+                "<init>",
+                "(Landroid/content/Context;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;I)V"
+                | "(Landroid/content/Context;Landroid/util/AttributeSet;II)V",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    self.stop_at(caller_class, caller_method, caller_pc, "null View receiver");
+                    return Ok(Some(CallOutcome::Stopped));
+                };
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    obj.view = if matches!(
+                        sig.class.as_str(),
+                        "Landroid/widget/Button;"
+                            | "Landroid/widget/CompoundButton;"
+                            | "Landroid/widget/CheckBox;"
+                            | "Landroid/widget/RadioButton;"
+                            | "Landroid/widget/Switch;"
+                            | "Landroid/widget/ToggleButton;"
+                    ) {
                         ViewKind::Button
                     } else {
                         ViewKind::TextView
                     };
                 }
                 self.record_call(format!("hook {}->{}{}", sig.class, sig.name, sig.proto));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/ViewGroup$LayoutParams;"
+                | "Landroid/view/ViewGroup$MarginLayoutParams;"
+                | "Landroid/widget/FrameLayout$LayoutParams;"
+                | "Landroid/widget/LinearLayout$LayoutParams;"
+                | "Landroid/widget/RelativeLayout$LayoutParams;"
+                | "Landroid/widget/AbsListView$LayoutParams;"
+                | "Landroid/view/WindowManager$LayoutParams;"
+                | "Landroid/view/GestureDetector;"
+                | "Landroid/view/GestureDetector$SimpleOnGestureListener;"
+                | "Landroid/view/ScaleGestureDetector;"
+                | "Landroid/view/ScaleGestureDetector$SimpleOnScaleGestureListener;"
+                | "Landroid/view/View$AccessibilityDelegate;"
+                | "Landroid/view/ViewOutlineProvider;"
+                | "Landroid/view/OrientationEventListener;"
+                | "Landroid/view/MenuInflater;"
+                | "Landroid/view/animation/AccelerateDecelerateInterpolator;"
+                | "Landroid/view/animation/AccelerateInterpolator;"
+                | "Landroid/view/animation/DecelerateInterpolator;"
+                | "Landroid/view/animation/LinearInterpolator;"
+                | "Landroid/view/animation/OvershootInterpolator;"
+                | "Landroid/view/animation/PathInterpolator;"
+                | "Landroid/view/animation/Animation;"
+                | "Landroid/view/animation/AnimationSet;"
+                | "Landroid/view/animation/AlphaAnimation;"
+                | "Landroid/view/animation/ScaleAnimation;"
+                | "Landroid/view/animation/TranslateAnimation;"
+                | "Landroid/widget/OverScroller;"
+                | "Landroid/widget/Scroller;"
+                | "Landroid/widget/EdgeEffect;"
+                | "Landroid/widget/PopupWindow;"
+                | "Landroid/app/Dialog;"
+                | "Landroid/app/AlertDialog;"
+                | "Landroid/app/AlertDialog$Builder;"
+                | "Landroid/view/WindowInsetsAnimation$Callback;"
+                | "Landroid/view/WindowInsetsAnimation;"
+                | "Landroid/view/WindowInsetsAnimation$Bounds;"
+                | "Landroid/app/AppComponentFactory;"
+                | "Landroid/widget/Toast$Callback;"
+                | "Ljavax/net/ssl/SSLSocketFactory;"
+                | "Ljavax/net/ssl/SSLSocket;"
+                | "Ljava/util/logging/Handler;"
+                | "Landroid/net/http/X509TrustManagerExtensions;"
+                | "Landroid/graphics/PorterDuffXfermode;"
+                | "Landroid/graphics/Xfermode;"
+                | "Landroid/graphics/Region;"
+                | "Landroid/view/ActionMode$Callback2;"
+                | "Landroid/view/ActionMode;",
+                "<init>",
+                _,
+            ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/widget/TextView;", "setText", "(Ljava/lang/CharSequence;)V")
@@ -5968,7 +9724,12 @@ impl<'a> Vm<'a> {
                 self.record_call("ui setOnClickListener".into());
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/app/Activity;", "setContentView", "(Landroid/view/View;)V") => {
+            (
+                "Landroid/app/Activity;" | "Landroid/view/Window;",
+                "setContentView",
+                "(Landroid/view/View;)V"
+                | "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+            ) => {
                 return Ok(Some(self.handle_set_content_view_view(
                     caller_class,
                     caller_method,
@@ -5976,14 +9737,1291 @@ impl<'a> Vm<'a> {
                     args,
                 )));
             }
-            ("Landroid/app/Activity;", "setContentView", "(I)V") => {
+            ("Landroid/app/Activity;" | "Landroid/view/Window;", "setContentView", "(I)V") => {
                 return self
-                    .handle_set_content_view_layout(caller_class, caller_method, caller_pc, args)
+                    .handle_set_content_view_layout(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        args,
+                        depth,
+                    )
                     .map(Some);
             }
-            ("Landroid/app/Activity;", "findViewById", "(I)Landroid/view/View;")
-            | ("Landroid/view/View;", "findViewById", "(I)Landroid/view/View;") => {
+            (
+                "Landroid/app/Activity;" | "Landroid/view/View;" | "Landroid/view/Window;",
+                "findViewById",
+                "(I)Landroid/view/View;",
+            ) => {
                 return Ok(Some(self.handle_find_view_by_id(args)));
+            }
+            ("Landroid/app/Activity;", "getWindow", "()Landroid/view/Window;") => {
+                let wid = self.ensure_window()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            (
+                "Landroid/app/Activity;" | "Landroid/view/Window;",
+                "getLayoutInflater",
+                "()Landroid/view/LayoutInflater;",
+            )
+            | (
+                "Landroid/view/LayoutInflater;",
+                "from",
+                "(Landroid/content/Context;)Landroid/view/LayoutInflater;",
+            )
+            | (
+                "Landroid/view/LayoutInflater;",
+                "cloneInContext",
+                "(Landroid/content/Context;)Landroid/view/LayoutInflater;",
+            ) => {
+                let lid = self.ensure_layout_inflater()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/view/LayoutInflater;",
+                "inflate",
+                "(ILandroid/view/ViewGroup;)Landroid/view/View;"
+                | "(ILandroid/view/ViewGroup;Z)Landroid/view/View;",
+            ) => {
+                let res_id = args.get(1).map_or(0, Value::as_i32) as u32;
+                let root_arg = args.get(2).cloned().unwrap_or(Value::Null);
+                let attach = if sig.proto.ends_with("Z)Landroid/view/View;") {
+                    args.get(3).map_or(0, Value::as_i32) != 0
+                } else {
+                    !root_arg.is_null_ref()
+                };
+                match self.inflate_layout_resource(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    res_id,
+                    false,
+                    depth,
+                )? {
+                    Ok(Some((view_id, path, tree))) => {
+                        let is_content_target = attach
+                            && matches!(
+                                root_arg,
+                                Value::Obj(pid)
+                                    if self.id_map.get(&0x0102_0002) == Some(&pid)
+                                        || self.decor_view_obj == Some(pid)
+                            );
+                        let prev_is_appcompat_chrome = self.layout_id.is_some_and(|prev_id| {
+                            self.resolve_arsc_layout_path(prev_id)
+                                .and_then(Result::ok)
+                                .is_some_and(|p| p.contains("abc_screen_") || p.contains("wrapper"))
+                        });
+                        let prev_is_thin_wrapper = self
+                            .ui_tree
+                            .as_ref()
+                            .is_some_and(|t| attach && t.children.len() <= 2);
+                        if self.ui_tree.is_none()
+                            || is_content_target
+                            || prev_is_appcompat_chrome
+                            || prev_is_thin_wrapper
+                        {
+                            self.layout_id = Some(res_id);
+                            let joined = tree.collect_texts().join("\n");
+                            if !joined.is_empty() {
+                                self.ui_text = Some(joined);
+                            }
+                            self.ui_tree = Some(tree.clone());
+                        } else if attach
+                            && let Some(existing) = self.ui_tree.as_mut()
+                            && existing.children.len() < 32
+                        {
+                            existing.children.push(tree.clone());
+                        }
+                        self.record_call(format!(
+                            "ui LayoutInflater.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
+                        ));
+                        if attach && let Value::Obj(parent_id) = root_arg {
+                            if tree.tag == "merge" {
+                                let merged =
+                                    self.view_children.remove(&view_id).unwrap_or_default();
+                                for &cid in &merged {
+                                    if let Some(cobj) = self.heap.get_mut(cid) {
+                                        cobj.fields.insert(
+                                            ("Landroid/view/View;".to_owned(), "parent".into()),
+                                            Value::Obj(parent_id),
+                                        );
+                                    }
+                                }
+                                let entry = self.view_children.entry(parent_id).or_default();
+                                for cid in merged {
+                                    if entry.len() < MAX_COLLECTION_ITEMS && !entry.contains(&cid) {
+                                        entry.push(cid);
+                                    }
+                                }
+                            } else {
+                                if let Some(vobj) = self.heap.get_mut(view_id) {
+                                    vobj.fields.insert(
+                                        ("Landroid/view/View;".to_owned(), "parent".into()),
+                                        Value::Obj(parent_id),
+                                    );
+                                }
+                                let entry = self.view_children.entry(parent_id).or_default();
+                                if entry.len() < MAX_COLLECTION_ITEMS && !entry.contains(&view_id) {
+                                    entry.push(view_id);
+                                }
+                            }
+                            self.inflated_views.insert(parent_id, (res_id, path, tree));
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
+                        }
+                        if let Value::Obj(parent_id) = root_arg
+                            && let Some(vobj) = self.heap.get_mut(view_id)
+                        {
+                            vobj.fields.insert(
+                                ("Landroid/view/View;".to_owned(), "parent".into()),
+                                Value::Obj(parent_id),
+                            );
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(view_id)))));
+                    }
+                    Ok(None) => {
+                        let vid = self.alloc("Landroid/widget/FrameLayout;")?;
+                        if let Some(obj) = self.heap.get_mut(vid) {
+                            obj.view = ViewKind::ViewGroup;
+                        }
+                        let ret = if attach && let Value::Obj(parent_id) = root_arg {
+                            parent_id
+                        } else {
+                            vid
+                        };
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(ret)))));
+                    }
+                    Err(stopped) => return Ok(Some(stopped)),
+                }
+            }
+            ("Landroid/view/LayoutInflater;", "setFactory" | "setFactory2", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/LayoutInflater;", "getFactory" | "getFactory2", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/Window;",
+                "getDecorView" | "peekDecorView",
+                "()Landroid/view/View;",
+            ) => {
+                let did = self.ensure_decor_view()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/view/Window;", "getContext", "()Landroid/content/Context;") => {
+                let cid = self.activity_obj.or(self.application_obj).unwrap_or(0);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/view/Window;",
+                "getAttributes",
+                "()Landroid/view/WindowManager$LayoutParams;",
+            ) => {
+                let lp = self.alloc("Landroid/view/WindowManager$LayoutParams;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lp)))));
+            }
+            ("Landroid/view/Window;", "requestFeature" | "hasFeature", "(I)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/view/Window;", "getCallback", "()Landroid/view/Window$Callback;") => {
+                let out = self.activity_obj.map_or(Value::Null, Value::Obj);
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            (
+                "Landroid/view/Window;",
+                "setAttributes"
+                | "addFlags"
+                | "clearFlags"
+                | "setFlags"
+                | "setStatusBarColor"
+                | "setNavigationBarColor"
+                | "setNavigationBarDividerColor"
+                | "setNavigationBarContrastEnforced"
+                | "setStatusBarContrastEnforced"
+                | "setDecorFitsSystemWindows"
+                | "setColorMode"
+                | "setDimAmount"
+                | "setFormat"
+                | "setGravity"
+                | "setLocalFocus"
+                | "setTitle"
+                | "takeSurface"
+                | "restoreHierarchyState"
+                | "addOnFrameMetricsAvailableListener"
+                | "removeOnFrameMetricsAvailableListener"
+                | "setBackgroundDrawable"
+                | "setBackgroundDrawableResource"
+                | "setLayout"
+                | "setSoftInputMode"
+                | "setCallback"
+                | "setWindowAnimations"
+                | "setWindowManager",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/Window;", "isWideColorGamut" | "superDispatchKeyEvent", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/Window;",
+                "getRootSurfaceControl",
+                "()Landroid/view/AttachedSurfaceControl;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/Window;", "saveHierarchyState", "()Landroid/os/Bundle;") => {
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/view/Window;", "getWindowManager", "()Landroid/view/WindowManager;") => {
+                let wid = self.alloc("Landroid/view/WindowManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            ("Landroid/view/ViewStub;", "setLayoutResource", "(I)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let res = args.get(1).map_or(0, Value::as_i32);
+                    obj.fields.insert(
+                        ("Landroid/view/ViewStub;".to_owned(), "layoutRes".into()),
+                        Value::Int(res),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewStub;", "setInflatedId", "(I)V") => {
+                if let Some(&Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(id)
+                {
+                    let inf = args.get(1).map_or(-1, Value::as_i32);
+                    obj.fields.insert(
+                        ("Landroid/view/ViewStub;".to_owned(), "inflatedId".into()),
+                        Value::Int(inf),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/View;",
+                "inflate",
+                "(Landroid/content/Context;ILandroid/view/ViewGroup;)Landroid/view/View;",
+            ) => {
+                let res_id = args.get(1).map_or(0, Value::as_i32) as u32;
+                let root_arg = args.get(2).cloned().unwrap_or(Value::Null);
+                match self.inflate_layout_resource(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    res_id,
+                    false,
+                    depth,
+                )? {
+                    Ok(Some((view_id, path, tree))) => {
+                        if let Value::Obj(parent_id) = root_arg {
+                            if tree.tag == "merge" {
+                                let merged =
+                                    self.view_children.remove(&view_id).unwrap_or_default();
+                                for &cid in &merged {
+                                    if let Some(cobj) = self.heap.get_mut(cid) {
+                                        cobj.fields.insert(
+                                            ("Landroid/view/View;".to_owned(), "parent".into()),
+                                            Value::Obj(parent_id),
+                                        );
+                                    }
+                                }
+                                let entry = self.view_children.entry(parent_id).or_default();
+                                for cid in merged {
+                                    if entry.len() < MAX_COLLECTION_ITEMS && !entry.contains(&cid) {
+                                        entry.push(cid);
+                                    }
+                                }
+                            } else {
+                                if let Some(vobj) = self.heap.get_mut(view_id) {
+                                    vobj.fields.insert(
+                                        ("Landroid/view/View;".to_owned(), "parent".into()),
+                                        Value::Obj(parent_id),
+                                    );
+                                }
+                                let entry = self.view_children.entry(parent_id).or_default();
+                                if entry.len() < MAX_COLLECTION_ITEMS && !entry.contains(&view_id) {
+                                    entry.push(view_id);
+                                }
+                            }
+                            if self.id_map.get(&0x0102_0002) == Some(&parent_id)
+                                || self.decor_view_obj == Some(parent_id)
+                            {
+                                self.layout_id = Some(res_id);
+                                let joined = tree.collect_texts().join("\n");
+                                if !joined.is_empty() {
+                                    self.ui_text = Some(joined);
+                                }
+                                self.ui_tree = Some(tree.clone());
+                            } else if let Some(existing) = self.ui_tree.as_mut()
+                                && let Some(tp) =
+                                    self.heap.get(parent_id).and_then(|o| o.tree_path.clone())
+                                && let Some(target_node) = node_at_path_mut(existing, &tp)
+                                && target_node.children.is_empty()
+                            {
+                                if tree.tag == "merge" {
+                                    target_node.children = tree.children.clone();
+                                } else {
+                                    target_node.children.push(tree.clone());
+                                }
+                            }
+                            self.inflated_views
+                                .insert(parent_id, (res_id, path.clone(), tree));
+                            self.record_call(format!(
+                                "ui View.inflate(layout={res_id:#010x} path={path:?}) -> obj#{parent_id}"
+                            ));
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
+                        }
+                        if self.ui_tree.is_none() {
+                            self.layout_id = Some(res_id);
+                            let joined = tree.collect_texts().join("\n");
+                            if !joined.is_empty() {
+                                self.ui_text = Some(joined);
+                            }
+                            self.ui_tree = Some(tree);
+                        }
+                        self.record_call(format!(
+                            "ui View.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
+                        ));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(view_id)))));
+                    }
+                    Ok(None) => {
+                        if let Value::Obj(parent_id) = root_arg {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
+                        }
+                        let vid = self.alloc("Landroid/widget/FrameLayout;")?;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(vid)))));
+                    }
+                    Err(stopped) => return Ok(Some(stopped)),
+                }
+            }
+            ("Landroid/view/ViewStub;", "inflate", "()Landroid/view/View;") => {
+                let (res_id, inflated_id) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or((0u32, -1i32), |o| {
+                        let r = o
+                            .fields
+                            .get(&("Landroid/view/ViewStub;".to_owned(), "layoutRes".into()))
+                            .map_or(0, Value::as_i32) as u32;
+                        let inf = o
+                            .fields
+                            .get(&("Landroid/view/ViewStub;".to_owned(), "inflatedId".into()))
+                            .map_or(-1, Value::as_i32);
+                        (r, inf)
+                    });
+                if res_id != 0 {
+                    if let Ok(Some((vid, path, tree))) = self.inflate_layout_resource(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        res_id,
+                        false,
+                        depth,
+                    )? {
+                        if inflated_id > 0 {
+                            self.id_map.insert(inflated_id as u32, vid);
+                        }
+                        if let Some(existing) = self.ui_tree.as_mut() {
+                            if existing.children.len() < 32 {
+                                existing.children.push(tree);
+                            }
+                        } else {
+                            self.layout_id = Some(res_id);
+                            self.ui_tree = Some(tree);
+                        }
+                        self.record_call(format!(
+                            "ui ViewStub.inflate(layout={res_id:#010x} path={path:?}) -> obj#{vid}"
+                        ));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(vid)))));
+                    }
+                }
+                let vid = self.alloc("Landroid/widget/FrameLayout;")?;
+                if inflated_id > 0 {
+                    self.id_map.insert(inflated_id as u32, vid);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(vid)))));
+            }
+            ("Landroid/view/View;", "getContext", "()Landroid/content/Context;") => {
+                let cid = self.activity_obj.or(self.application_obj).unwrap_or(0);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Landroid/view/View;", "getResources", "()Landroid/content/res/Resources;") => {
+                return self.handle_get_resources().map(Some);
+            }
+            ("Landroid/view/View;", "getId", "()I") => {
+                let vid = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/view/View;".to_owned(), "id".into()))
+                    })
+                    .map_or(-1, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(vid)))));
+            }
+            ("Landroid/view/View;", "setId", "(I)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let rid = args.get(1).map_or(-1, Value::as_i32);
+                    obj.fields.insert(
+                        ("Landroid/view/View;".to_owned(), "id".into()),
+                        Value::Int(rid),
+                    );
+                    if rid > 0 {
+                        self.id_map.insert(rid as u32, *id);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "setTag", "(Ljava/lang/Object;)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let tag = args.get(1).cloned().unwrap_or(Value::Null);
+                    obj.fields
+                        .insert(("Landroid/view/View;".to_owned(), "tag".into()), tag);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "getTag", "()Ljava/lang/Object;") => {
+                let tag = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/view/View;".to_owned(), "tag".into()))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(tag))));
+            }
+            ("Landroid/view/View;", "setTag", "(ILjava/lang/Object;)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let key = args.get(1).map_or(0, Value::as_i32);
+                    let tag = args.get(2).cloned().unwrap_or(Value::Null);
+                    obj.fields.insert(
+                        ("Landroid/view/View;".to_owned(), format!("tag_{key}")),
+                        tag,
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "getTag", "(I)Ljava/lang/Object;") => {
+                let key = args.get(1).map_or(0, Value::as_i32);
+                let tag = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/view/View;".to_owned(), format!("tag_{key}")))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(tag))));
+            }
+            (
+                "Landroid/view/View;",
+                "getVisibility"
+                | "getWindowSystemUiVisibility"
+                | "getSystemUiVisibility"
+                | "getLayoutDirection"
+                | "getWidth"
+                | "getHeight"
+                | "getMeasuredWidth"
+                | "getMeasuredHeight"
+                | "getMeasuredState"
+                | "getMeasuredWidthAndState"
+                | "getMeasuredHeightAndState"
+                | "getSuggestedMinimumWidth"
+                | "getSuggestedMinimumHeight"
+                | "getVerticalFadingEdgeLength",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getX" | "getY" | "getTranslationX" | "getTranslationY" | "getTranslationZ"
+                | "getAlpha",
+                "()F",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "combineMeasuredStates", "(II)I") => {
+                let a = args.first().map_or(0, Value::as_i32);
+                let b = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(a | b)))));
+            }
+            ("Landroid/view/View;", "resolveSizeAndState", "(III)I") => {
+                let size = args.first().map_or(0, Value::as_i32);
+                let spec = args.get(1).map_or(0, Value::as_i32);
+                let child_state = args.get(2).map_or(0, Value::as_i32);
+                let spec_mode = spec & (-1_073_741_824i32); // 0xc000_0000
+                let spec_size = spec & 0x3fff_ffff;
+                let result = match spec_mode {
+                    -2_147_483_648 => size.min(spec_size), // AT_MOST
+                    1_073_741_824 => spec_size,            // EXACTLY
+                    _ => size,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    result | (child_state & (-16_777_216i32)),
+                )))));
+            }
+            ("Landroid/view/View;", "getContentDescription", "()Ljava/lang/CharSequence;")
+            | ("Landroid/view/View;", "getForeground", "()Landroid/graphics/drawable/Drawable;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/View;", "getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z")
+            | ("Landroid/view/View;", "performHapticFeedback", "(I)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "isAttachedToWindow" | "isLaidOut" | "isShown", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "getParent", "()Landroid/view/ViewParent;") => {
+                let parent = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/view/View;".to_owned(), "parent".into()))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(parent))));
+            }
+            (
+                "Landroid/view/View;",
+                "getLayoutParams",
+                "()Landroid/view/ViewGroup$LayoutParams;",
+            ) => {
+                let existing = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/view/View;".to_owned(), "layoutParams".into()))
+                    })
+                    .cloned();
+                if let Some(lp) = existing
+                    && !lp.is_null_ref()
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(lp))));
+                }
+                let lpid = self.alloc("Landroid/widget/FrameLayout$LayoutParams;")?;
+                if let Some(lp_obj) = self.heap.get_mut(lpid) {
+                    let c = "Landroid/view/ViewGroup$LayoutParams;".to_owned();
+                    lp_obj
+                        .fields
+                        .insert((c.clone(), "width".into()), Value::Int(-1));
+                    lp_obj.fields.insert((c, "height".into()), Value::Int(-2));
+                }
+                if let Some(&Value::Obj(vid)) = args.first()
+                    && let Some(vobj) = self.heap.get_mut(vid)
+                {
+                    vobj.fields.insert(
+                        ("Landroid/view/View;".to_owned(), "layoutParams".into()),
+                        Value::Obj(lpid),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lpid)))));
+            }
+            (
+                "Landroid/view/View;",
+                "setLayoutParams",
+                "(Landroid/view/ViewGroup$LayoutParams;)V",
+            ) => {
+                if let Some(&Value::Obj(vid)) = args.first()
+                    && let Some(lp) = args.get(1).cloned()
+                    && let Some(vobj) = self.heap.get_mut(vid)
+                {
+                    vobj.fields.insert(
+                        ("Landroid/view/View;".to_owned(), "layoutParams".into()),
+                        lp,
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "post" | "postOnAnimation", "(Ljava/lang/Runnable;)Z") => {
+                if let Some(r) = args.get(1).cloned()
+                    && !r.is_null_ref()
+                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                {
+                    self.pending_runnables.push(r);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/view/View;", "postOnAnimation", "(Ljava/lang/Runnable;)V") => {
+                if let Some(r) = args.get(1).cloned()
+                    && !r.is_null_ref()
+                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                {
+                    self.pending_runnables.push(r);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "removeCallbacks", "(Ljava/lang/Runnable;)Z") => {
+                if let Some(r) = args.get(1) {
+                    self.pending_runnables.retain(|item| !item.same_ref(r));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/view/View;",
+                "setVisibility"
+                | "setLayoutDirection"
+                | "setForeground"
+                | "dispatchConfigurationChanged"
+                | "setAlpha"
+                | "setEnabled"
+                | "setClickable"
+                | "setFocusable"
+                | "setContentDescription"
+                | "setBackground"
+                | "setBackgroundColor"
+                | "setBackgroundResource"
+                | "setPadding"
+                | "setPaddingRelative"
+                | "setFitsSystemWindows"
+                | "setSystemUiVisibility"
+                | "setOnApplyWindowInsetsListener"
+                | "requestApplyInsets"
+                | "requestLayout"
+                | "invalidate"
+                | "addOnAttachStateChangeListener"
+                | "removeOnAttachStateChangeListener"
+                | "addOnLayoutChangeListener"
+                | "removeOnLayoutChangeListener"
+                | "bringToFront"
+                | "forceLayout"
+                | "measure"
+                | "layout"
+                | "onLayout"
+                | "getHitRect"
+                | "setImportantForAutofill"
+                | "setMeasuredDimension"
+                | "setOnGenericMotionListener"
+                | "setSystemGestureExclusionRects"
+                | "startAnimation"
+                | "clearAnimation"
+                | "setAnimation",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "getAnimation", "()Landroid/view/animation/Animation;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/animation/Animation;",
+                "setDuration"
+                | "setStartOffset"
+                | "setRepeatCount"
+                | "setRepeatMode"
+                | "setFillAfter"
+                | "setFillBefore"
+                | "setInterpolator"
+                | "setAnimationListener"
+                | "start"
+                | "cancel"
+                | "reset",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/animation/Animation;", "hasEnded" | "hasStarted", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "startActionMode", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/ViewConfiguration;", "getDefaultActionModeHideDuration", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(2000)))));
+            }
+            (
+                "Landroid/view/ViewGroup;" | "Landroid/view/ViewManager;",
+                "addView"
+                | "removeView"
+                | "removeViewInLayout"
+                | "removeViewAt"
+                | "removeAllViews"
+                | "removeAllViewsInLayout"
+                | "updateViewLayout",
+                _,
+            ) => {
+                if let Some(&Value::Obj(pid)) = args.first() {
+                    match sig.name.as_str() {
+                        "addView" => {
+                            if let Some(&Value::Obj(cid)) = args.get(1) {
+                                if let Some(cobj) = self.heap.get_mut(cid) {
+                                    cobj.fields.insert(
+                                        ("Landroid/view/View;".to_owned(), "parent".into()),
+                                        Value::Obj(pid),
+                                    );
+                                }
+                                let list = self.view_children.entry(pid).or_default();
+                                if list.len() < MAX_COLLECTION_ITEMS && !list.contains(&cid) {
+                                    if sig.proto.starts_with("(Landroid/view/View;I") {
+                                        let idx = args.get(2).map_or(-1, Value::as_i32);
+                                        if idx >= 0 && (idx as usize) <= list.len() {
+                                            list.insert(idx as usize, cid);
+                                        } else {
+                                            list.push(cid);
+                                        }
+                                    } else {
+                                        list.push(cid);
+                                    }
+                                }
+                            }
+                        }
+                        "removeView" | "removeViewInLayout" => {
+                            if let Some(&Value::Obj(cid)) = args.get(1)
+                                && let Some(list) = self.view_children.get_mut(&pid)
+                            {
+                                list.retain(|&x| x != cid);
+                            }
+                        }
+                        "removeViewAt" => {
+                            let idx = args.get(1).map_or(-1, Value::as_i32);
+                            if let Ok(i) = usize::try_from(idx)
+                                && let Some(list) = self.view_children.get_mut(&pid)
+                                && i < list.len()
+                            {
+                                list.remove(i);
+                            }
+                        }
+                        "removeAllViews" | "removeAllViewsInLayout" => {
+                            if let Some(list) = self.view_children.get_mut(&pid) {
+                                list.clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if sig.name == "addView"
+                    && let Some(Value::Obj(child_id)) = args.get(1)
+                    && let Some((res_id, path, tree)) = self.inflated_views.get(child_id).cloned()
+                {
+                    if let Some(&Value::Obj(pid)) = args.first()
+                        && pid != *child_id
+                    {
+                        if let Some((p_res, p_path, p_tree)) = self.inflated_views.get_mut(&pid) {
+                            if tree.children.len() > p_tree.children.len() {
+                                *p_res = res_id;
+                                *p_path = path.clone();
+                            }
+                            if p_tree.children.len() < 64 {
+                                if tree.tag == "merge" {
+                                    p_tree.children.extend(tree.children.clone());
+                                } else {
+                                    p_tree.children.push(tree.clone());
+                                }
+                            }
+                        } else {
+                            self.inflated_views
+                                .insert(pid, (res_id, path.clone(), tree.clone()));
+                        }
+                    }
+                    let is_content_parent = matches!(
+                        args.first(),
+                        Some(Value::Obj(pid))
+                            if self.id_map.get(&0x0102_0002) == Some(pid)
+                                || self.decor_view_obj == Some(*pid)
+                    );
+                    if self.ui_tree.is_none() || is_content_parent {
+                        self.layout_id = Some(res_id);
+                        let joined = tree.collect_texts().join("\n");
+                        if !joined.is_empty() {
+                            self.ui_text = Some(joined);
+                        }
+                        self.ui_tree = Some(tree);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewGroup;", "getChildCount", "()I") => {
+                let n = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(pid) => self.view_children.get(pid),
+                        _ => None,
+                    })
+                    .map_or(0, Vec::len) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(n)))));
+            }
+            ("Landroid/view/ViewGroup;", "getChildAt", "(I)Landroid/view/View;") => {
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let child = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(pid) => self.view_children.get(pid),
+                        _ => None,
+                    })
+                    .and_then(|list| usize::try_from(idx).ok().and_then(|i| list.get(i).copied()))
+                    .map_or(Value::Null, Value::Obj);
+                return Ok(Some(CallOutcome::Returned(Some(child))));
+            }
+            ("Landroid/view/ViewGroup;", "getChildMeasureSpec", "(III)I") => {
+                let spec = args.first().map_or(0, Value::as_i32);
+                let padding = args.get(1).map_or(0, Value::as_i32);
+                let child_dim = args.get(2).map_or(0, Value::as_i32);
+                let spec_mode = spec & (-1_073_741_824i32);
+                let spec_size = (spec & 0x3fff_ffff).saturating_sub(padding).max(0);
+                let res = if child_dim >= 0 {
+                    child_dim | 1_073_741_824
+                } else if child_dim == -1 {
+                    spec_size | if spec_mode == 0 { 0 } else { 1_073_741_824 }
+                } else {
+                    spec_size | if spec_mode == 0 { 0 } else { -2_147_483_648i32 }
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(res)))));
+            }
+            (
+                "Landroid/util/AttributeSet;",
+                "getAttributeCount" | "getAttributeNameResource" | "getStyleAttribute",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/util/AttributeSet;",
+                "getAttributeBooleanValue"
+                | "getAttributeIntValue"
+                | "getAttributeResourceValue"
+                | "getAttributeUnsignedIntValue"
+                | "getIdAttributeResourceValue",
+                _,
+            ) => {
+                let def = args.last().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(def)))));
+            }
+            (
+                "Landroid/util/AttributeSet;",
+                "getAttributeValue" | "getClassAttribute" | "getIdAttribute",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/util/AttributeSet;", "getPositionDescription", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "<xml>".into(),
+                )))));
+            }
+            ("Landroid/app/Activity;", "onContentChanged", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Activity;",
+                "finish" | "finishAndRemoveTask" | "finishAffinity",
+                "()V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    obj.fields.insert(
+                        ("Landroid/app/Activity;".to_owned(), "finishing".into()),
+                        Value::Int(1),
+                    );
+                }
+                self.record_call(format!("hook Activity.{}()", sig.name));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Activity;", "isFinishing", "()Z") => {
+                let fin = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/app/Activity;".to_owned(), "finishing".into()))
+                    })
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    fin != 0,
+                ))))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "isDestroyed" | "isInMultiWindowMode" | "isChangingConfigurations" | "isTaskRoot",
+                "()Z",
+            ) => {
+                let v = i32::from(sig.name == "isTaskRoot");
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "overridePendingTransition" | "setRequestedOrientation" | "setTitle",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Activity;", "setIntent", "(Landroid/content/Intent;)V") => {
+                if let Some(Value::Obj(iid)) = args.get(1) {
+                    self.launcher_intent_obj = Some(*iid);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Activity;", "getComponentName", "()Landroid/content/ComponentName;") => {
+                let cls_name = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or_else(|| self.package.clone(), |o| class_name_dotted(&o.class));
+                let cn = self.alloc("Landroid/content/ComponentName;")?;
+                if let Some(obj) = self.heap.get_mut(cn) {
+                    let c = "Landroid/content/ComponentName;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "pkg".into()), Value::Str(self.package.clone()));
+                    obj.fields.insert((c, "cls".into()), Value::Str(cls_name));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cn)))));
+            }
+            ("Landroid/app/Activity;", "getLocalClassName", "()Ljava/lang/String;") => {
+                let cls_name = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or_else(String::new, |o| class_name_dotted(&o.class));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(cls_name)))));
+            }
+            ("Landroid/app/Activity;", "getWindowManager", "()Landroid/view/WindowManager;") => {
+                let wid = self.alloc("Landroid/view/WindowManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            ("Landroid/app/Activity;", "getActionBar", "()Landroid/app/ActionBar;")
+            | ("Landroid/app/Activity;", "getCurrentFocus", "()Landroid/view/View;")
+            | (
+                "Landroid/app/Activity;",
+                "getCallingActivity",
+                "()Landroid/content/ComponentName;",
+            )
+            | ("Landroid/app/Activity;", "getCallingPackage", "()Ljava/lang/String;")
+            | ("Landroid/app/Activity;", "getParentActivityIntent", "()Landroid/content/Intent;")
+            | (
+                "Landroid/app/Activity;",
+                "getLastNonConfigurationInstance",
+                "()Ljava/lang/Object;",
+            )
+            | ("Landroid/app/Activity;", "getReferrer", "()Landroid/net/Uri;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/Activity;", "getTitle", "()Ljava/lang/CharSequence;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    self.package.clone(),
+                )))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "getOnBackInvokedDispatcher",
+                "()Landroid/window/OnBackInvokedDispatcher;",
+            ) => {
+                let did = self.alloc("Landroid/window/OnBackInvokedDispatcher;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Landroid/window/OnBackInvokedDispatcher;",
+                "registerOnBackInvokedCallback" | "unregisterOnBackInvokedCallback",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Activity;",
+                "addContentView",
+                "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+            ) => {
+                if let Some(Value::Obj(vid)) = args.get(1)
+                    && let Some((res_id, _path, tree)) = self.inflated_views.get(vid).cloned()
+                    && self.ui_tree.is_none()
+                {
+                    self.layout_id = Some(res_id);
+                    self.ui_tree = Some(tree);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Activity;", "runOnUiThread", "(Ljava/lang/Runnable;)V") => {
+                if let Some(r) = args.get(1).cloned()
+                    && !r.is_null_ref()
+                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                {
+                    self.pending_runnables.push(r);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Activity;",
+                "reportFullyDrawn"
+                | "invalidateOptionsMenu"
+                | "closeOptionsMenu"
+                | "openOptionsMenu"
+                | "setResult"
+                | "setShowWhenLocked"
+                | "setTurnScreenOn"
+                | "setVolumeControlStream"
+                | "requestPermissions"
+                | "recreate"
+                | "onPostCreate"
+                | "onStart"
+                | "onResume"
+                | "onPostResume"
+                | "onPause"
+                | "onStop"
+                | "onDestroy"
+                | "onNewIntent"
+                | "onSaveInstanceState"
+                | "onConfigurationChanged",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/ComponentName;",
+                "<init>",
+                "(Ljava/lang/String;Ljava/lang/String;)V"
+                | "(Landroid/content/Context;Ljava/lang/String;)V"
+                | "(Landroid/content/Context;Ljava/lang/Class;)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    let pkg = match args.get(1) {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => self.package.clone(),
+                    };
+                    let cls = match args.get(2) {
+                        Some(Value::Str(s)) => s.clone(),
+                        Some(Value::Class(d)) => class_name_dotted(d),
+                        _ => String::new(),
+                    };
+                    if let Some(obj) = self.heap.get_mut(*id) {
+                        let c = "Landroid/content/ComponentName;".to_owned();
+                        obj.fields
+                            .insert((c.clone(), "pkg".into()), Value::Str(pkg));
+                        obj.fields.insert((c, "cls".into()), Value::Str(cls));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/ComponentName;",
+                "getPackageName"
+                | "getClassName"
+                | "getShortClassName"
+                | "flattenToString"
+                | "flattenToShortString",
+                "()Ljava/lang/String;",
+            ) => {
+                let (pkg, cls) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || (self.package.clone(), String::new()),
+                        |o| {
+                            let c = "Landroid/content/ComponentName;".to_owned();
+                            let p = match o.fields.get(&(c.clone(), "pkg".into())) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => self.package.clone(),
+                            };
+                            let cl = match o.fields.get(&(c, "cls".into())) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            (p, cl)
+                        },
+                    );
+                let out = match sig.name.as_str() {
+                    "getPackageName" => pkg,
+                    "getClassName" | "getShortClassName" => cls,
+                    _ => format!("{pkg}/{cls}"),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(out)))));
+            }
+            (
+                "Landroid/graphics/Rect;",
+                "<init>",
+                "()V" | "(IIII)V" | "(Landroid/graphics/Rect;)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    let (l, t, r, b) = if sig.proto == "(IIII)V" {
+                        (
+                            args.get(1).map_or(0, Value::as_i32),
+                            args.get(2).map_or(0, Value::as_i32),
+                            args.get(3).map_or(0, Value::as_i32),
+                            args.get(4).map_or(0, Value::as_i32),
+                        )
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    if let Some(obj) = self.heap.get_mut(*id) {
+                        let c = "Landroid/graphics/Rect;".to_owned();
+                        obj.fields.insert((c.clone(), "left".into()), Value::Int(l));
+                        obj.fields.insert((c.clone(), "top".into()), Value::Int(t));
+                        obj.fields
+                            .insert((c.clone(), "right".into()), Value::Int(r));
+                        obj.fields.insert((c, "bottom".into()), Value::Int(b));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Rect;", "set", "(IIII)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/graphics/Rect;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "left".into()),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "top".into()),
+                        Value::Int(args.get(2).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "right".into()),
+                        Value::Int(args.get(3).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c, "bottom".into()),
+                        Value::Int(args.get(4).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Rect;", "width" | "height", "()I") => {
+                let v = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or(0, |o| {
+                        let c = "Landroid/graphics/Rect;".to_owned();
+                        if sig.name == "width" {
+                            let r = o
+                                .fields
+                                .get(&(c.clone(), "right".into()))
+                                .map_or(0, Value::as_i32);
+                            let l = o.fields.get(&(c, "left".into())).map_or(0, Value::as_i32);
+                            r.saturating_sub(l)
+                        } else {
+                            let b = o
+                                .fields
+                                .get(&(c.clone(), "bottom".into()))
+                                .map_or(0, Value::as_i32);
+                            let t = o.fields.get(&(c, "top".into())).map_or(0, Value::as_i32);
+                            b.saturating_sub(t)
+                        }
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            ("Landroid/graphics/Rect;", "isEmpty", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/widget/ImageView;",
+                "setImageDrawable" | "setImageResource" | "setImageBitmap" | "setImageTintList"
+                | "setScaleType" | "setColorFilter",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/View;",
+                "getPaddingLeft" | "getPaddingTop" | "getPaddingRight" | "getPaddingBottom"
+                | "getPaddingStart" | "getPaddingEnd" | "getLeft" | "getTop" | "getRight"
+                | "getBottom",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "getBackground", "()Landroid/graphics/drawable/Drawable;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/View;", "requestFocus", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/view/View;", "onFinishInflate", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "getViewTreeObserver", "()Landroid/view/ViewTreeObserver;") => {
+                let vto = self.alloc("Landroid/view/ViewTreeObserver;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(vto)))));
+            }
+            ("Landroid/view/ViewTreeObserver;", "isAlive", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/view/ViewTreeObserver;",
+                "addOnPreDrawListener"
+                | "removeOnPreDrawListener"
+                | "addOnGlobalLayoutListener"
+                | "removeOnGlobalLayoutListener"
+                | "removeGlobalOnLayoutListener"
+                | "addOnDrawListener"
+                | "removeOnDrawListener"
+                | "addOnGlobalFocusChangeListener"
+                | "removeOnGlobalFocusChangeListener"
+                | "addOnScrollChangedListener"
+                | "removeOnScrollChangedListener"
+                | "addOnTouchModeChangeListener"
+                | "removeOnTouchModeChangeListener"
+                | "addOnWindowFocusChangeListener"
+                | "removeOnWindowFocusChangeListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View$MeasureSpec;", "makeMeasureSpec", "(II)I") => {
+                let sz = args.first().map_or(0, Value::as_i32);
+                let mode = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (sz & 0x3fff_ffff) | (mode & !0x3fff_ffff),
+                )))));
+            }
+            ("Landroid/view/View$MeasureSpec;", "getMode", "(I)I") => {
+                let ms = args.first().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    ms & !0x3fff_ffff,
+                )))));
+            }
+            ("Landroid/view/View$MeasureSpec;", "getSize", "(I)I") => {
+                let ms = args.first().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    ms & 0x3fff_ffff,
+                )))));
             }
             ("Landroid/content/Context;", "getString", "(I)Ljava/lang/String;")
             | ("Landroid/app/Activity;", "getString", "(I)Ljava/lang/String;") => {
@@ -5997,7 +11035,8 @@ impl<'a> Vm<'a> {
                     );
                     return Ok(Some(CallOutcome::Stopped));
                 };
-                match arsc_label::resolve_string(table, id) {
+                let _ = table;
+                match self.resolve_arsc_string(id).unwrap() {
                     Ok(text) => {
                         self.record_call(format!("hook getString({id:#010x}) -> {text:?}"));
                         return Ok(Some(CallOutcome::Returned(Some(Value::Str(text)))));
@@ -6037,12 +11076,87 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
-            ("Landroid/os/Handler;", "<init>", "()V")
-            | ("Landroid/os/Handler;", "<init>", "(Landroid/os/Looper;)V") => {
+            ("Landroid/os/Looper;", "myQueue" | "getQueue", "()Landroid/os/MessageQueue;") => {
+                let qid = self.alloc("Landroid/os/MessageQueue;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(qid)))));
+            }
+            (
+                "Landroid/os/Looper;",
+                "prepare" | "prepareMainLooper" | "quit" | "quitSafely",
+                "()V",
+            )
+            | (
+                "Landroid/os/MessageQueue;",
+                "addIdleHandler" | "removeIdleHandler",
+                "(Landroid/os/MessageQueue$IdleHandler;)V",
+            ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/os/Handler;", "post", "(Ljava/lang/Runnable;)Z")
-            | ("Landroid/os/Handler;", "postDelayed", "(Ljava/lang/Runnable;J)Z") => {
+            (
+                "Landroid/os/HandlerThread;",
+                "<init>",
+                "(Ljava/lang/String;)V" | "(Ljava/lang/String;I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    let tname = args
+                        .get(1)
+                        .cloned()
+                        .unwrap_or_else(|| Value::Str(format!("HandlerThread-{id}")));
+                    if let Some(obj) = self.heap.get_mut(*id) {
+                        let cls = "Ljava/lang/Thread;".to_owned();
+                        obj.fields.insert((cls.clone(), "name".into()), tname);
+                        obj.fields.insert((cls, "daemon".into()), Value::Int(1));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/HandlerThread;", "getLooper", "()Landroid/os/Looper;") => {
+                let lid = self.alloc("Landroid/os/Looper;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/os/HandlerThread;", "getThreadId", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(2)))));
+            }
+            ("Landroid/os/HandlerThread;", "quit" | "quitSafely", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/Handler;", "<init>", "()V")
+            | ("Landroid/os/Handler;", "<init>", "(Landroid/os/Looper;)V")
+            | (
+                "Landroid/os/Handler;",
+                "<init>",
+                "(Landroid/os/Looper;Landroid/os/Handler$Callback;Z)V",
+            )
+            | (
+                "Landroid/os/Handler;",
+                "<init>",
+                "(Landroid/os/Looper;Landroid/os/Handler$Callback;)V",
+            )
+            | ("Landroid/os/Handler;", "<init>", "(Landroid/os/Handler$Callback;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/Handler;",
+                "createAsync",
+                "(Landroid/os/Looper;)Landroid/os/Handler;"
+                | "(Landroid/os/Looper;Landroid/os/Handler$Callback;)Landroid/os/Handler;",
+            ) => {
+                let hid = self.alloc("Landroid/os/Handler;")?;
+                self.record_call(format!("hook Handler.createAsync() -> obj#{hid}"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(hid)))));
+            }
+            ("Landroid/os/Handler;", "getLooper", "()Landroid/os/Looper;") => {
+                let lid = if let Some(existing) = self.main_looper_obj {
+                    existing
+                } else {
+                    let id = self.alloc("Landroid/os/Looper;")?;
+                    self.main_looper_obj = Some(id);
+                    id
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/os/Handler;", "post" | "postAtFrontOfQueue", "(Ljava/lang/Runnable;)Z")
+            | ("Landroid/os/Handler;", "postDelayed" | "postAtTime", "(Ljava/lang/Runnable;J)Z") => {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
                 {
@@ -6064,8 +11178,135 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
+            ("Landroid/os/Handler;", "removeCallbacksAndMessages", "(Ljava/lang/Object;)V")
+            | ("Landroid/os/Handler;", "removeMessages", "(I)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Landroid/os/Handler;", "hasMessages", "(I)Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/os/Handler;",
+                "sendEmptyMessage"
+                | "sendEmptyMessageDelayed"
+                | "sendEmptyMessageAtTime"
+                | "sendMessage"
+                | "sendMessageDelayed"
+                | "sendMessageAtFrontOfQueue",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/Handler;", "obtainMessage", _)
+            | ("Landroid/os/Message;", "obtain", _) => {
+                let mid = self.alloc("Landroid/os/Message;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            ("Landroid/os/Message;", "sendToTarget" | "recycle" | "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/Trace;",
+                "beginSection" | "endSection" | "beginAsyncSection" | "endAsyncSection"
+                | "setCounter",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Trace;", "isEnabled", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/Binder;", "flushPendingCommands", "()V")
+            | ("Landroid/os/Binder;", "restoreCallingIdentity", "(J)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Binder;", "clearCallingIdentity", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            ("Landroid/os/Binder;", "getCallingPid", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/Binder;", "getCallingUid", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(10_000)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getIdentifier",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/res/AssetManager;",
+                "open",
+                "(Ljava/lang/String;)Ljava/io/InputStream;"
+                | "(Ljava/lang/String;I)Ljava/io/InputStream;",
+            ) => {
+                let p = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let exc = self.alloc_exception("Ljava/io/FileNotFoundException;", &p)?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "setTypeface"
+                | "setTextSize"
+                | "setTextColor"
+                | "setTextAppearance"
+                | "setEllipsize"
+                | "setGravity"
+                | "setMaxLines"
+                | "setSingleLine"
+                | "setAllCaps"
+                | "setIncludeFontPadding",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/graphics/Paint;",
+                "<init>",
+                "()V" | "(I)V" | "(Landroid/graphics/Paint;)V",
+            )
+            | (
+                "Landroid/graphics/Paint;",
+                "setColor" | "setAlpha" | "setAntiAlias" | "setStyle" | "setStrokeWidth",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/KeyguardManager;",
+                "isKeyguardLocked" | "isDeviceLocked" | "isKeyguardSecure",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/PendingIntent;", "getCreatorPackage", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/PendingIntent;", "getCreatorUid", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(10_000)))));
+            }
+            (
+                "Landroid/app/PendingIntent;",
+                "getActivity" | "getBroadcast" | "getService" | "getForegroundService",
+                _,
+            ) => {
+                let pid = self.alloc("Landroid/app/PendingIntent;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Landroid/app/PendingIntent;",
+                "getIntentSender",
+                "()Landroid/content/IntentSender;",
+            ) => {
+                let sid = self.alloc("Landroid/content/IntentSender;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            ("Landroid/app/PendingIntent;", "send" | "cancel" | "writeToParcel", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Ljava/util/Arrays;", "toString", _) => {
                 let text = match args.first() {
@@ -6121,11 +11362,67 @@ impl<'a> Vm<'a> {
                 let v = arg_wide(args, 0) as i64;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(v.to_string())))));
             }
+            (
+                "Ljava/lang/Long;",
+                "parseLong",
+                "(Ljava/lang/String;)J" | "(Ljava/lang/String;I)J",
+            ) => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NumberFormatException;",
+                        "Long.parseLong(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let radix = if sig.proto == "(Ljava/lang/String;I)J" {
+                    args.get(1).map_or(10, Value::as_i32)
+                } else {
+                    10
+                };
+                if !(2..=36).contains(&radix) {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NumberFormatException;", "invalid radix")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let Ok(v) = i64::from_str_radix(s.trim(), radix as u32) else {
+                    let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(v as u64)))));
+            }
             ("Ljava/lang/Long;", "toHexString", "(J)Ljava/lang/String;") => {
                 let v = arg_wide(args, 0);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(format!(
                     "{v:x}"
                 ))))));
+            }
+            ("Ljava/lang/Long;", "<init>", "(J)V" | "(Ljava/lang/String;)V") => {
+                let Some(&Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Long.<init>")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let v = if sig.proto == "(J)V" {
+                    arg_wide(args, 1)
+                } else {
+                    let Some(Value::Str(s)) = args.get(1) else {
+                        let exc =
+                            self.alloc_exception("Ljava/lang/NumberFormatException;", "null")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let Ok(parsed) = s.parse::<i64>() else {
+                        let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    parsed as u64
+                };
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Long;".to_owned(), "value".to_owned()),
+                        Value::Wide(v),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Ljava/lang/Long;", "valueOf", "(J)Ljava/lang/Long;") => {
                 let v = arg_wide(args, 0);
@@ -6238,6 +11535,106 @@ impl<'a> Vm<'a> {
                     .handle_arrays_copy_of(caller_class, caller_method, caller_pc, args, true)
                     .map(Some);
             }
+            ("Ljava/util/Arrays;", "sort", _) => {
+                let Some(&Value::Arr(aid)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "Arrays.sort(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if self.arrays[aid].is_wide {
+                    let desc = self.arrays[aid].desc.clone();
+                    if desc == "[D" {
+                        self.arrays[aid]
+                            .wide_items
+                            .sort_by(|a, b| f64::from_bits(*a).total_cmp(&f64::from_bits(*b)));
+                    } else {
+                        self.arrays[aid]
+                            .wide_items
+                            .sort_by(|a, b| (*a as i64).cmp(&(*b as i64)));
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                let desc = self.arrays[aid].desc.clone();
+                let total_len = self.arrays[aid].items.len();
+                let (from, to, cmp_opt) = match sig.proto.as_str() {
+                    "([III)V"
+                    | "([Ljava/lang/Object;II)V"
+                    | "([BII)V"
+                    | "([CII)V"
+                    | "([FII)V"
+                    | "([SII)V" => (
+                        args.get(1).map_or(0, Value::as_i32),
+                        args.get(2).map_or(0, Value::as_i32),
+                        None,
+                    ),
+                    "([Ljava/lang/Object;Ljava/util/Comparator;)V" => {
+                        (0, total_len as i32, args.get(1))
+                    }
+                    "([Ljava/lang/Object;IILjava/util/Comparator;)V" => (
+                        args.get(1).map_or(0, Value::as_i32),
+                        args.get(2).map_or(0, Value::as_i32),
+                        args.get(3),
+                    ),
+                    _ => (0, total_len as i32, None),
+                };
+                if from < 0 || to < from || (to as usize) > total_len {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                        "Arrays.sort range",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let (f, t) = (from as usize, to as usize);
+                if desc == "[F" {
+                    self.arrays[aid].items[f..t].sort_by(|a, b| {
+                        f32::from_bits(a.as_i32() as u32)
+                            .total_cmp(&f32::from_bits(b.as_i32() as u32))
+                    });
+                } else if matches!(desc.as_str(), "[I" | "[B" | "[S" | "[C") {
+                    self.arrays[aid].items[f..t].sort_by_key(Value::as_i32);
+                } else {
+                    let mut sub = self.arrays[aid].items[f..t].to_vec();
+                    if let Some(out) = self.sort_object_values(
+                        &mut sub,
+                        cmp_opt,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        return Ok(Some(out));
+                    }
+                    self.arrays[aid].items[f..t].clone_from_slice(&sub);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Arrays;", "binarySearch", _) => {
+                let Some(&Value::Arr(aid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "binarySearch")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mut found: Option<usize> = None;
+                if self.arrays[aid].is_wide {
+                    let key = arg_wide(args, 1);
+                    found = self.arrays[aid].wide_items.iter().position(|w| *w == key);
+                } else if let Some(key) = args.get(1) {
+                    let snap = self.arrays[aid].items.clone();
+                    found = snap.iter().position(|x| self.values_equal(x, key, 0));
+                }
+                let ret = found.map_or(-1, |i| i as i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(ret)))));
+            }
+            ("Ljava/util/Arrays;", "deepEquals", "([Ljava/lang/Object;[Ljava/lang/Object;)Z") => {
+                let eq = match (args.first(), args.get(1)) {
+                    (Some(a), Some(b)) => self.values_equal(a, b, 0),
+                    _ => false,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Ljava/util/Arrays;", "deepHashCode", "([Ljava/lang/Object;)I") => {
+                return Ok(Some(self.handle_arrays_hash(args)));
+            }
             ("Ljava/lang/System;", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
                 return self
                     .handle_system_arraycopy(caller_class, caller_method, caller_pc, args)
@@ -6278,6 +11675,151 @@ impl<'a> Vm<'a> {
                     "hook Resources.getConfiguration() -> obj#{cid} (portrait, uiMode=0x11, 160dpi)"
                 ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/content/res/Configuration;",
+                "<init>",
+                "()V" | "(Landroid/content/res/Configuration;)V",
+            ) => {
+                if let Some(Value::Obj(cid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*cid)
+                {
+                    let cls = "Landroid/content/res/Configuration;".to_owned();
+                    obj.fields
+                        .insert((cls.clone(), "orientation".into()), Value::Int(1));
+                    obj.fields
+                        .insert((cls.clone(), "uiMode".into()), Value::Int(0x11));
+                    obj.fields
+                        .insert((cls.clone(), "densityDpi".into()), Value::Int(160));
+                    obj.fields
+                        .insert((cls.clone(), "screenWidthDp".into()), Value::Int(360));
+                    obj.fields
+                        .insert((cls.clone(), "screenHeightDp".into()), Value::Int(640));
+                    obj.fields.insert(
+                        (cls, "fontScale".into()),
+                        Value::Int(1.0f32.to_bits() as i32),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/res/Configuration;",
+                "setLocale" | "setLayoutDirection" | "setLocales" | "setTo",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/res/Configuration;", "getLayoutDirection", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/content/res/Configuration;", "getLocales", "()Landroid/os/LocaleList;") => {
+                let lid = self.alloc("Landroid/os/LocaleList;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/os/LocaleList;",
+                "getDefault" | "getAdjustedDefault" | "getEmptyLocaleList",
+                "()Landroid/os/LocaleList;",
+            )
+            | (
+                "Landroid/os/LocaleList;",
+                "forLanguageTags",
+                "(Ljava/lang/String;)Landroid/os/LocaleList;",
+            ) => {
+                let lid = self.alloc("Landroid/os/LocaleList;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/os/LocaleList;", "<init>", "([Ljava/util/Locale;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/LocaleList;", "size", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/LocaleList;", "isEmpty", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/LocaleList;", "get", "(I)Ljava/util/Locale;") => {
+                let id = self.alloc("Ljava/util/Locale;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/os/LocaleList;", "toLanguageTags", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "en-US".into(),
+                )))));
+            }
+            ("Landroid/os/LocaleList;", "setDefault", "(Landroid/os/LocaleList;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/res/Configuration;",
+                "diff" | "updateFrom",
+                "(Landroid/content/res/Configuration;)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/res/Configuration;",
+                "equals",
+                "(Landroid/content/res/Configuration;)Z",
+            ) => {
+                let eq = !args.get(1).is_none_or(Value::is_null_ref);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Landroid/content/res/Configuration;", "isLayoutSizeAtLeast", "(I)Z") => {
+                let req = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    req <= 2,
+                ))))));
+            }
+            ("Landroid/os/Looper;", "setMessageLogging", "(Landroid/util/Printer;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/StrictMode;",
+                "allowThreadDiskReads" | "allowThreadDiskWrites" | "getThreadPolicy",
+                "()Landroid/os/StrictMode$ThreadPolicy;",
+            ) => {
+                let pid = self.alloc("Landroid/os/StrictMode$ThreadPolicy;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Landroid/os/StrictMode;", "getVmPolicy", "()Landroid/os/StrictMode$VmPolicy;") => {
+                let pid = self.alloc("Landroid/os/StrictMode$VmPolicy;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Landroid/os/StrictMode;", "setThreadPolicy" | "setVmPolicy" | "noteSlowCall", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/StrictMode$ThreadPolicy$Builder;"
+                | "Landroid/os/StrictMode$VmPolicy$Builder;",
+                "<init>",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/StrictMode$ThreadPolicy$Builder;",
+                "build",
+                "()Landroid/os/StrictMode$ThreadPolicy;",
+            ) => {
+                let pid = self.alloc("Landroid/os/StrictMode$ThreadPolicy;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Landroid/os/StrictMode$VmPolicy$Builder;",
+                "build",
+                "()Landroid/os/StrictMode$VmPolicy;",
+            ) => {
+                let pid = self.alloc("Landroid/os/StrictMode$VmPolicy;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Landroid/os/StrictMode$ThreadPolicy$Builder;"
+                | "Landroid/os/StrictMode$VmPolicy$Builder;",
+                _,
+                _,
+            ) if sig.proto.ends_with("Builder;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
             ("Ljava/lang/ThreadLocal;" | "Ljava/lang/InheritableThreadLocal;", "<init>", "()V") => {
                 self.record_call(format!("hook {}.<init>()", class_name_dotted(&sig.class)));
@@ -6339,9 +11881,130 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Ljava/util/AbstractCollection;", "<init>", "()V") => {
-                self.record_call("hook AbstractCollection.<init>()".into());
+            (
+                "Ljava/util/AbstractCollection;"
+                | "Ljava/util/AbstractSet;"
+                | "Ljava/util/AbstractList;"
+                | "Ljava/util/AbstractSequentialList;"
+                | "Ljava/util/AbstractQueue;"
+                | "Ljava/util/AbstractMap;",
+                "<init>",
+                "()V",
+            ) => {
+                self.record_call(format!("hook {}.<init>()", class_name_dotted(&sig.class)));
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/ArrayList;"
+                | "Ljava/util/concurrent/CopyOnWriteArrayList;"
+                | "Ljava/util/HashSet;"
+                | "Ljava/util/LinkedHashSet;"
+                | "Ljava/util/TreeSet;",
+                "<init>",
+                "(Ljava/util/Collection;)V",
+            ) if args.get(1).is_some_and(|v| match v {
+                Value::Obj(src) => {
+                    !self.lists.contains_key(src)
+                        && !self.sets.contains_key(src)
+                        && !self.deques.contains_key(src)
+                }
+                _ => false,
+            }) =>
+            {
+                let Some(&Value::Obj(id)) = args.first() else {
+                    return Ok(None);
+                };
+                let src_val = args[1].clone();
+                let items = match self.drain_guest_collection(
+                    &src_val,
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    depth,
+                )? {
+                    Ok(v) => v,
+                    Err(other) => return Ok(Some(other)),
+                };
+                if sig.class.ends_with("List;") {
+                    self.lists.insert(id, items);
+                } else {
+                    let mut uniq = Vec::new();
+                    for item in items {
+                        if !uniq.iter().any(|x: &Value| x.same_ref(&item)) {
+                            uniq.push(item);
+                        }
+                    }
+                    self.sets.insert(id, uniq);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/ArrayList;"
+                | "Ljava/util/Collection;"
+                | "Ljava/util/List;"
+                | "Ljava/util/Set;"
+                | "Ljava/util/HashSet;"
+                | "Ljava/util/LinkedHashSet;",
+                "removeIf",
+                "(Ljava/util/function/Predicate;)Z",
+            ) => {
+                let Some(&Value::Obj(cid)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "removeIf on null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(pred) = args.get(1).cloned() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "removeIf(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if pred.is_null_ref() {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "removeIf(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let snapshot = if let Some(l) = self.lists.get(&cid) {
+                    l.clone()
+                } else if let Some(s) = self.sets.get(&cid) {
+                    s.clone()
+                } else {
+                    Vec::new()
+                };
+                let test_sig = MethodSig {
+                    class: "Ljava/util/function/Predicate;".into(),
+                    name: "test".into(),
+                    proto: "(Ljava/lang/Object;)Z".into(),
+                };
+                let mut kept = Vec::with_capacity(snapshot.len());
+                let mut removed = false;
+                for item in snapshot {
+                    let should_remove = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &test_sig,
+                        &[pred.clone(), item.clone()],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v.as_i32() != 0,
+                        CallOutcome::Returned(None) => false,
+                        other => return Ok(Some(other)),
+                    };
+                    if should_remove {
+                        removed = true;
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                if let Some(l) = self.lists.get_mut(&cid) {
+                    *l = kept;
+                } else if let Some(s) = self.sets.get_mut(&cid) {
+                    *s = kept;
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    removed,
+                ))))));
             }
             (
                 "Landroid/util/TypedValue;",
@@ -6494,11 +12157,555 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(text))));
             }
+            ("Ljava/lang/StringBuilder;", "setCharAt", "(IC)V") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "StringBuilder null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let ch_u16 = (args.get(2).map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                let cur = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/StringBuilder;".into(), "buf".into()))
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut units: Vec<u16> = cur.encode_utf16().collect();
+                if idx < 0 || (idx as usize) >= units.len() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/StringIndexOutOfBoundsException;",
+                        "setCharAt",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                units[idx as usize] = ch_u16;
+                let next = String::from_utf16_lossy(&units);
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/StringBuilder;".into(), "buf".into()),
+                        Value::Str(next),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/StringBuilder;", "setLength", "(I)V") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "StringBuilder null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let new_len = args.get(1).map_or(-1, Value::as_i32);
+                if new_len < 0 {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/StringIndexOutOfBoundsException;",
+                        "setLength < 0",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let new_len = (new_len as usize).min(MAX_STRING_BYTES);
+                let cur = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/StringBuilder;".into(), "buf".into()))
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut units: Vec<u16> = cur.encode_utf16().collect();
+                units.resize(new_len, 0);
+                let next = String::from_utf16_lossy(&units);
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/StringBuilder;".into(), "buf".into()),
+                        Value::Str(next),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/StringBuilder;", "deleteCharAt", "(I)Ljava/lang/StringBuilder;")
+            | ("Ljava/lang/StringBuilder;", "delete", "(II)Ljava/lang/StringBuilder;") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "StringBuilder null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cur = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/StringBuilder;".into(), "buf".into()))
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut units: Vec<u16> = cur.encode_utf16().collect();
+                if sig.name == "deleteCharAt" {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    if idx < 0 || (idx as usize) >= units.len() {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/StringIndexOutOfBoundsException;",
+                            "deleteCharAt",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    units.remove(idx as usize);
+                } else {
+                    let start = args.get(1).map_or(-1, Value::as_i32);
+                    let end = args.get(2).map_or(-1, Value::as_i32);
+                    if start < 0 || (start as usize) > units.len() || start > end {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/StringIndexOutOfBoundsException;",
+                            "delete",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let end_clamped = (end as usize).min(units.len());
+                    units.drain(start as usize..end_clamped);
+                }
+                let next = String::from_utf16_lossy(&units);
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/StringBuilder;".into(), "buf".into()),
+                        Value::Str(next),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*id)))));
+            }
+            ("Ljava/lang/StringBuilder;", "appendCodePoint", "(I)Ljava/lang/StringBuilder;") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "StringBuilder null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cp = args.get(1).map_or(0, Value::as_i32) as u32;
+                let Some(ch) = char::from_u32(cp) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IllegalArgumentException;",
+                        "invalid codePoint",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    let key = ("Ljava/lang/StringBuilder;".into(), "buf".into());
+                    let mut cur = match obj.fields.get(&key) {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    if cur.len() + ch.len_utf8() <= MAX_STRING_BYTES {
+                        cur.push(ch);
+                    }
+                    obj.fields.insert(key, Value::Str(cur));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*id)))));
+            }
+            ("Ljava/lang/StringBuilder;", "insert", _)
+                if sig.proto.ends_with(")Ljava/lang/StringBuilder;") =>
+            {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "StringBuilder null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let piece = if sig.proto.starts_with("(IC)") {
+                    let u = (args.get(2).map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                    String::from_utf16_lossy(&[u])
+                } else if sig.proto.starts_with("(IZ)") {
+                    if args.get(2).map_or(0, Value::as_i32) != 0 {
+                        "true".into()
+                    } else {
+                        "false".into()
+                    }
+                } else {
+                    args.get(2)
+                        .map_or_else(|| "null".into(), |v| self.value_to_java_string(v))
+                };
+                let cur = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/StringBuilder;".into(), "buf".into()))
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut units: Vec<u16> = cur.encode_utf16().collect();
+                if idx < 0 || (idx as usize) > units.len() {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/StringIndexOutOfBoundsException;", "insert")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let piece_units: Vec<u16> = piece.encode_utf16().collect();
+                if units.len() + piece_units.len() <= MAX_STRING_BYTES {
+                    units.splice(idx as usize..idx as usize, piece_units);
+                }
+                let next = String::from_utf16_lossy(&units);
+                if let Some(obj) = self.heap.get_mut(*id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/StringBuilder;".into(), "buf".into()),
+                        Value::Str(next),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*id)))));
+            }
+            ("Ljava/lang/String;", "codePointAt" | "codePointBefore", "(I)I")
+            | (
+                "Ljava/lang/Character;",
+                "codePointAt" | "codePointBefore",
+                "(Ljava/lang/CharSequence;I)I",
+            ) => {
+                let Some(recv) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "codePointAt null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if recv.is_null_ref() {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "codePointAt null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(recv);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let is_before = sig.name == "codePointBefore";
+                if (!is_before && (idx < 0 || (idx as usize) >= units.len()))
+                    || (is_before && (idx <= 0 || (idx as usize) > units.len()))
+                {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/StringIndexOutOfBoundsException;",
+                        &format!("index={idx}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let cp = if !is_before {
+                    let i = idx as usize;
+                    let u0 = units[i];
+                    if (0xD800..=0xDBFF).contains(&u0)
+                        && let Some(&u1) = units.get(i + 1)
+                        && (0xDC00..=0xDFFF).contains(&u1)
+                    {
+                        0x1_0000 + (((u32::from(u0) - 0xD800) << 10) | (u32::from(u1) - 0xDC00))
+                    } else {
+                        u32::from(u0)
+                    }
+                } else {
+                    let i = idx as usize - 1;
+                    let u1 = units[i];
+                    if (0xDC00..=0xDFFF).contains(&u1)
+                        && i > 0
+                        && (0xD800..=0xDBFF).contains(&units[i - 1])
+                    {
+                        let u0 = units[i - 1];
+                        0x1_0000 + (((u32::from(u0) - 0xD800) << 10) | (u32::from(u1) - 0xDC00))
+                    } else {
+                        u32::from(u1)
+                    }
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cp as i32)))));
+            }
+            ("Ljava/lang/String;", "codePointCount", "(II)I") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "codePointCount")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let begin = args.get(1).map_or(-1, Value::as_i32);
+                let end = args.get(2).map_or(-1, Value::as_i32);
+                if begin < 0 || begin > end || (end as usize) > units.len() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IndexOutOfBoundsException;",
+                        "codePointCount",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let mut count = 0i32;
+                let mut i = begin as usize;
+                let e = end as usize;
+                while i < e {
+                    count += 1;
+                    if (0xD800..=0xDBFF).contains(&units[i])
+                        && i + 1 < e
+                        && (0xDC00..=0xDFFF).contains(&units[i + 1])
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(count)))));
+            }
+            ("Ljava/lang/String;", "offsetByCodePoints", "(II)I") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "offsetByCodePoints",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let off = args.get(2).map_or(0, Value::as_i32);
+                if idx < 0 || (idx as usize) > units.len() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/IndexOutOfBoundsException;",
+                        "offsetByCodePoints",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let mut cur = idx as usize;
+                if off >= 0 {
+                    for _ in 0..off {
+                        if cur >= units.len() {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "offsetByCodePoints",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if (0xD800..=0xDBFF).contains(&units[cur])
+                            && cur + 1 < units.len()
+                            && (0xDC00..=0xDFFF).contains(&units[cur + 1])
+                        {
+                            cur += 2;
+                        } else {
+                            cur += 1;
+                        }
+                    }
+                } else {
+                    for _ in 0..(-off) {
+                        if cur == 0 {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                "offsetByCodePoints",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        cur -= 1;
+                        if (0xDC00..=0xDFFF).contains(&units[cur])
+                            && cur > 0
+                            && (0xD800..=0xDBFF).contains(&units[cur - 1])
+                        {
+                            cur -= 1;
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cur as i32)))));
+            }
+            ("Ljava/lang/String;", "intern", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Ljava/lang/String;", "compareToIgnoreCase", "(Ljava/lang/String;)I") => {
+                let (Some(Value::Str(a)), Some(Value::Str(b))) = (args.first(), args.get(1)) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "compareToIgnoreCase",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cmp = match a.to_lowercase().cmp(&b.to_lowercase()) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cmp)))));
+            }
+            (
+                "Ljava/lang/String;",
+                "contentEquals",
+                "(Ljava/lang/CharSequence;)Z" | "(Ljava/lang/StringBuffer;)Z",
+            ) => {
+                let Some(Value::Str(a)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "contentEquals")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(other) = args.get(1) else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                };
+                if other.is_null_ref() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "contentEquals(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let eq = *a == self.value_to_java_string(other);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Ljava/lang/String;", "getChars", "(II[CI)V") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "getChars")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let src_begin = args.get(1).map_or(-1, Value::as_i32);
+                let src_end = args.get(2).map_or(-1, Value::as_i32);
+                let Some(&Value::Arr(aid)) = args.get(3) else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "getChars dst null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let dst_begin = args.get(4).map_or(-1, Value::as_i32);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let count = (src_end - src_begin).max(0) as usize;
+                if src_begin < 0
+                    || src_begin > src_end
+                    || (src_end as usize) > units.len()
+                    || dst_begin < 0
+                    || (dst_begin as usize) + count > self.arrays[aid].items.len()
+                {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/IndexOutOfBoundsException;", "getChars")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                for (i, &u) in units[src_begin as usize..src_end as usize]
+                    .iter()
+                    .enumerate()
+                {
+                    self.arrays[aid].items[dst_begin as usize + i] = Value::Int(i32::from(u));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/lang/String;",
+                "copyValueOf",
+                "([C)Ljava/lang/String;" | "([CII)Ljava/lang/String;",
+            ) => {
+                let Some(&Value::Arr(aid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "copyValueOf")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (off, count) = if sig.proto == "([C)Ljava/lang/String;" {
+                    (0usize, self.arrays[aid].items.len())
+                } else {
+                    let o = args.get(1).map_or(0, Value::as_i32).max(0) as usize;
+                    let c = args.get(2).map_or(0, Value::as_i32).max(0) as usize;
+                    (o, c)
+                };
+                let end = (off + count).min(self.arrays[aid].items.len());
+                let units: Vec<u16> = self.arrays[aid].items[off.min(end)..end]
+                    .iter()
+                    .map(|v| (v.as_i32() & 0xFFFF) as u16)
+                    .collect();
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    String::from_utf16_lossy(&units),
+                )))));
+            }
+            (
+                "Ljava/lang/String;",
+                "regionMatches",
+                "(ILjava/lang/String;II)Z" | "(ZILjava/lang/String;II)Z",
+            ) => {
+                let Some(Value::Str(a)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "regionMatches")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (ignore_case, toff, other_opt, ooff, len) =
+                    if sig.proto == "(ZILjava/lang/String;II)Z" {
+                        (
+                            args.get(1).map_or(0, Value::as_i32) != 0,
+                            args.get(2).map_or(-1, Value::as_i32),
+                            args.get(3),
+                            args.get(4).map_or(-1, Value::as_i32),
+                            args.get(5).map_or(-1, Value::as_i32),
+                        )
+                    } else {
+                        (
+                            false,
+                            args.get(1).map_or(-1, Value::as_i32),
+                            args.get(2),
+                            args.get(3).map_or(-1, Value::as_i32),
+                            args.get(4).map_or(-1, Value::as_i32),
+                        )
+                    };
+                let Some(Value::Str(b)) = other_opt else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "regionMatches null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let au: Vec<u16> = a.encode_utf16().collect();
+                let bu: Vec<u16> = b.encode_utf16().collect();
+                if toff < 0
+                    || ooff < 0
+                    || len < 0
+                    || (toff as usize) + (len as usize) > au.len()
+                    || (ooff as usize) + (len as usize) > bu.len()
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                }
+                let sa = String::from_utf16_lossy(&au[toff as usize..toff as usize + len as usize]);
+                let sb = String::from_utf16_lossy(&bu[ooff as usize..ooff as usize + len as usize]);
+                let eq = if ignore_case {
+                    sa.to_lowercase() == sb.to_lowercase()
+                } else {
+                    sa == sb
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Ljava/lang/String;", "replace", "(CC)Ljava/lang/String;") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "String.replace")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let old_u16 = (args.get(1).map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                let new_u16 = (args.get(2).map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                let units: Vec<u16> = s
+                    .encode_utf16()
+                    .map(|u| if u == old_u16 { new_u16 } else { u })
+                    .collect();
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    String::from_utf16_lossy(&units),
+                )))));
+            }
             ("Ljava/lang/String;", "equals", "(Ljava/lang/Object;)Z") => {
                 let eq = matches!(
                     (args.first(), args.get(1)),
                     (Some(Value::Str(a)), Some(Value::Str(b))) if a == b
                 );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
+            }
+            ("Ljava/lang/String;", "equalsIgnoreCase", "(Ljava/lang/String;)Z") => {
+                let Some(Value::Str(a)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "String.equalsIgnoreCase on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let eq = matches!(args.get(1), Some(Value::Str(b)) if a.to_lowercase() == b.to_lowercase());
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
             }
             ("Ljava/lang/String;", "hashCode", "()I") => {
@@ -6511,32 +12718,50 @@ impl<'a> Vm<'a> {
                     java_string_hash(s),
                 )))));
             }
-            ("Ljava/lang/String;", "length", "()I") => {
-                let Some(Value::Str(s)) = args.first() else {
+            ("Ljava/lang/String;" | "Ljava/lang/CharSequence;", "length", "()I") => {
+                let Some(recv) = args.first() else {
                     let exc =
                         self.alloc_exception("Ljava/lang/NullPointerException;", "String.length")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
+                if recv.is_null_ref() {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "String.length")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(recv);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(
                     s.encode_utf16().count() as i32,
                 )))));
             }
-            ("Ljava/lang/String;", "isEmpty", "()Z") => {
-                let Some(Value::Str(s)) = args.first() else {
+            ("Ljava/lang/String;" | "Ljava/lang/CharSequence;", "isEmpty", "()Z") => {
+                let Some(recv) = args.first() else {
                     let exc =
                         self.alloc_exception("Ljava/lang/NullPointerException;", "String.isEmpty")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
+                if recv.is_null_ref() {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "String.isEmpty")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(recv);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
                     s.is_empty(),
                 ))))));
             }
-            ("Ljava/lang/String;", "charAt", "(I)C") => {
-                let Some(Value::Str(s)) = args.first() else {
+            ("Ljava/lang/String;" | "Ljava/lang/CharSequence;", "charAt", "(I)C") => {
+                let Some(recv) = args.first() else {
                     let exc =
                         self.alloc_exception("Ljava/lang/NullPointerException;", "String.charAt")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
+                if recv.is_null_ref() {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "String.charAt")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(recv);
                 let idx = args.get(1).map_or(0, Value::as_i32);
                 let units: Vec<u16> = s.encode_utf16().collect();
                 if idx < 0 || (idx as usize) >= units.len() {
@@ -6549,6 +12774,58 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
                     units[idx as usize],
                 ))))));
+            }
+            (
+                "Ljava/lang/String;" | "Ljava/lang/CharSequence;",
+                "subSequence",
+                "(II)Ljava/lang/CharSequence;",
+            ) => {
+                let Some(recv) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CharSequence.subSequence",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if recv.is_null_ref() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CharSequence.subSequence",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let s = self.value_to_java_string(recv);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let start = args.get(1).map_or(0, Value::as_i32);
+                let end = args.get(2).map_or(0, Value::as_i32);
+                if start < 0 || end < start || (end as usize) > units.len() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/StringIndexOutOfBoundsException;",
+                        &format!("subSequence({start}, {end})"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let out = String::from_utf16_lossy(&units[start as usize..end as usize]);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(out)))));
+            }
+            ("Ljava/lang/CharSequence;", "toString", "()Ljava/lang/String;") => {
+                let Some(recv) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CharSequence.toString",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if recv.is_null_ref() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CharSequence.toString",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    self.value_to_java_string(recv),
+                )))));
             }
             ("Ljava/lang/String;", "substring", "(I)Ljava/lang/String;")
             | ("Ljava/lang/String;", "substring", "(II)Ljava/lang/String;") => {
@@ -6808,7 +13085,11 @@ impl<'a> Vm<'a> {
                 let trimmed = s.trim_matches(|c: char| c <= '\u{0020}').to_owned();
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(trimmed)))));
             }
-            ("Ljava/lang/String;", "toLowerCase", "()Ljava/lang/String;") => {
+            (
+                "Ljava/lang/String;",
+                "toLowerCase",
+                "()Ljava/lang/String;" | "(Ljava/util/Locale;)Ljava/lang/String;",
+            ) => {
                 let Some(Value::Str(s)) = args.first() else {
                     let exc = self.alloc_exception(
                         "Ljava/lang/NullPointerException;",
@@ -6820,7 +13101,11 @@ impl<'a> Vm<'a> {
                     s.to_lowercase(),
                 )))));
             }
-            ("Ljava/lang/String;", "toUpperCase", "()Ljava/lang/String;") => {
+            (
+                "Ljava/lang/String;",
+                "toUpperCase",
+                "()Ljava/lang/String;" | "(Ljava/util/Locale;)Ljava/lang/String;",
+            ) => {
                 let Some(Value::Str(s)) = args.first() else {
                     let exc = self.alloc_exception(
                         "Ljava/lang/NullPointerException;",
@@ -6831,6 +13116,27 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(
                     s.to_uppercase(),
                 )))));
+            }
+            (
+                "Ljava/lang/String;",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"
+                | "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            ) => {
+                let fmt_idx = usize::from(sig.proto.starts_with("(Ljava/util/Locale;"));
+                let Some(Value::Str(fmt_str)) = args.get(fmt_idx).cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "String.format(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let fargs: Vec<Value> = match args.get(fmt_idx + 1) {
+                    Some(Value::Arr(aid)) => self.arrays[*aid].items.clone(),
+                    _ => Vec::new(),
+                };
+                let formatted = self.format_java_string(&fmt_str, &fargs)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(formatted)))));
             }
             ("Ljava/lang/String;", "getBytes", "()[B")
             | ("Ljava/lang/String;", "getBytes", "(Ljava/nio/charset/Charset;)[B") => {
@@ -7030,6 +13336,34 @@ impl<'a> Vm<'a> {
                     a.cmp(&b) as i32
                 )))));
             }
+            ("Ljava/lang/Integer;", "<init>", "(I)V" | "(Ljava/lang/String;)V") => {
+                let Some(&Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Integer.<init>")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let v = if sig.proto == "(I)V" {
+                    args.get(1).map_or(0, Value::as_i32)
+                } else {
+                    let Some(Value::Str(s)) = args.get(1) else {
+                        let exc =
+                            self.alloc_exception("Ljava/lang/NumberFormatException;", "null")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let Ok(parsed) = s.parse::<i32>() else {
+                        let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    parsed
+                };
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Integer;".to_owned(), "value".to_owned()),
+                        Value::Int(v),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
             ("Ljava/lang/Integer;", "valueOf", "(I)Ljava/lang/Integer;") => {
                 let v = args.first().map_or(0, Value::as_i32);
                 let id = self.alloc("Ljava/lang/Integer;")?;
@@ -7075,11 +13409,236 @@ impl<'a> Vm<'a> {
             (
                 "Landroid/content/Context;"
                 | "Landroid/content/ContextWrapper;"
-                | "Landroid/app/Activity;",
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/content/res/Resources$Theme;",
                 "getResources",
                 "()Landroid/content/res/Resources;",
             ) => {
                 return self.handle_get_resources().map(Some);
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getDimensionPixelSize" | "getDimensionPixelOffset",
+                "(I)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(16)))));
+            }
+            ("Landroid/content/res/Resources;", "getDimension", "(I)F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    16.0f32.to_bits() as i32,
+                )))));
+            }
+            ("Landroid/content/res/Resources;", "getInteger", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getColor",
+                "(I)I" | "(ILandroid/content/res/Resources$Theme;)I",
+            )
+            | ("Landroid/content/Context;", "getColor", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    0xFF22_4466u32 as i32,
+                )))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getDrawable",
+                "(I)Landroid/graphics/drawable/Drawable;"
+                | "(ILandroid/content/res/Resources$Theme;)Landroid/graphics/drawable/Drawable;",
+            )
+            | (
+                "Landroid/content/Context;",
+                "getDrawable",
+                "(I)Landroid/graphics/drawable/Drawable;",
+            ) => {
+                let did = self.alloc("Landroid/graphics/drawable/ColorDrawable;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getTheme",
+                "()Landroid/content/res/Resources$Theme;",
+            ) => {
+                let tid = self.alloc("Landroid/content/res/Resources$Theme;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "setTheme",
+                "(I)V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/res/Resources$Theme;",
+                "resolveAttribute",
+                "(ILandroid/util/TypedValue;Z)Z",
+            ) => {
+                if let Some(&Value::Obj(tv_id)) = args.get(2)
+                    && let Some(obj) = self.heap.get_mut(tv_id)
+                {
+                    let c = "Landroid/util/TypedValue;".to_owned();
+                    // TYPE_INT_COLOR_ARGB8 (0x1c) with neutral dark-surface color so Material
+                    // and AppCompat theme attribute lookups succeed deterministically.
+                    obj.fields
+                        .insert((c.clone(), "type".into()), Value::Int(0x1c));
+                    obj.fields.insert(
+                        (c.clone(), "data".into()),
+                        Value::Int(0xFF20_2124u32 as i32),
+                    );
+                    obj.fields.insert((c, "resourceId".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/util/TypedValue;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/TypedValue;", "coerceToString", "()Ljava/lang/CharSequence;") => {
+                let s = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/util/TypedValue;".into(), "string".into()))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                return Ok(Some(CallOutcome::Returned(Some(s))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/res/Resources;"
+                | "Landroid/content/res/Resources$Theme;",
+                "obtainStyledAttributes",
+                _,
+            ) => {
+                let ta = self.alloc("Landroid/content/res/TypedArray;")?;
+                // Detect R.styleable.AppCompatTheme (sorted attr array starting with
+                // android.R.attr.windowIsFloating = 0x01010057) so AppCompatDelegateImpl
+                // sees a valid NoActionBar AppCompat theme during createSubDecor().
+                let is_appcompat_theme = args.iter().skip(1).any(|a| {
+                    if let Value::Arr(aid) = a
+                        && let Some(arr) = self.arrays.get(*aid)
+                    {
+                        arr.items.len() >= 100
+                            && arr.items.first().map(Value::as_i32) == Some(0x0101_0057)
+                    } else {
+                        false
+                    }
+                });
+                if is_appcompat_theme && let Some(obj) = self.heap.get_mut(ta) {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/res/TypedArray;".into(),
+                            "appcompat_theme".into(),
+                        ),
+                        Value::Int(1),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(ta)))));
+            }
+            ("Landroid/content/res/TypedArray;", "recycle" | "close", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/res/TypedArray;", "getValue" | "peekValue", _) => {
+                if sig.proto.ends_with('Z') {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/content/res/TypedArray;", "hasValue" | "hasValueOrEmpty", "(I)Z") => {
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let is_ac = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/content/res/TypedArray;".into(),
+                            "appcompat_theme".into(),
+                        ))
+                    })
+                    .is_some_and(|v| v.as_i32() != 0);
+                // R.styleable.AppCompatTheme_windowActionBar (index 0x75 = 117)
+                let has = is_ac && idx == 0x75;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    has,
+                ))))));
+            }
+            (
+                "Landroid/content/res/TypedArray;",
+                "length" | "getIndexCount" | "getChangingConfigurations" | "getType",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/content/res/TypedArray;", "getBoolean", "(IZ)Z") => {
+                let idx = args.get(1).map_or(-1, Value::as_i32);
+                let def = args.get(2).map_or(0, Value::as_i32);
+                let is_ac = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/content/res/TypedArray;".into(),
+                            "appcompat_theme".into(),
+                        ))
+                    })
+                    .is_some_and(|v| v.as_i32() != 0);
+                // R.styleable.AppCompatTheme_windowNoTitle (index 0x7e = 126) -> true
+                let val = if is_ac && idx == 0x7e { 1 } else { def };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(val)))));
+            }
+            (
+                "Landroid/content/res/TypedArray;",
+                "getResourceId"
+                | "getInt"
+                | "getInteger"
+                | "getColor"
+                | "getDimensionPixelSize"
+                | "getDimensionPixelOffset"
+                | "getLayoutDimension",
+                "(II)I",
+            )
+            | ("Landroid/content/res/TypedArray;", "getDimension" | "getFloat", "(IF)F") => {
+                let def = args.get(2).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(def)))));
+            }
+            (
+                "Landroid/content/res/TypedArray;",
+                "getString" | "getNonResourceString",
+                "(I)Ljava/lang/String;",
+            )
+            | ("Landroid/content/res/TypedArray;", "getText", "(I)Ljava/lang/CharSequence;")
+            | (
+                "Landroid/content/res/TypedArray;",
+                "getDrawable",
+                "(I)Landroid/graphics/drawable/Drawable;",
+            )
+            | (
+                "Landroid/content/res/TypedArray;",
+                "getColorStateList",
+                "(I)Landroid/content/res/ColorStateList;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
             ("Landroid/content/res/Resources;", "getBoolean", "(I)Z") => {
                 let id = args.get(1).map_or(0, Value::as_i32) as u32;
@@ -7092,10 +13651,13 @@ impl<'a> Vm<'a> {
                     );
                     return Ok(Some(CallOutcome::Stopped));
                 };
-                match arsc_label::read_bool_resource(table, id) {
+                let _ = table;
+                match self.read_arsc_bool(id).unwrap() {
                     Ok(val) => {
                         self.record_call(format!("hook Resources.getBoolean({id:#010x}) -> {val}"));
-                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(val))))));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            val,
+                        ))))));
                     }
                     Err(e) => {
                         self.stop_at(
@@ -7119,7 +13681,8 @@ impl<'a> Vm<'a> {
                     );
                     return Ok(Some(CallOutcome::Stopped));
                 };
-                match arsc_label::resolve_string(table, id) {
+                let _ = table;
+                match self.resolve_arsc_string(id).unwrap() {
                     Ok(text) => {
                         self.record_call(format!(
                             "hook Resources.getString({id:#010x}) -> {text:?}"
@@ -7405,6 +13968,61 @@ impl<'a> Vm<'a> {
                 self.record_call(format!("hook Class.getClassLoader -> obj#{cl_id}"));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cl_id)))));
             }
+            (
+                "Ljava/lang/Class;",
+                "forName",
+                "(Ljava/lang/String;)Ljava/lang/Class;"
+                | "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            ) => {
+                let Some(Value::Str(dotted)) = args.first().cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Class.forName(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let init = if sig.proto == "(Ljava/lang/String;)Ljava/lang/Class;" {
+                    true
+                } else {
+                    args.get(1).map_or(1, Value::as_i32) != 0
+                };
+                let desc = if dotted.starts_with('[') {
+                    dotted.replace('.', "/")
+                } else {
+                    format!("L{};", dotted.replace('.', "/"))
+                };
+                if self.class_owner.contains_key(&desc) {
+                    if init {
+                        match self.ensure_clinit(
+                            &desc,
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            depth,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Class(desc)))));
+                }
+                if Self::framework_superclass(&desc).is_some()
+                    || matches!(
+                        desc.as_str(),
+                        "Ljava/lang/Object;"
+                            | "Landroid/os/Build;"
+                            | "Landroid/os/Build$VERSION;"
+                            | "Landroid/os/SystemClock;"
+                            | "Landroid/os/Handler;"
+                            | "Landroid/os/Looper;"
+                            | "Landroid/os/Trace;"
+                    )
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Class(desc)))));
+                }
+                let exc = self.alloc_exception("Ljava/lang/ClassNotFoundException;", &dotted)?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
             ("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
                 let Some(Value::Str(dotted)) = args.get(1) else {
                     let exc = self.alloc_exception(
@@ -7439,6 +14057,24 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
+            ("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
+                let cid = self.alloc("Ljava/lang/ClassLoader;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Ljava/lang/ClassLoader;", "findClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
+                let Some(Value::Str(dotted)) = args.get(1) else {
+                    let exc = self.alloc_exception("Ljava/lang/ClassNotFoundException;", "null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let desc = format!("L{};", dotted.replace('.', "/"));
+                if self.class_owner.contains_key(&desc)
+                    || Self::framework_superclass(&desc).is_some()
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Class(desc)))));
+                }
+                let exc = self.alloc_exception("Ljava/lang/ClassNotFoundException;", dotted)?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
             ("Ljava/lang/Class;", "isArray", "()Z") => {
                 let Some(Value::Class(desc)) = args.first() else {
                     let exc = self.alloc_exception(
@@ -7450,6 +14086,123 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
                     desc.starts_with('['),
                 ))))));
+            }
+            ("Ljava/lang/Class;", "getComponentType", "()Ljava/lang/Class;") => {
+                let Some(Value::Class(desc)) = args.first() else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                };
+                if let Some(elem) = desc.strip_prefix('[') {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Class(
+                        elem.to_owned(),
+                    )))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/lang/Class;", "getSuperclass", "()Ljava/lang/Class;") => {
+                let Some(Value::Class(desc)) = args.first() else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                };
+                let sup = self
+                    .superclass_of(desc)
+                    .map(str::to_owned)
+                    .or_else(|| Self::framework_superclass(desc).map(str::to_owned));
+                return Ok(Some(CallOutcome::Returned(Some(
+                    sup.map_or(Value::Null, Value::Class),
+                ))));
+            }
+            ("Ljava/lang/Class;", "getInterfaces", "()[Ljava/lang/Class;") => {
+                let ifaces = match args.first() {
+                    Some(Value::Class(desc)) => self
+                        .class_owner
+                        .get(desc)
+                        .and_then(|&o| self.images[o].classes.get(desc))
+                        .map(|m| m.interfaces.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let aid = self.alloc_array("[Ljava/lang/Class;", ifaces.len())?;
+                self.arrays[aid].items = ifaces.into_iter().map(Value::Class).collect();
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/lang/Class;", "isInterface", "()Z") => {
+                let is_if = match args.first() {
+                    Some(Value::Class(desc)) => self
+                        .class_owner
+                        .get(desc)
+                        .and_then(|&o| self.images[o].classes.get(desc))
+                        .is_some_and(|m| (m.access_flags & 0x0200) != 0),
+                    _ => false,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    is_if,
+                ))))));
+            }
+            ("Ljava/lang/Class;", "isEnum", "()Z") => {
+                let is_en = match args.first() {
+                    Some(Value::Class(desc)) => {
+                        self.is_assignable_to(desc, "Ljava/lang/Enum;")
+                            && desc != "Ljava/lang/Enum;"
+                    }
+                    _ => false,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    is_en,
+                ))))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "isAnnotationPresent"
+                | "isAnonymousClass"
+                | "isLocalClass"
+                | "isMemberClass"
+                | "isSynthetic",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "getAnnotation"
+                | "getDeclaringClass"
+                | "getEnclosingClass"
+                | "getEnclosingMethod"
+                | "getEnclosingConstructor"
+                | "getGenericSuperclass",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "getMethods"
+                | "getDeclaredMethods"
+                | "getConstructors"
+                | "getDeclaredConstructors"
+                | "getGenericInterfaces"
+                | "getTypeParameters"
+                | "getAnnotations"
+                | "getDeclaredAnnotations",
+                _,
+            ) => {
+                let ret_arr = sig
+                    .proto
+                    .rsplit_once(')')
+                    .map_or("[Ljava/lang/Object;", |(_, r)| r);
+                let aid = self.alloc_array(ret_arr, 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/lang/reflect/Array;", "getLength", "(Ljava/lang/Object;)I") => {
+                let Some(Value::Arr(aid)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "Array.getLength")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let len = if self.arrays[*aid].is_wide {
+                    self.arrays[*aid].wide_items.len()
+                } else {
+                    self.arrays[*aid].items.len()
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(len as i32)))));
             }
             ("Ljava/lang/Class;", "getCanonicalName", "()Ljava/lang/String;") => {
                 let Some(Value::Class(desc)) = args.first() else {
@@ -7608,6 +14361,78 @@ impl<'a> Vm<'a> {
             }
             (
                 "Landroid/content/SharedPreferences;",
+                "getStringSet",
+                "(Ljava/lang/String;Ljava/util/Set;)Ljava/util/Set;",
+            ) => {
+                let Some(Value::Obj(pid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "SharedPreferences.getStringSet on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(name) = self.prefs_name_by_obj.get(pid).cloned() else {
+                    self.stop_at(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        "SharedPreferences.getStringSet on unknown object",
+                    );
+                    return Ok(Some(CallOutcome::Stopped));
+                };
+                let def = args.get(2).cloned().unwrap_or(Value::Null);
+                let found = match args.get(1) {
+                    Some(Value::Str(k)) => {
+                        self.shared_prefs.get(&name).and_then(|m| m.get(k)).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(Value::Obj(sid)) = found
+                    && let Some(items) = self.sets.get(&sid).cloned()
+                {
+                    let copy_id = self.alloc("Ljava/util/HashSet;")?;
+                    self.sets.insert(copy_id, items);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(copy_id)))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(def))));
+            }
+            (
+                "Landroid/content/SharedPreferences$Editor;",
+                "putStringSet",
+                "(Ljava/lang/String;Ljava/util/Set;)Landroid/content/SharedPreferences$Editor;",
+            ) => {
+                let Some(Value::Obj(ed)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "SharedPreferences.Editor.putStringSet on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let stored = match args.get(2) {
+                    Some(Value::Obj(sid)) => {
+                        let items = self.sets.get(sid).cloned().unwrap_or_default();
+                        let copy_id = self.alloc("Ljava/util/HashSet;")?;
+                        self.sets.insert(copy_id, items);
+                        Value::Obj(copy_id)
+                    }
+                    _ => Value::Null,
+                };
+                let Some(state) = self.editor_state.get_mut(ed) else {
+                    self.stop_at(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        "SharedPreferences.Editor.putStringSet on unknown object",
+                    );
+                    return Ok(Some(CallOutcome::Stopped));
+                };
+                if let Some(Value::Str(k)) = args.get(1) {
+                    state.2.push((k.clone(), Some(stored)));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*ed)))));
+            }
+            (
+                "Landroid/content/SharedPreferences;",
                 "getString",
                 "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             ) => {
@@ -7677,10 +14502,7 @@ impl<'a> Vm<'a> {
                 | "unregisterOnSharedPreferenceChangeListener",
                 "(Landroid/content/SharedPreferences$OnSharedPreferenceChangeListener;)V",
             ) => {
-                self.record_call(format!(
-                    "hook SharedPreferences.{}() [sandboxed]",
-                    sig.name
-                ));
+                self.record_call(format!("hook SharedPreferences.{}() [sandboxed]", sig.name));
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/content/SharedPreferences;", "getAll", "()Ljava/util/Map;") => {
@@ -7951,6 +14773,676 @@ impl<'a> Vm<'a> {
             ("Ljava/lang/Boolean;", "getBoolean", "(Ljava/lang/String;)Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
+            ("Ljava/lang/System;", "identityHashCode", "(Ljava/lang/Object;)I") => {
+                let h = match args.first() {
+                    None | Some(Value::Null) => 0,
+                    Some(Value::Obj(id)) => (*id as i32).wrapping_mul(31).wrapping_add(17),
+                    Some(Value::Arr(id)) => (*id as i32).wrapping_mul(37).wrapping_add(23),
+                    Some(v) => self.value_hash(v, 0),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(h)))));
+            }
+            ("Ljava/lang/Throwable;", "addSuppressed", "(Ljava/lang/Throwable;)V")
+            | ("Ljava/lang/Throwable;", "printStackTrace", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Throwable;", "getSuppressed", "()[Ljava/lang/Throwable;") => {
+                let aid = self.alloc_array("[Ljava/lang/Throwable;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/lang/Throwable;", "getStackTrace", "()[Ljava/lang/StackTraceElement;") => {
+                let aid = self.alloc_array("[Ljava/lang/StackTraceElement;", 2)?;
+                let mut elems = Vec::with_capacity(2);
+                for (cls_n, meth_n) in [
+                    (class_name_dotted(caller_class), caller_method.to_owned()),
+                    ("a64.Guest".to_owned(), "entry".to_owned()),
+                ] {
+                    let eid = self.alloc("Ljava/lang/StackTraceElement;")?;
+                    if let Some(obj) = self.heap.get_mut(eid) {
+                        let sc = "Ljava/lang/StackTraceElement;".to_owned();
+                        obj.fields
+                            .insert((sc.clone(), "cls".into()), Value::Str(cls_n));
+                        obj.fields
+                            .insert((sc.clone(), "method".into()), Value::Str(meth_n));
+                        obj.fields
+                            .insert((sc.clone(), "file".into()), Value::Str("Guest.java".into()));
+                        obj.fields.insert((sc, "line".into()), Value::Int(1));
+                    }
+                    elems.push(Value::Obj(eid));
+                }
+                self.arrays[aid].items = elems;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/lang/Throwable;", "setStackTrace", "([Ljava/lang/StackTraceElement;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Throwable;", "fillInStackTrace", "()Ljava/lang/Throwable;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Ljava/lang/StackTraceElement;",
+                "<init>",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let sc = "Ljava/lang/StackTraceElement;".to_owned();
+                    obj.fields.insert(
+                        (sc.clone(), "cls".into()),
+                        args.get(1).cloned().unwrap_or(Value::Null),
+                    );
+                    obj.fields.insert(
+                        (sc.clone(), "method".into()),
+                        args.get(2).cloned().unwrap_or(Value::Null),
+                    );
+                    obj.fields.insert(
+                        (sc.clone(), "file".into()),
+                        args.get(3).cloned().unwrap_or(Value::Null),
+                    );
+                    obj.fields.insert(
+                        (sc, "line".into()),
+                        Value::Int(args.get(4).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/lang/StackTraceElement;",
+                "getClassName" | "getMethodName" | "getFileName" | "toString",
+                "()Ljava/lang/String;",
+            ) => {
+                let (c, m, f) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || ("a64.Guest".into(), "call".into(), "Guest.java".into()),
+                        |o| {
+                            let sc = "Ljava/lang/StackTraceElement;".to_owned();
+                            let gs = |k: &str, d: &str| match o.fields.get(&(sc.clone(), k.into()))
+                            {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => d.to_owned(),
+                            };
+                            (
+                                gs("cls", "a64.Guest"),
+                                gs("method", "call"),
+                                gs("file", "Guest.java"),
+                            )
+                        },
+                    );
+                let out = match sig.name.as_str() {
+                    "getClassName" => c,
+                    "getMethodName" => m,
+                    "getFileName" => f,
+                    _ => format!("{c}.{m}({f}:1)"),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(out)))));
+            }
+            ("Ljava/lang/StackTraceElement;", "getLineNumber", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Ljava/lang/StackTraceElement;", "isNativeMethod", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+            ) => {
+                let cl_id = if let Some(existing) = self.class_loader_obj {
+                    existing
+                } else {
+                    let id = self.alloc("Ljava/lang/ClassLoader;")?;
+                    self.class_loader_obj = Some(id);
+                    id
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cl_id)))));
+            }
+            ("Ljava/lang/Float;", "<init>", "(F)V" | "(D)V" | "(Ljava/lang/String;)V") => {
+                let Some(&Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Float.<init>")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let bits = if sig.proto == "(F)V" {
+                    args.get(1).map_or(0, Value::as_i32)
+                } else if sig.proto == "(D)V" {
+                    let d = f64::from_bits(arg_wide(args, 1));
+                    (d as f32).to_bits() as i32
+                } else {
+                    let Some(Value::Str(s)) = args.get(1) else {
+                        let exc = self
+                            .alloc_exception("Ljava/lang/NullPointerException;", "Float(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let Ok(f) = s.trim().parse::<f32>() else {
+                        let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    f.to_bits() as i32
+                };
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Float;".to_owned(), "value".into()),
+                        Value::Int(bits),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Float;", "valueOf", "(F)Ljava/lang/Float;") => {
+                let bits = args.first().map_or(0, Value::as_i32);
+                let id = self.alloc("Ljava/lang/Float;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Float;".to_owned(), "value".into()),
+                        Value::Int(bits),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/lang/Float;", "floatValue", "()F") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Float null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let bits = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/Float;".to_owned(), "value".into()))
+                    })
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(bits)))));
+            }
+            ("Ljava/lang/Float;", "intValue", "()I") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Float null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let f = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/Float;".to_owned(), "value".into()))
+                    })
+                    .map_or(0.0f32, |v| f32::from_bits(v.as_i32() as u32));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(f as i32)))));
+            }
+            ("Ljava/lang/Float;", "intBitsToFloat" | "floatToRawIntBits", "(I)F" | "(F)I") => {
+                let bits = args.first().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(bits)))));
+            }
+            ("Ljava/lang/Float;", "floatToIntBits", "(F)I") => {
+                let raw = args.first().map_or(0, Value::as_i32) as u32;
+                let f = f32::from_bits(raw);
+                let out = if f.is_nan() { 0x7fc0_0000 } else { raw };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(out as i32)))));
+            }
+            ("Ljava/lang/Float;", "isNaN", "(F)Z") => {
+                let f = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    f.is_nan(),
+                ))))));
+            }
+            ("Ljava/lang/Float;", "isInfinite", "(F)Z") => {
+                let f = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    f.is_infinite(),
+                ))))));
+            }
+            ("Ljava/lang/Float;", "parseFloat", "(Ljava/lang/String;)F") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "parseFloat(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Ok(f) = s.trim().parse::<f32>() else {
+                    let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    f.to_bits() as i32
+                )))));
+            }
+            ("Ljava/lang/Float;", "toString", "(F)Ljava/lang/String;") => {
+                let f = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(f.to_string())))));
+            }
+            ("Ljava/lang/Float;", "compare", "(FF)I") => {
+                let a = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                let b = f32::from_bits(args.get(1).map_or(0, Value::as_i32) as u32);
+                let c = a.total_cmp(&b) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(c)))));
+            }
+            ("Ljava/lang/Double;", "<init>", "(D)V" | "(Ljava/lang/String;)V") => {
+                let Some(&Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Double.<init>")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let bits = if sig.proto == "(D)V" {
+                    arg_wide(args, 1)
+                } else {
+                    let Some(Value::Str(s)) = args.get(1) else {
+                        let exc = self
+                            .alloc_exception("Ljava/lang/NullPointerException;", "Double(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let Ok(d) = s.trim().parse::<f64>() else {
+                        let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    d.to_bits()
+                };
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Double;".to_owned(), "value".into()),
+                        Value::Wide(bits),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Double;", "valueOf", "(D)Ljava/lang/Double;") => {
+                let bits = arg_wide(args, 0);
+                let id = self.alloc("Ljava/lang/Double;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Double;".to_owned(), "value".into()),
+                        Value::Wide(bits),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/lang/Double;", "doubleValue", "()D") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Double null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let bits = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/Double;".to_owned(), "value".into()))
+                    })
+                    .map_or(0u64, |v| match v {
+                        Value::Wide(w) => *w,
+                        other => other.as_i32() as u64,
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(bits)))));
+            }
+            ("Ljava/lang/Double;", "longBitsToDouble" | "doubleToRawLongBits", "(J)D" | "(D)J") => {
+                let bits = arg_wide(args, 0);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(bits)))));
+            }
+            ("Ljava/lang/Double;", "doubleToLongBits", "(D)J") => {
+                let raw = arg_wide(args, 0);
+                let d = f64::from_bits(raw);
+                let out = if d.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    raw
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(out)))));
+            }
+            ("Ljava/lang/Double;", "isNaN", "(D)Z") => {
+                let d = f64::from_bits(arg_wide(args, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    d.is_nan(),
+                ))))));
+            }
+            ("Ljava/lang/Double;", "isInfinite", "(D)Z") => {
+                let d = f64::from_bits(arg_wide(args, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    d.is_infinite(),
+                ))))));
+            }
+            ("Ljava/lang/Double;", "parseDouble", "(Ljava/lang/String;)D") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "parseDouble(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Ok(d) = s.trim().parse::<f64>() else {
+                    let exc = self.alloc_exception("Ljava/lang/NumberFormatException;", s)?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(d.to_bits())))));
+            }
+            ("Ljava/lang/Double;", "toString", "(D)Ljava/lang/String;") => {
+                let d = f64::from_bits(arg_wide(args, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(d.to_string())))));
+            }
+            ("Ljava/lang/Double;", "compare", "(DD)I") => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                let b = f64::from_bits(arg_wide(args, 2));
+                let c = a.total_cmp(&b) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(c)))));
+            }
+            ("Ljava/lang/Byte;", "<init>", "(B)V") | ("Ljava/lang/Short;", "<init>", "(S)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let v = args.get(1).map_or(0, Value::as_i32);
+                    obj.fields
+                        .insert((sig.class.clone(), "value".into()), Value::Int(v));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Byte;", "valueOf", "(B)Ljava/lang/Byte;") => {
+                let v = (args.first().map_or(0, Value::as_i32) as i8) as i32;
+                let id = self.alloc("Ljava/lang/Byte;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields
+                        .insert(("Ljava/lang/Byte;".into(), "value".into()), Value::Int(v));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/lang/Short;", "valueOf", "(S)Ljava/lang/Short;") => {
+                let v = (args.first().map_or(0, Value::as_i32) as i16) as i32;
+                let id = self.alloc("Ljava/lang/Short;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields
+                        .insert(("Ljava/lang/Short;".into(), "value".into()), Value::Int(v));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Ljava/lang/Number;"
+                | "Ljava/lang/Integer;"
+                | "Ljava/lang/Long;"
+                | "Ljava/lang/Float;"
+                | "Ljava/lang/Double;"
+                | "Ljava/lang/Byte;"
+                | "Ljava/lang/Short;",
+                "intValue" | "byteValue" | "shortValue" | "longValue" | "floatValue"
+                | "doubleValue",
+                "()I" | "()B" | "()S" | "()J" | "()F" | "()D",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Number null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(obj) = self.heap.get(*id) else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                };
+                let ocls = obj.class.as_str();
+                let raw = obj
+                    .fields
+                    .iter()
+                    .find(|((_, k), _)| k == "value")
+                    .map(|(_, v)| v.clone());
+                let (as_i64, as_f64) = match (ocls, raw) {
+                    ("Ljava/lang/Float;", Some(v)) => {
+                        let f = f32::from_bits(v.as_i32() as u32);
+                        (f as i64, f64::from(f))
+                    }
+                    ("Ljava/lang/Double;", Some(Value::Wide(w))) => {
+                        let d = f64::from_bits(w);
+                        (d as i64, d)
+                    }
+                    (_, Some(Value::Wide(w))) => (w as i64, (w as i64) as f64),
+                    (_, Some(v)) => {
+                        let i = i64::from(v.as_i32());
+                        (i, i as f64)
+                    }
+                    _ => (0, 0.0),
+                };
+                let ret = match sig.name.as_str() {
+                    "intValue" => Value::Int(as_i64 as i32),
+                    "byteValue" => Value::Int((as_i64 as i8) as i32),
+                    "shortValue" => Value::Int((as_i64 as i16) as i32),
+                    "longValue" => Value::Wide(as_i64 as u64),
+                    "floatValue" => Value::Int((as_f64 as f32).to_bits() as i32),
+                    "doubleValue" => Value::Wide(as_f64.to_bits()),
+                    _ => Value::Int(0),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(ret))));
+            }
+            ("Ljava/lang/Character;", "<init>", "(C)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let ch = args.get(1).map_or(0, Value::as_i32) & 0xFFFF;
+                    obj.fields.insert(
+                        ("Ljava/lang/Character;".to_owned(), "value".into()),
+                        Value::Int(ch),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Character;", "valueOf", "(C)Ljava/lang/Character;") => {
+                let ch = args.first().map_or(0, Value::as_i32) & 0xFFFF;
+                let id = self.alloc("Ljava/lang/Character;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Character;".to_owned(), "value".into()),
+                        Value::Int(ch),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/lang/Character;", "charValue", "()C") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Character.charValue on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let ch = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/Character;".to_owned(), "value".into()))
+                    })
+                    .map_or(0, Value::as_i32)
+                    & 0xFFFF;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(ch)))));
+            }
+            ("Ljava/lang/Character;", "toUpperCase", "(C)C" | "(I)I") => {
+                let raw = args.first().map_or(0, Value::as_i32);
+                let cp = if sig.proto == "(C)C" {
+                    (raw & 0xFFFF) as u32
+                } else {
+                    raw as u32
+                };
+                let out = char::from_u32(cp)
+                    .and_then(|c| {
+                        let mut it = c.to_uppercase();
+                        let first = it.next()?;
+                        it.next().is_none().then_some(first as u32)
+                    })
+                    .unwrap_or(cp);
+                let res = if sig.proto == "(C)C" {
+                    if out <= 0xFFFF {
+                        out as i32
+                    } else {
+                        (cp & 0xFFFF) as i32
+                    }
+                } else {
+                    out as i32
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(res)))));
+            }
+            ("Ljava/lang/Character;", "toLowerCase", "(C)C" | "(I)I") => {
+                let raw = args.first().map_or(0, Value::as_i32);
+                let cp = if sig.proto == "(C)C" {
+                    (raw & 0xFFFF) as u32
+                } else {
+                    raw as u32
+                };
+                let out = char::from_u32(cp)
+                    .and_then(|c| {
+                        let mut it = c.to_lowercase();
+                        let first = it.next()?;
+                        it.next().is_none().then_some(first as u32)
+                    })
+                    .unwrap_or(cp);
+                let res = if sig.proto == "(C)C" {
+                    if out <= 0xFFFF {
+                        out as i32
+                    } else {
+                        (cp & 0xFFFF) as i32
+                    }
+                } else {
+                    out as i32
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(res)))));
+            }
+            (
+                "Ljava/lang/Character;",
+                "isUpperCase" | "isLowerCase" | "isDigit" | "isLetter" | "isLetterOrDigit"
+                | "isWhitespace" | "isSpaceChar",
+                "(C)Z" | "(I)Z",
+            ) => {
+                let raw = args.first().map_or(0, Value::as_i32);
+                let cp = if sig.proto.starts_with("(C)") {
+                    (raw & 0xFFFF) as u32
+                } else {
+                    raw as u32
+                };
+                let ok = char::from_u32(cp).is_some_and(|c| match sig.name.as_str() {
+                    "isUpperCase" => c.is_uppercase(),
+                    "isLowerCase" => c.is_lowercase(),
+                    "isDigit" => c.is_ascii_digit() || c.is_numeric(),
+                    "isLetter" => c.is_alphabetic(),
+                    "isLetterOrDigit" => c.is_alphanumeric(),
+                    "isWhitespace" => {
+                        matches!(c, '\t' | '\n' | '\x0B' | '\x0C' | '\r' | '\x1C'..='\x1F')
+                            || (c.is_whitespace()
+                                && !matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}'))
+                    }
+                    "isSpaceChar" => c == ' ' || c == '\u{00A0}',
+                    _ => false,
+                });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+            }
+            ("Ljava/lang/Character;", "charCount", "(I)I") => {
+                let cp = args.first().map_or(0, Value::as_i32) as u32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    if cp >= 0x10000 { 2 } else { 1 },
+                )))));
+            }
+            ("Ljava/lang/Character;", "digit", "(CI)I" | "(II)I") => {
+                let raw = args.first().map_or(0, Value::as_i32);
+                let radix = args.get(1).map_or(10, Value::as_i32);
+                let cp = if sig.proto == "(CI)I" {
+                    (raw & 0xFFFF) as u32
+                } else {
+                    raw as u32
+                };
+                let res = if (2..=36).contains(&radix) {
+                    char::from_u32(cp)
+                        .and_then(|c| c.to_digit(radix as u32))
+                        .map_or(-1, |d| d as i32)
+                } else {
+                    -1
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(res)))));
+            }
+            ("Ljava/lang/Character;", "forDigit", "(II)C") => {
+                let digit = args.first().map_or(-1, Value::as_i32);
+                let radix = args.get(1).map_or(10, Value::as_i32);
+                let ch = if (2..=36).contains(&radix) && digit >= 0 && digit < radix {
+                    char::from_digit(digit as u32, radix as u32).map_or(0, |c| c as i32)
+                } else {
+                    0
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(ch)))));
+            }
+            (
+                "Lorg/chromium/base/library_loader/LinkerJni;",
+                "nativeFindRegionReservedByWebViewZygote",
+                "(Lorg/chromium/base/library_loader/Linker$LibInfo;)Z",
+            ) => {
+                self.record_call(
+                    "hook LinkerJni.nativeFindRegionReservedByWebViewZygote() -> false [native-stub]"
+                        .into(),
+                );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Lorg/chromium/base/library_loader/LinkerJni;",
+                "nativeReserveMemoryForLibrary" | "nativeFindMemoryRegionAtRandomAddress",
+                "(Lorg/chromium/base/library_loader/Linker$LibInfo;)V",
+            ) => {
+                if let Some(Value::Obj(lid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*lid)
+                {
+                    let cls = "Lorg/chromium/base/library_loader/Linker$LibInfo;".to_owned();
+                    obj.fields.insert(
+                        (cls.clone(), "mLoadAddress".into()),
+                        Value::Wide(0x1000_0000),
+                    );
+                    obj.fields
+                        .insert((cls, "mLoadSize".into()), Value::Wide(0x0400_0000));
+                }
+                self.record_call(format!("hook LinkerJni.{}() [native-stub]", sig.name));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Lorg/chromium/base/library_loader/LinkerJni;",
+                "nativeLoadLibrary",
+                "(Ljava/lang/String;Lorg/chromium/base/library_loader/Linker$LibInfo;Z)Z",
+            ) => {
+                let raw_name = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let base = raw_name.rsplit('/').next().unwrap_or(&raw_name);
+                let so_file = if base.starts_with("lib") && base.ends_with(".so") {
+                    base.to_owned()
+                } else {
+                    format!("lib{base}.so")
+                };
+                let entry_path = format!("lib/arm64-v8a/{so_file}");
+                let ok = archive_has_entry(self.archive, entry_path.as_bytes());
+                if ok
+                    && let Some(Value::Obj(lid)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*lid)
+                {
+                    let cls = "Lorg/chromium/base/library_loader/Linker$LibInfo;".to_owned();
+                    obj.fields.insert(
+                        (cls.clone(), "mLoadAddress".into()),
+                        Value::Wide(0x1000_0000),
+                    );
+                    obj.fields
+                        .insert((cls, "mLoadSize".into()), Value::Wide(0x0400_0000));
+                }
+                self.record_call(format!(
+                    "hook LinkerJni.nativeLoadLibrary({raw_name:?}) -> {ok} ({entry_path}) [native-stub]"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+            }
+            (
+                "Lorg/chromium/base/library_loader/LinkerJni;",
+                "nativeUseRelros",
+                "(JLorg/chromium/base/library_loader/Linker$LibInfo;)Z",
+            ) => {
+                self.record_call("hook LinkerJni.nativeUseRelros() -> true [native-stub]".into());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Lorg/chromium/base/library_loader/LinkerJni;",
+                "nativeGetRelroSharingResult" | "nativeGetRelroNotSharedPercentage",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
             ("Ljava/lang/Runtime;", "getRuntime", "()Ljava/lang/Runtime;") => {
                 let id = if let Some(existing) = self.runtime_obj {
                     existing
@@ -8004,8 +15496,46 @@ impl<'a> Vm<'a> {
                 self.record_call(format!("hook Logger.{}({msg:?})", sig.name));
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Ljava/util/logging/Logger;", "log", _) => {
+            (
+                "Ljava/util/logging/Logger;",
+                "log"
+                | "logp"
+                | "addHandler"
+                | "removeHandler"
+                | "setLevel"
+                | "setUseParentHandlers",
+                _,
+            ) => {
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/logging/Level;", "intValue", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(800)))));
+            }
+            (
+                "Landroid/security/NetworkSecurityPolicy;",
+                "getInstance",
+                "()Landroid/security/NetworkSecurityPolicy;",
+            ) => {
+                let nid = self.alloc("Landroid/security/NetworkSecurityPolicy;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(nid)))));
+            }
+            (
+                "Landroid/security/NetworkSecurityPolicy;",
+                "isCleartextTrafficPermitted" | "getDomainEncryptionMode",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/net/ssl/SSLSockets;", "isSupportedSocket", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/net/ssl/SSLSockets;", "setUseSessionTickets", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/net/http/X509TrustManagerExtensions;", "checkServerTrusted", _) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
             }
             ("Ljava/util/logging/Logger;", "isLoggable", "(Ljava/util/logging/Level;)Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
@@ -8025,6 +15555,99 @@ impl<'a> Vm<'a> {
                     "hook NativeSettingsInterface.nativeSetBaseUrl({base:?}, {extra:?}) [native-stub]"
                 ));
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Lcom/roblox/engine/jni/NativeSettingsInterface;",
+                "nativeSetRobloxChannel",
+                "(Ljava/lang/String;)V",
+            ) => {
+                let ch = args
+                    .first()
+                    .map_or_else(|| "null".into(), |v| self.value_to_java_string(v));
+                self.record_call(format!(
+                    "hook NativeSettingsInterface.nativeSetRobloxChannel({ch:?}) [native-stub]"
+                ));
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Lcom/roblox/engine/jni/NativeSettingsInterface;"
+                | "Lcom/roblox/engine/jni/NativeReportingInterface;"
+                | "Lcom/roblox/engine/jni/NativeGLInterface;"
+                | "Lcom/roblox/client/JNIAAssetManagerSetup;"
+                | "Lcom/roblox/client/LocalStorageManager;"
+                | "Lcom/roblox/client/flags/FlagJniInterface;"
+                | "Lcom/roblox/universalapp/linking/JNIBaseUrlProtocol;"
+                | "Lcom/roblox/universalapp/linking/JNILinkingProtocol;"
+                | "Lcom/roblox/universalapp/linking/JNIWebLoginProtocol;"
+                | "Lcom/roblox/universalapp/logging/JNILoggingProtocol;"
+                | "Lcom/roblox/universalapp/systemtheme/JNISystemThemeProtocol;"
+                | "Lcom/roblox/universalapp/ads/JNINativeAdsProtocol;"
+                | "Lcom/roblox/universalapp/widgets/JNIWidgetDataProtocol;"
+                | "Lcom/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks;",
+                _,
+                _,
+            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libroblox.so") => {
+                let short_cls = class_simple_name(&sig.class);
+                self.record_call(format!(
+                    "hook {short_cls}.{}{} [native-stub]",
+                    sig.name, sig.proto
+                ));
+                let ret = if sig.class == "Lcom/roblox/client/flags/FlagJniInterface;" {
+                    match sig.name.as_str() {
+                        "nativeGetFFlag" | "nativeGetFInt" => {
+                            Some(Value::Int(args.get(1).map_or(0, Value::as_i32)))
+                        }
+                        "nativeGetFString" => Some(
+                            args.get(1)
+                                .cloned()
+                                .unwrap_or_else(|| Value::Str(String::new())),
+                        ),
+                        _ if sig.proto.ends_with(")V") => None,
+                        _ => Some(Value::Null),
+                    }
+                } else if sig.proto.ends_with(")V") {
+                    None
+                } else if sig.proto.ends_with(")Z") || sig.proto.ends_with(")I") {
+                    Some(Value::Int(0))
+                } else if sig.proto.ends_with(")J") {
+                    let v = if sig.name == "nativeGetTimestamp" {
+                        1_700_000_000_000u64.saturating_add(self.steps)
+                    } else {
+                        0
+                    };
+                    Some(Value::Wide(v))
+                } else if sig.proto.ends_with(")Ljava/lang/String;") {
+                    Some(Value::Str(String::new()))
+                } else {
+                    Some(Value::Null)
+                };
+                return Ok(Some(CallOutcome::Returned(ret)));
+            }
+            ("LJ/N;", _, _) if archive_has_entry(self.archive, b"lib/arm64-v8a/libchrome.so") => {
+                let sw = args.first().map_or(0, Value::as_i32);
+                self.record_call(format!(
+                    "hook J.N.{}{}(switch={sw}) [native-stub]",
+                    sig.name, sig.proto
+                ));
+                let ret = if sig.proto.ends_with(")V") {
+                    None
+                } else if sig.proto.ends_with(")Z") {
+                    // J.N.ZI(switch=0, processType) is LibraryLoaderJni.libraryLoaded -> true.
+                    let v = i32::from(sig.name == "ZI" && sw == 0);
+                    Some(Value::Int(v))
+                } else if sig.proto.ends_with(")I")
+                    || sig.proto.ends_with(")B")
+                    || sig.proto.ends_with(")S")
+                    || sig.proto.ends_with(")C")
+                    || sig.proto.ends_with(")F")
+                {
+                    Some(Value::Int(0))
+                } else if sig.proto.ends_with(")J") || sig.proto.ends_with(")D") {
+                    Some(Value::Wide(0))
+                } else {
+                    Some(Value::Null)
+                };
+                return Ok(Some(CallOutcome::Returned(ret)));
             }
             ("Lsun/misc/Unsafe;", "getUnsafe", "()Lsun/misc/Unsafe;") => {
                 // Standard JVM behavior: app code may not call Unsafe.getUnsafe().
@@ -8070,19 +15693,6 @@ impl<'a> Vm<'a> {
                 return Ok(Some(res));
             }
             (
-                "Lcom/roblox/engine/jni/NativeSettingsInterface;",
-                "nativeSetRobloxChannel",
-                "(Ljava/lang/String;)V",
-            ) => {
-                let ch = args
-                    .first()
-                    .map_or_else(|| "null".into(), |v| self.value_to_java_string(v));
-                self.record_call(format!(
-                    "hook NativeSettingsInterface.nativeSetRobloxChannel({ch:?}) [native-stub]"
-                ));
-                return Ok(Some(CallOutcome::Returned(None)));
-            }
-            (
                 "Landroid/util/Log;",
                 "v" | "d" | "i" | "w" | "e" | "wtf",
                 "(Ljava/lang/String;Ljava/lang/String;)I"
@@ -8123,16 +15733,87 @@ impl<'a> Vm<'a> {
                     "lib{name}.so"
                 ))))));
             }
+            ("Ljava/lang/System;", "loadLibrary", "(Ljava/lang/String;)V")
+            | (
+                "Ljava/lang/Runtime;",
+                "loadLibrary" | "loadLibrary0",
+                "(Ljava/lang/String;)V"
+                | "(Ljava/lang/ClassLoader;Ljava/lang/String;)V"
+                | "(Ljava/lang/Class;Ljava/lang/String;)V",
+            ) => {
+                let Some(val) = args.last() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "loadLibrary(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if val.is_null_ref() {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "loadLibrary(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let name = self.value_to_java_string(val);
+                if name.is_empty() || name.contains(['/', '\\', '\0']) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/UnsatisfiedLinkError;",
+                        &format!("invalid library name: {name}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let entry_path = format!("lib/arm64-v8a/lib{name}.so");
+                let is_ndk_stub = matches!(
+                    name.as_str(),
+                    "android"
+                        | "log"
+                        | "c"
+                        | "m"
+                        | "dl"
+                        | "z"
+                        | "EGL"
+                        | "GLESv1_CM"
+                        | "GLESv2"
+                        | "GLESv3"
+                        | "jnigraphics"
+                        | "OpenSLES"
+                        | "aaudio"
+                        | "mediandk"
+                        | "vulkan"
+                );
+                if archive_has_entry(self.archive, entry_path.as_bytes()) {
+                    self.record_call(format!(
+                        "hook System.loadLibrary({name:?}) -> verified {entry_path} [native-stub]"
+                    ));
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                if is_ndk_stub {
+                    self.record_call(format!(
+                        "hook System.loadLibrary({name:?}) -> ndk-system [native-stub]"
+                    ));
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                self.record_call(format!(
+                    "hook System.loadLibrary({name:?}) -> missing {entry_path} (UnsatisfiedLinkError)"
+                ));
+                let exc = self.alloc_exception(
+                    "Ljava/lang/UnsatisfiedLinkError;",
+                    &format!("dlopen failed: library \"lib{name}.so\" not found"),
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
             ("Ljava/util/Locale;", "getDefault", "()Ljava/util/Locale;") => {
                 // Fixed Locale.ROOT model (never reads host/user locale).
                 let cls = "Ljava/util/Locale;".to_owned();
                 let id = self.alloc(&cls)?;
                 if let Some(obj) = self.heap.get_mut(id) {
-                    obj.fields.insert((cls.clone(), "language".into()), Value::Str(String::new()));
-                    obj.fields.insert((cls.clone(), "country".into()), Value::Str(String::new()));
-                    obj.fields.insert((cls, "variant".into()), Value::Str(String::new()));
+                    obj.fields
+                        .insert((cls.clone(), "language".into()), Value::Str(String::new()));
+                    obj.fields
+                        .insert((cls.clone(), "country".into()), Value::Str(String::new()));
+                    obj.fields
+                        .insert((cls, "variant".into()), Value::Str(String::new()));
                 }
-                self.record_call(format!("hook Locale.getDefault() -> obj#{id} [Locale.ROOT]"));
+                self.record_call(format!(
+                    "hook Locale.getDefault() -> obj#{id} [Locale.ROOT]"
+                ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             ("Ljava/lang/System;", "nanoTime", "()J") => {
@@ -8416,7 +16097,8 @@ impl<'a> Vm<'a> {
             ("Ljava/util/concurrent/FutureTask;", _, _) => {
                 let cls = "Ljava/util/concurrent/FutureTask;";
                 let Some(Value::Obj(id)) = args.first() else {
-                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask null")?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "FutureTask null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let id = *id;
@@ -8424,13 +16106,18 @@ impl<'a> Vm<'a> {
                     ("<init>", "(Ljava/util/concurrent/Callable;)V") => {
                         let cb = args.get(1).cloned().unwrap_or(Value::Null);
                         if cb.is_null_ref() {
-                            let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask callable null")?;
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "FutureTask callable null",
+                            )?;
                             return Ok(Some(CallOutcome::Thrown(exc)));
                         }
                         if let Some(obj) = self.heap.get_mut(id) {
                             obj.fields.insert((cls.to_owned(), "callable".into()), cb);
-                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(0));
-                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
+                            obj.fields
+                                .insert((cls.to_owned(), "done".into()), Value::Int(0));
+                            obj.fields
+                                .insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
                         }
                         self.record_call(format!("hook FutureTask.<init>(Callable) -> obj#{id}"));
                         return Ok(Some(CallOutcome::Returned(None)));
@@ -8438,17 +16125,24 @@ impl<'a> Vm<'a> {
                     ("<init>", "(Ljava/lang/Runnable;Ljava/lang/Object;)V") => {
                         let rb = args.get(1).cloned().unwrap_or(Value::Null);
                         if rb.is_null_ref() {
-                            let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "FutureTask runnable null")?;
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "FutureTask runnable null",
+                            )?;
                             return Ok(Some(CallOutcome::Thrown(exc)));
                         }
                         let res = args.get(2).cloned().unwrap_or(Value::Null);
                         if let Some(obj) = self.heap.get_mut(id) {
                             obj.fields.insert((cls.to_owned(), "runnable".into()), rb);
                             obj.fields.insert((cls.to_owned(), "result".into()), res);
-                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(0));
-                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
+                            obj.fields
+                                .insert((cls.to_owned(), "done".into()), Value::Int(0));
+                            obj.fields
+                                .insert((cls.to_owned(), "cancelled".into()), Value::Int(0));
                         }
-                        self.record_call(format!("hook FutureTask.<init>(Runnable, Object) -> obj#{id}"));
+                        self.record_call(format!(
+                            "hook FutureTask.<init>(Runnable, Object) -> obj#{id}"
+                        ));
                         return Ok(Some(CallOutcome::Returned(None)));
                     }
                     ("isDone", "()Z") => {
@@ -8457,7 +16151,9 @@ impl<'a> Vm<'a> {
                             .get(id)
                             .and_then(|o| o.fields.get(&(cls.to_owned(), "done".into())))
                             .map_or(0, Value::as_i32);
-                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(d != 0))))));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            d != 0,
+                        ))))));
                     }
                     ("isCancelled", "()Z") => {
                         let c = self
@@ -8465,7 +16161,9 @@ impl<'a> Vm<'a> {
                             .get(id)
                             .and_then(|o| o.fields.get(&(cls.to_owned(), "cancelled".into())))
                             .map_or(0, Value::as_i32);
-                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(c != 0))))));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            c != 0,
+                        ))))));
                     }
                     ("cancel", "(Z)Z") => {
                         let done = self
@@ -8477,10 +16175,164 @@ impl<'a> Vm<'a> {
                             return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
                         }
                         if let Some(obj) = self.heap.get_mut(id) {
-                            obj.fields.insert((cls.to_owned(), "done".into()), Value::Int(1));
-                            obj.fields.insert((cls.to_owned(), "cancelled".into()), Value::Int(1));
+                            obj.fields
+                                .insert((cls.to_owned(), "done".into()), Value::Int(1));
+                            obj.fields
+                                .insert((cls.to_owned(), "cancelled".into()), Value::Int(1));
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    (
+                        "run" | "get",
+                        "()V"
+                        | "()Ljava/lang/Object;"
+                        | "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",
+                    ) => {
+                        let (done, cancelled, callable, runnable) =
+                            self.heap
+                                .get(id)
+                                .map_or((0, 0, Value::Null, Value::Null), |o| {
+                                    let d = o
+                                        .fields
+                                        .get(&(cls.to_owned(), "done".into()))
+                                        .map_or(0, Value::as_i32);
+                                    let c = o
+                                        .fields
+                                        .get(&(cls.to_owned(), "cancelled".into()))
+                                        .map_or(0, Value::as_i32);
+                                    let cb = o
+                                        .fields
+                                        .get(&(cls.to_owned(), "callable".into()))
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    let rb = o
+                                        .fields
+                                        .get(&(cls.to_owned(), "runnable".into()))
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    (d, c, cb, rb)
+                                });
+                        if cancelled != 0 {
+                            if sig.name == "run" {
+                                return Ok(Some(CallOutcome::Returned(None)));
+                            }
+                            let exc = self.alloc_exception(
+                                "Ljava/util/concurrent/CancellationException;",
+                                "FutureTask cancelled",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if done == 0 {
+                            if let Value::Obj(cb_id) = callable {
+                                let cb_cls = self.heap.get(cb_id).map_or_else(
+                                    || "Ljava/util/concurrent/Callable;".into(),
+                                    |o| o.class.clone(),
+                                );
+                                let csig = MethodSig {
+                                    class: cb_cls,
+                                    name: "call".into(),
+                                    proto: "()Ljava/lang/Object;".into(),
+                                };
+                                match self.invoke(
+                                    caller_class,
+                                    caller_method,
+                                    caller_pc,
+                                    0x6e,
+                                    &csig,
+                                    &[Value::Obj(cb_id)],
+                                    depth + 1,
+                                )? {
+                                    CallOutcome::Returned(ret) => {
+                                        if let Some(obj) = self.heap.get_mut(id) {
+                                            obj.fields.insert(
+                                                (cls.to_owned(), "result".into()),
+                                                ret.unwrap_or(Value::Null),
+                                            );
+                                            obj.fields.insert(
+                                                (cls.to_owned(), "done".into()),
+                                                Value::Int(1),
+                                            );
+                                        }
+                                    }
+                                    CallOutcome::Thrown(exc) => {
+                                        if let Some(obj) = self.heap.get_mut(id) {
+                                            obj.fields.insert(
+                                                (cls.to_owned(), "done".into()),
+                                                Value::Int(1),
+                                            );
+                                        }
+                                        if sig.name == "run" {
+                                            return Ok(Some(CallOutcome::Returned(None)));
+                                        }
+                                        let _ = exc;
+                                        let wrapped = self.alloc_exception(
+                                            "Ljava/util/concurrent/ExecutionException;",
+                                            "FutureTask callable threw",
+                                        )?;
+                                        return Ok(Some(CallOutcome::Thrown(wrapped)));
+                                    }
+                                    CallOutcome::Stopped => return Ok(Some(CallOutcome::Stopped)),
+                                }
+                            } else if let Value::Obj(rb_id) = runnable {
+                                let rb_cls = self.heap.get(rb_id).map_or_else(
+                                    || "Ljava/lang/Runnable;".into(),
+                                    |o| o.class.clone(),
+                                );
+                                let rsig = MethodSig {
+                                    class: rb_cls,
+                                    name: "run".into(),
+                                    proto: "()V".into(),
+                                };
+                                match self.invoke(
+                                    caller_class,
+                                    caller_method,
+                                    caller_pc,
+                                    0x6e,
+                                    &rsig,
+                                    &[Value::Obj(rb_id)],
+                                    depth + 1,
+                                )? {
+                                    CallOutcome::Returned(_) => {
+                                        if let Some(obj) = self.heap.get_mut(id) {
+                                            obj.fields.insert(
+                                                (cls.to_owned(), "done".into()),
+                                                Value::Int(1),
+                                            );
+                                        }
+                                    }
+                                    CallOutcome::Thrown(_) => {
+                                        if let Some(obj) = self.heap.get_mut(id) {
+                                            obj.fields.insert(
+                                                (cls.to_owned(), "done".into()),
+                                                Value::Int(1),
+                                            );
+                                        }
+                                        if sig.name == "run" {
+                                            return Ok(Some(CallOutcome::Returned(None)));
+                                        }
+                                        let wrapped = self.alloc_exception(
+                                            "Ljava/util/concurrent/ExecutionException;",
+                                            "FutureTask runnable threw",
+                                        )?;
+                                        return Ok(Some(CallOutcome::Thrown(wrapped)));
+                                    }
+                                    CallOutcome::Stopped => return Ok(Some(CallOutcome::Stopped)),
+                                }
+                            } else if let Some(obj) = self.heap.get_mut(id) {
+                                obj.fields
+                                    .insert((cls.to_owned(), "done".into()), Value::Int(1));
+                            }
+                        }
+                        if sig.name == "run" {
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        let res = self
+                            .heap
+                            .get(id)
+                            .and_then(|o| o.fields.get(&(cls.to_owned(), "result".into())))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        return Ok(Some(CallOutcome::Returned(Some(res))));
                     }
                     _ => {}
                 }
@@ -8488,7 +16340,10 @@ impl<'a> Vm<'a> {
             ("Ljava/util/concurrent/CountDownLatch;", _, _) => {
                 let cls = "Ljava/util/concurrent/CountDownLatch;";
                 let Some(Value::Obj(id)) = args.first() else {
-                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "CountDownLatch null")?;
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "CountDownLatch null",
+                    )?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let id = *id;
@@ -8503,9 +16358,14 @@ impl<'a> Vm<'a> {
                             return Ok(Some(CallOutcome::Thrown(exc)));
                         }
                         if let Some(obj) = self.heap.get_mut(id) {
-                            obj.fields.insert((cls.to_owned(), "count".into()), Value::Wide(count as u64));
+                            obj.fields.insert(
+                                (cls.to_owned(), "count".into()),
+                                Value::Wide(count as u64),
+                            );
                         }
-                        self.record_call(format!("hook CountDownLatch.<init>({count}) -> obj#{id}"));
+                        self.record_call(format!(
+                            "hook CountDownLatch.<init>({count}) -> obj#{id}"
+                        ));
                         return Ok(Some(CallOutcome::Returned(None)));
                     }
                     ("countDown", "()V") => {
@@ -8585,6 +16445,60 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
             (
+                "Landroid/os/Process;",
+                "getStartUptimeMillis" | "getStartElapsedRealtime" | "getElapsedCpuTime",
+                "()J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(100)))));
+            }
+            ("Landroid/os/Process;", "is64Bit", "()Z")
+            | ("Landroid/os/Process;", "isApplicationUid", "(I)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/Process;", "setThreadPriority", "(I)V" | "(II)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Process;", "getThreadPriority", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/os/Environment;",
+                "isExternalStorageManager",
+                "()Z" | "(Ljava/io/File;)Z",
+            )
+            | ("Landroid/os/Environment;", "isExternalStorageRemovable", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/Environment;", "isExternalStorageEmulated", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/os/Environment;",
+                "getExternalStorageState",
+                "()Ljava/lang/String;" | "(Ljava/io/File;)Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "mounted".into(),
+                )))));
+            }
+            (
+                "Landroid/os/Environment;",
+                "getExternalStorageDirectory"
+                | "getDataDirectory"
+                | "getRootDirectory"
+                | "getDownloadCacheDirectory",
+                "()Ljava/io/File;",
+            ) => {
+                let p = match sig.name.as_str() {
+                    "getDataDirectory" => "/data",
+                    "getRootDirectory" => "/system",
+                    "getDownloadCacheDirectory" => "/data/cache",
+                    _ => "/storage/emulated/0",
+                };
+                let fid = self.alloc_sandboxed_file(p)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
                 "Landroid/preference/PreferenceManager;"
                 | "Landroidx/preference/PreferenceManager;",
                 "getDefaultSharedPreferences",
@@ -8626,6 +16540,40 @@ impl<'a> Vm<'a> {
                 ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
+            (
+                "Landroid/content/ContentResolver;",
+                "getType"
+                | "insert"
+                | "acquireUnstableContentProviderClient"
+                | "acquireContentProviderClient"
+                | "call"
+                | "getStreamTypes",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/content/ContentResolver;", "update" | "delete", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/content/ContentResolver;", "takePersistableUriPermission", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/ContentResolver;",
+                "openInputStream"
+                | "openOutputStream"
+                | "openFileDescriptor"
+                | "openAssetFileDescriptor"
+                | "openTypedAssetFile"
+                | "openTypedAssetFileDescriptor",
+                _,
+            ) => {
+                let exc = self.alloc_exception(
+                    "Ljava/io/FileNotFoundException;",
+                    "ContentResolver URI unavailable in sandboxed runtime",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
             ("Landroid/app/ActivityManager$MemoryInfo;", "<init>", "()V") => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -8640,9 +16588,12 @@ impl<'a> Vm<'a> {
                 {
                     let cls = "Landroid/app/ActivityManager$MemoryInfo;".to_owned();
                     let total = crate::guest_mem::MAX_MAPPED_BYTES as u64;
-                    obj.fields.insert((cls.clone(), "totalMem".into()), Value::Wide(total));
-                    obj.fields.insert((cls.clone(), "availMem".into()), Value::Wide(total / 2));
-                    obj.fields.insert((cls.clone(), "threshold".into()), Value::Wide(total / 16));
+                    obj.fields
+                        .insert((cls.clone(), "totalMem".into()), Value::Wide(total));
+                    obj.fields
+                        .insert((cls.clone(), "availMem".into()), Value::Wide(total / 2));
+                    obj.fields
+                        .insert((cls.clone(), "threshold".into()), Value::Wide(total / 16));
                     obj.fields.insert((cls, "lowMemory".into()), Value::Int(0));
                 }
                 self.record_call(
@@ -8651,8 +16602,121 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/app/ActivityManager;", "setProcessStateSummary", "([B)V") => {
-                self.record_call("hook ActivityManager.setProcessStateSummary() [sandboxed]".into());
+                self.record_call(
+                    "hook ActivityManager.setProcessStateSummary() [sandboxed]".into(),
+                );
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Point;", "<init>", "()V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let cls = "Landroid/graphics/Point;".to_owned();
+                    obj.fields.insert((cls.clone(), "x".into()), Value::Int(0));
+                    obj.fields.insert((cls, "y".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Point;", "<init>", "(II)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let cls = "Landroid/graphics/Point;".to_owned();
+                    obj.fields.insert(
+                        (cls.clone(), "x".into()),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (cls, "y".into()),
+                        Value::Int(args.get(2).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/WindowManager;", "getDefaultDisplay", "()Landroid/view/Display;") => {
+                let id = self.alloc("Landroid/view/Display;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/view/Display;",
+                "getSize" | "getRealSize",
+                "(Landroid/graphics/Point;)V",
+            ) => {
+                // Report the runtime's actual 512x384 framebuffer dimensions honestly.
+                if let Some(Value::Obj(pid)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*pid)
+                {
+                    let cls = "Landroid/graphics/Point;".to_owned();
+                    obj.fields
+                        .insert((cls.clone(), "x".into()), Value::Int(512));
+                    obj.fields.insert((cls, "y".into()), Value::Int(384));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+            ) => {
+                let name = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if name == "layout_inflater" {
+                    let id = self.ensure_layout_inflater()?;
+                    self.record_call(format!(
+                        "hook Context.getSystemService({name:?}) -> obj#{id} (Landroid/view/LayoutInflater;) [sandboxed]"
+                    ));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
+                let cls = match name.as_str() {
+                    "activity" => Some("Landroid/app/ActivityManager;"),
+                    "window" => Some("Landroid/view/WindowManager;"),
+                    "notification" => Some("Landroid/app/NotificationManager;"),
+                    "connectivity" => Some("Landroid/net/ConnectivityManager;"),
+                    "audio" => Some("Landroid/media/AudioManager;"),
+                    "power" => Some("Landroid/os/PowerManager;"),
+                    "input_method" => Some("Landroid/view/inputmethod/InputMethodManager;"),
+                    "uimode" => Some("Landroid/app/UiModeManager;"),
+                    "display" => Some("Landroid/hardware/display/DisplayManager;"),
+                    "clipboard" => Some("Landroid/content/ClipboardManager;"),
+                    "sensor" => Some("Landroid/hardware/SensorManager;"),
+                    "storage" => Some("Landroid/os/storage/StorageManager;"),
+                    "keyguard" => Some("Landroid/app/KeyguardManager;"),
+                    "jobscheduler" => Some("Landroid/app/job/JobScheduler;"),
+                    "alarm" => Some("Landroid/app/AlarmManager;"),
+                    "vibrator" => Some("Landroid/os/Vibrator;"),
+                    "accessibility" => Some("Landroid/view/accessibility/AccessibilityManager;"),
+                    "phone" => Some("Landroid/telephony/TelephonyManager;"),
+                    "wifi" => Some("Landroid/net/wifi/WifiManager;"),
+                    "user" => Some("Landroid/os/UserManager;"),
+                    "batterymanager" => Some("Landroid/os/BatteryManager;"),
+                    "captioning" => Some("Landroid/view/accessibility/CaptioningManager;"),
+                    "textservices" => Some("Landroid/view/textservice/TextServicesManager;"),
+                    "autofill" => Some("Landroid/view/autofill/AutofillManager;"),
+                    "shortcut" => Some("Landroid/content/pm/ShortcutManager;"),
+                    "usagestats" => Some("Landroid/app/usage/UsageStatsManager;"),
+                    "biometric" => Some("Landroid/hardware/biometrics/BiometricManager;"),
+                    "fingerprint" => Some("Landroid/hardware/fingerprint/FingerprintManager;"),
+                    "location" => Some("Landroid/location/LocationManager;"),
+                    "search" => Some("Landroid/app/SearchManager;"),
+                    "camera" => Some("Landroid/hardware/camera2/CameraManager;"),
+                    "locale" => Some("Landroid/app/LocaleManager;"),
+                    _ => None,
+                };
+                if let Some(cls) = cls {
+                    let id = self.alloc(cls)?;
+                    self.record_call(format!(
+                        "hook Context.getSystemService({name:?}) -> obj#{id} ({cls}) [sandboxed]"
+                    ));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
+                self.record_call(format!(
+                    "hook Context.getSystemService({name:?}) -> null [sandboxed]"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
             (
                 "Landroid/content/Context;"
@@ -8665,12 +16729,53 @@ impl<'a> Vm<'a> {
                 let name = args
                     .get(1)
                     .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
-                if matches!(args.get(1), Some(Value::Class(c)) if c == "Landroid/app/ActivityManager;") {
-                    let id = self.alloc("Landroid/app/ActivityManager;")?;
-                    self.record_call(format!(
-                        "hook Context.getSystemService({name}) -> obj#{id} [sandboxed]"
-                    ));
-                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                if let Some(Value::Class(c)) = args.get(1) {
+                    if c == "Landroid/view/LayoutInflater;" {
+                        let id = self.ensure_layout_inflater()?;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                    }
+                    if matches!(
+                        c.as_str(),
+                        "Landroid/app/ActivityManager;"
+                            | "Landroid/view/WindowManager;"
+                            | "Landroid/app/NotificationManager;"
+                            | "Landroid/net/ConnectivityManager;"
+                            | "Landroid/media/AudioManager;"
+                            | "Landroid/os/PowerManager;"
+                            | "Landroid/view/inputmethod/InputMethodManager;"
+                            | "Landroid/app/UiModeManager;"
+                            | "Landroid/hardware/display/DisplayManager;"
+                            | "Landroid/content/ClipboardManager;"
+                            | "Landroid/hardware/SensorManager;"
+                            | "Landroid/os/storage/StorageManager;"
+                            | "Landroid/app/KeyguardManager;"
+                            | "Landroid/app/job/JobScheduler;"
+                            | "Landroid/app/AlarmManager;"
+                            | "Landroid/os/Vibrator;"
+                            | "Landroid/view/accessibility/AccessibilityManager;"
+                            | "Landroid/telephony/TelephonyManager;"
+                            | "Landroid/net/wifi/WifiManager;"
+                            | "Landroid/os/UserManager;"
+                            | "Landroid/os/BatteryManager;"
+                            | "Landroid/view/accessibility/CaptioningManager;"
+                            | "Landroid/view/textservice/TextServicesManager;"
+                            | "Landroid/view/autofill/AutofillManager;"
+                            | "Landroid/content/pm/ShortcutManager;"
+                            | "Landroid/app/usage/UsageStatsManager;"
+                            | "Landroid/hardware/biometrics/BiometricManager;"
+                            | "Landroid/hardware/fingerprint/FingerprintManager;"
+                            | "Landroid/location/LocationManager;"
+                            | "Landroid/app/SearchManager;"
+                            | "Landroid/hardware/camera2/CameraManager;"
+                            | "Landroid/app/LocaleManager;"
+                    ) {
+                        let c_owned = c.clone();
+                        let id = self.alloc(&c_owned)?;
+                        self.record_call(format!(
+                            "hook Context.getSystemService({name}) -> obj#{id} [sandboxed]"
+                        ));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                    }
                 }
                 self.record_call(format!(
                     "hook Context.getSystemService({name}) -> null [sandboxed]"
@@ -8682,11 +16787,7530 @@ impl<'a> Vm<'a> {
                 | "Landroid/content/ContextWrapper;"
                 | "Landroid/app/Activity;"
                 | "Landroid/app/Application;",
+                "registerComponentCallbacks" | "unregisterComponentCallbacks",
+                "(Landroid/content/ComponentCallbacks;)V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "createConfigurationContext",
+                "(Landroid/content/res/Configuration;)Landroid/content/Context;",
+            ) => {
+                let cid = self.alloc("Landroid/content/Context;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;",
+                "startActivity",
+                "(Landroid/content/Intent;)V" | "(Landroid/content/Intent;Landroid/os/Bundle;)V",
+            ) => {
+                self.record_call("hook Context.startActivity() [sandboxed]".into());
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;"
+                | "Landroid/content/res/Resources;",
+                "getAssets",
+                "()Landroid/content/res/AssetManager;",
+            ) => {
+                let aid = self.alloc("Landroid/content/res/AssetManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            (
+                "Landroid/graphics/ImageDecoder;",
+                "createSource",
+                "(Ljava/nio/ByteBuffer;)Landroid/graphics/ImageDecoder$Source;",
+            ) => {
+                let id = self.alloc("Landroid/graphics/ImageDecoder$Source;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/app/NotificationChannel;",
+                "<init>",
+                "(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let cls = "Landroid/app/NotificationChannel;".to_owned();
+                    let cid = args.get(1).cloned().unwrap_or(Value::Null);
+                    let nm = args.get(2).cloned().unwrap_or(Value::Null);
+                    let imp = args.get(3).map_or(0, Value::as_i32);
+                    obj.fields.insert((cls.clone(), "id".into()), cid);
+                    obj.fields.insert((cls.clone(), "name".into()), nm);
+                    obj.fields
+                        .insert((cls, "importance".into()), Value::Int(imp));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/NotificationChannel;",
+                "setName"
+                | "setDescription"
+                | "setImportance"
+                | "enableLights"
+                | "enableVibration"
+                | "setShowBadge"
+                | "setLightColor"
+                | "setVibrationPattern"
+                | "setSound"
+                | "setLockscreenVisibility"
+                | "setGroup",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/NotificationChannel;",
+                "canShowBadge" | "shouldVibrate" | "shouldShowLights",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/NotificationChannel;", "getLockscreenVisibility", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/NotificationChannel;", "getSound", "()Landroid/net/Uri;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/NotificationChannelGroup;", "<init>" | "setDescription", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/NotificationChannelGroup;", "getChannels", "()Ljava/util/List;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/app/NotificationChannelGroup;", "getId" | "getName", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(String::new())))));
+            }
+            ("Landroid/app/NotificationChannel;", "getId", "()Ljava/lang/String;") => {
+                let v = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/app/NotificationChannel;".to_owned(), "id".into()))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(v))));
+            }
+            ("Landroid/app/NotificationChannel;", "getImportance", "()I") => {
+                let imp = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/app/NotificationChannel;".to_owned(),
+                            "importance".into(),
+                        ))
+                    })
+                    .map_or(3, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(imp)))));
+            }
+            (
+                "Landroid/app/NotificationManager;",
+                "createNotificationChannel"
+                | "createNotificationChannels"
+                | "createNotificationChannelGroup"
+                | "createNotificationChannelGroups"
+                | "deleteNotificationChannel"
+                | "deleteNotificationChannelGroup"
+                | "setNotificationDelegate"
+                | "cancel"
+                | "cancelAll"
+                | "notify",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/NotificationManager;",
+                "getNotificationChannels" | "getNotificationChannelGroups",
+                "()Ljava/util/List;",
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/app/NotificationManager;",
+                "getActiveNotifications",
+                "()[Landroid/service/notification/StatusBarNotification;",
+            ) => {
+                let aid =
+                    self.alloc_array("[Landroid/service/notification/StatusBarNotification;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/app/NotificationManager;",
+                "getNotificationChannel"
+                | "getNotificationChannelGroup"
+                | "getNotificationDelegate",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/NotificationManager;", "areNotificationsEnabled", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/concurrent/locks/ReentrantLock;", "<init>", "()V" | "(Z)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantLock;",
+                "lock" | "lockInterruptibly" | "unlock",
+                "()V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantLock;",
+                "tryLock",
+                "()Z" | "(JLjava/util/concurrent/TimeUnit;)Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantLock;",
+                "isHeldByCurrentThread" | "isLocked",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "<init>", "()V" | "(Z)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock;",
+                "readLock",
+                "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
+            )
+            | (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock;",
+                "readLock",
+                "()Ljava/util/concurrent/locks/Lock;",
+            ) => {
+                let lid =
+                    self.alloc("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock;",
+                "writeLock",
+                "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;",
+            )
+            | (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock;",
+                "writeLock",
+                "()Ljava/util/concurrent/locks/Lock;",
+            ) => {
+                let lid =
+                    self.alloc("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"
+                | "Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"
+                | "Ljava/util/concurrent/locks/Lock;",
+                "lock" | "lockInterruptibly" | "unlock",
+                "()V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"
+                | "Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"
+                | "Ljava/util/concurrent/locks/Lock;",
+                "tryLock",
+                "()Z" | "(JLjava/util/concurrent/TimeUnit;)Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Ljava/util/Random;" | "Ljava/security/SecureRandom;",
+                "<init>",
+                "()V" | "(J)V" | "([B)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    let seed = if sig.proto == "(J)V" {
+                        arg_wide(args, 1)
+                    } else {
+                        0x5DEECE66D_u64 ^ (*id as u64)
+                    };
+                    self.rng_state.insert(*id, seed);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/Random;" | "Ljava/security/SecureRandom;",
+                "setSeed",
+                "(J)V" | "([B)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    let seed = if sig.proto == "(J)V" {
+                        arg_wide(args, 1)
+                    } else {
+                        0x5DEECE66D_u64
+                    };
+                    self.rng_state.insert(*id, seed);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/ThreadLocalRandom;",
+                "current",
+                "()Ljava/util/concurrent/ThreadLocalRandom;",
+            ) => {
+                let id = self.alloc("Ljava/util/concurrent/ThreadLocalRandom;")?;
+                self.rng_state
+                    .insert(id, 0x5DEECE66D_u64.wrapping_add(self.steps));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextInt",
+                "()I" | "(I)I" | "(II)I",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Random null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if sig.proto == "(II)I" {
+                    let origin = args.get(1).map_or(0, Value::as_i32);
+                    let bound = args.get(2).map_or(0, Value::as_i32);
+                    if origin >= bound {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be greater than origin",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let span = (i64::from(bound) - i64::from(origin)) as u64;
+                    let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                    *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let v = (i64::from(origin) + ((*st >> 16) % span) as i64) as i32;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+                }
+                if sig.proto == "(I)I" {
+                    let bound = args.get(1).map_or(0, Value::as_i32);
+                    if bound <= 0 {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be positive",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                    *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let v = ((*st >> 33) as u32 % (bound as u32)) as i32;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+                }
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (*st >> 32) as i32,
+                )))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextLong",
+                "()J" | "(J)J" | "(JJ)J",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Random null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if sig.proto == "(JJ)J" {
+                    let origin = arg_wide(args, 1) as i64;
+                    let bound = arg_wide(args, 3) as i64;
+                    if origin >= bound {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be greater than origin",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let span = (bound.wrapping_sub(origin)) as u64;
+                    let v = origin.wrapping_add((*st % span) as i64) as u64;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Wide(v)))));
+                }
+                if sig.proto == "(J)J" {
+                    let bound = arg_wide(args, 1) as i64;
+                    if bound <= 0 {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be positive",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let v = *st % (bound as u64);
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Wide(v)))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(*st)))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextDouble",
+                "()D" | "(D)D",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Random null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let unit = ((*st >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                let val = if sig.proto == "(D)D" {
+                    let bound = f64::from_bits(arg_wide(args, 1));
+                    if !(bound > 0.0) {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be positive",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    unit * bound
+                } else {
+                    unit
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    val.to_bits(),
+                )))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextFloat",
+                "()F",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Random null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let unit = ((*st >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    unit.to_bits() as i32,
+                )))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextBoolean",
+                "()Z",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Random null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    ((*st >> 63) & 1) as i32,
+                )))));
+            }
+            (
+                "Ljava/util/Random;"
+                | "Ljava/security/SecureRandom;"
+                | "Ljava/util/concurrent/ThreadLocalRandom;",
+                "nextBytes",
+                "([B)V",
+            ) => {
+                let (Some(Value::Obj(id)), Some(&Value::Arr(aid))) = (args.first(), args.get(1))
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Random.nextBytes(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let st = self.rng_state.entry(*id).or_insert(0x5DEECE66D);
+                for slot in &mut self.arrays[aid].items {
+                    *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *slot = Value::Int(((*st >> 56) as i8) as i32);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/LongSparseArray;", "<init>", "()V" | "(I)V") => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    self.long_sparse_arrays.insert(*id, Vec::new());
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/LongSparseArray;", "size", "()I") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let len = self.long_sparse_arrays.get(id).map_or(0, Vec::len) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(len)))));
+            }
+            ("Landroid/util/LongSparseArray;", "put" | "append", "(JLjava/lang/Object;)V") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = arg_wide(args, 1) as i64;
+                let val = args.get(3).cloned().unwrap_or(Value::Null);
+                let arr = self.long_sparse_arrays.entry(*id).or_default();
+                match arr.binary_search_by_key(&key, |(k, _)| *k) {
+                    Ok(idx) => arr[idx].1 = val,
+                    Err(idx) => {
+                        if arr.len() >= MAX_COLLECTION_ITEMS {
+                            return err("LongSparseArray exceeds item limit");
+                        }
+                        arr.insert(idx, (key, val));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/LongSparseArray;",
+                "get",
+                "(J)Ljava/lang/Object;" | "(JLjava/lang/Object;)Ljava/lang/Object;",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = arg_wide(args, 1) as i64;
+                let def = args.get(3).cloned().unwrap_or(Value::Null);
+                let val = self
+                    .long_sparse_arrays
+                    .get(id)
+                    .and_then(|arr| {
+                        arr.binary_search_by_key(&key, |(k, _)| *k)
+                            .ok()
+                            .map(|i| arr[i].1.clone())
+                    })
+                    .unwrap_or(def);
+                return Ok(Some(CallOutcome::Returned(Some(val))));
+            }
+            ("Landroid/util/LongSparseArray;", "keyAt", "(I)J") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(0, Value::as_i32);
+                let Some(k) = self
+                    .long_sparse_arrays
+                    .get(id)
+                    .and_then(|arr| usize::try_from(idx).ok().and_then(|i| arr.get(i)))
+                    .map(|(k, _)| *k)
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                        "LongSparseArray.keyAt",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(k as u64)))));
+            }
+            ("Landroid/util/LongSparseArray;", "valueAt", "(I)Ljava/lang/Object;") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(0, Value::as_i32);
+                let Some(v) = self
+                    .long_sparse_arrays
+                    .get(id)
+                    .and_then(|arr| usize::try_from(idx).ok().and_then(|i| arr.get(i)))
+                    .map(|(_, v)| v.clone())
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                        "LongSparseArray.valueAt",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(v))));
+            }
+            ("Landroid/util/LongSparseArray;", "indexOfKey", "(J)I") => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "LongSparseArray null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = arg_wide(args, 1) as i64;
+                let idx = self.long_sparse_arrays.get(id).map_or(-1, |arr| {
+                    match arr.binary_search_by_key(&key, |(k, _)| *k) {
+                        Ok(i) => i as i32,
+                        Err(i) => !(i as i32),
+                    }
+                });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(idx)))));
+            }
+            ("Landroid/util/LongSparseArray;", "remove" | "delete", "(J)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.long_sparse_arrays.get_mut(id)
+                {
+                    let key = arg_wide(args, 1) as i64;
+                    if let Ok(idx) = arr.binary_search_by_key(&key, |(k, _)| *k) {
+                        arr.remove(idx);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/LongSparseArray;", "clear", "()V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.long_sparse_arrays.get_mut(id)
+                {
+                    arr.clear();
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/LongSparseArray;", "removeAt", "(I)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.long_sparse_arrays.get_mut(id)
+                {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    if let Ok(i) = usize::try_from(idx)
+                        && i < arr.len()
+                    {
+                        arr.remove(i);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "<init>",
+                "()V" | "(I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first() {
+                    self.sparse_arrays.insert(*id, Vec::new());
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "size",
+                "()I",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let len = self.sparse_arrays.get(id).map_or(0, Vec::len) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(len)))));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "put" | "append",
+                "(ILjava/lang/Object;)V" | "(II)V" | "(IZ)V" | "(IJ)V",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = args.get(1).map_or(0, Value::as_i32);
+                let val = if sig.proto == "(IJ)V" {
+                    Value::Wide(arg_wide(args, 2))
+                } else {
+                    args.get(2).cloned().unwrap_or(Value::Null)
+                };
+                let arr = self.sparse_arrays.entry(*id).or_default();
+                match arr.binary_search_by_key(&key, |(k, _)| *k) {
+                    Ok(idx) => arr[idx].1 = val,
+                    Err(idx) => {
+                        if arr.len() >= MAX_COLLECTION_ITEMS {
+                            return err("SparseArray exceeds item limit");
+                        }
+                        arr.insert(idx, (key, val));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "get",
+                "(I)Ljava/lang/Object;"
+                | "(ILjava/lang/Object;)Ljava/lang/Object;"
+                | "(I)I"
+                | "(II)I"
+                | "(I)Z"
+                | "(IZ)Z"
+                | "(I)J"
+                | "(IJ)J",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = args.get(1).map_or(0, Value::as_i32);
+                let def = if sig.proto == "(I)J" {
+                    Value::Wide(0)
+                } else if sig.proto == "(IJ)J" {
+                    Value::Wide(arg_wide(args, 2))
+                } else if matches!(sig.proto.as_str(), "(I)I" | "(I)Z") {
+                    Value::Int(0)
+                } else {
+                    args.get(2).cloned().unwrap_or(Value::Null)
+                };
+                let val = self
+                    .sparse_arrays
+                    .get(id)
+                    .and_then(|arr| {
+                        arr.binary_search_by_key(&key, |(k, _)| *k)
+                            .ok()
+                            .map(|i| arr[i].1.clone())
+                    })
+                    .unwrap_or(def);
+                return Ok(Some(CallOutcome::Returned(Some(val))));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "keyAt",
+                "(I)I",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(0, Value::as_i32);
+                let Some(k) = self
+                    .sparse_arrays
+                    .get(id)
+                    .and_then(|arr| usize::try_from(idx).ok().and_then(|i| arr.get(i)))
+                    .map(|(k, _)| *k)
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                        "SparseArray.keyAt",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(k)))));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "valueAt",
+                "(I)Ljava/lang/Object;" | "(I)I" | "(I)Z" | "(I)J",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let idx = args.get(1).map_or(0, Value::as_i32);
+                let Some(v) = self
+                    .sparse_arrays
+                    .get(id)
+                    .and_then(|arr| usize::try_from(idx).ok().and_then(|i| arr.get(i)))
+                    .map(|(_, v)| v.clone())
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                        "SparseArray.valueAt",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                return Ok(Some(CallOutcome::Returned(Some(v))));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "indexOfKey",
+                "(I)I",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "SparseArray null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let key = args.get(1).map_or(0, Value::as_i32);
+                let idx = self.sparse_arrays.get(id).map_or(-1, |arr| {
+                    match arr.binary_search_by_key(&key, |(k, _)| *k) {
+                        Ok(i) => i as i32,
+                        Err(i) => !(i as i32),
+                    }
+                });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(idx)))));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "remove" | "delete",
+                "(I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.sparse_arrays.get_mut(id)
+                {
+                    let key = args.get(1).map_or(0, Value::as_i32);
+                    if let Ok(idx) = arr.binary_search_by_key(&key, |(k, _)| *k) {
+                        arr.remove(idx);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "clear",
+                "()V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.sparse_arrays.get_mut(id)
+                {
+                    arr.clear();
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/SparseArray;"
+                | "Landroid/util/SparseIntArray;"
+                | "Landroid/util/SparseBooleanArray;"
+                | "Landroid/util/SparseLongArray;",
+                "removeAt",
+                "(I)V",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(arr) = self.sparse_arrays.get_mut(id)
+                {
+                    let idx = args.get(1).map_or(-1, Value::as_i32);
+                    if let Ok(i) = usize::try_from(idx)
+                        && i < arr.len()
+                    {
+                        arr.remove(i);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/job/JobScheduler;", "getAllPendingJobs", "()Ljava/util/List;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/app/job/JobScheduler;", "getPendingJob", "(I)Landroid/app/job/JobInfo;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/job/JobScheduler;", "schedule", "(Landroid/app/job/JobInfo;)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/app/job/JobScheduler;", "cancel" | "cancelAll", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/job/JobScheduler;",
+                "forNamespace",
+                "(Ljava/lang/String;)Landroid/app/job/JobScheduler;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/app/job/JobScheduler;", "getPendingJobReason", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/job/JobInfo$Builder;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/job/JobInfo$Builder;", "build", "()Landroid/app/job/JobInfo;") => {
+                let jid = self.alloc("Landroid/app/job/JobInfo;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(jid)))));
+            }
+            ("Landroid/app/job/JobInfo$Builder;", _, _)
+                if sig.proto.ends_with("Landroid/app/job/JobInfo$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/app/AlarmManager;",
+                "set"
+                | "setExact"
+                | "setExactAndAllowWhileIdle"
+                | "setAndAllowWhileIdle"
+                | "setRepeating"
+                | "setInexactRepeating"
+                | "setWindow"
+                | "cancel",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/AlarmManager;", "canScheduleExactAlarms", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/net/ConnectivityManager;",
+                "getActiveNetwork"
+                | "getActiveNetworkInfo"
+                | "getNetworkInfo"
+                | "getNetworkCapabilities"
+                | "getLinkProperties"
+                | "getDefaultProxy",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/net/ConnectivityManager;", "getAllNetworks", "()[Landroid/net/Network;") => {
+                let aid = self.alloc_array("[Landroid/net/Network;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/net/ConnectivityManager;", "getRestrictBackgroundStatus", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/net/ConnectivityManager;",
+                "isActiveNetworkMetered" | "isDefaultNetworkActive",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/net/ConnectivityManager;",
+                "registerDefaultNetworkCallback"
+                | "registerNetworkCallback"
+                | "unregisterNetworkCallback"
+                | "addDefaultNetworkActiveListener"
+                | "removeDefaultNetworkActiveListener"
+                | "reportNetworkConnectivity",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/accessibility/AccessibilityManager;",
+                "isEnabled" | "isTouchExplorationEnabled" | "isRequestFromAccessibilityTool",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/accessibility/AccessibilityManager;",
+                "getRecommendedTimeoutMillis",
+                "(II)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    args.get(1).map_or(0, Value::as_i32),
+                )))));
+            }
+            (
+                "Landroid/view/accessibility/AccessibilityManager;",
+                "sendAccessibilityEvent" | "interrupt",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/accessibility/AccessibilityManager;",
+                "getEnabledAccessibilityServiceList" | "getInstalledAccessibilityServiceList",
+                _,
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/view/accessibility/AccessibilityManager;",
+                "addAccessibilityStateChangeListener"
+                | "removeAccessibilityStateChangeListener"
+                | "addTouchExplorationStateChangeListener"
+                | "removeTouchExplorationStateChangeListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/app/UiModeManager;", "getCurrentModeType" | "getNightMode", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/app/UiModeManager;", "getContrast", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/UiModeManager;",
+                "addContrastChangeListener" | "removeContrastChangeListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/inputmethod/InputMethodManager;",
+                "isActive" | "isAcceptingText" | "hideSoftInputFromWindow" | "showSoftInput",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/inputmethod/InputMethodManager;",
+                "getInputMethodList" | "getEnabledInputMethodList",
+                _,
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/view/inputmethod/InputMethodManager;", "getCurrentInputMethodInfo", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/inputmethod/InputMethodManager;",
+                "restartInput"
+                | "viewClicked"
+                | "updateSelection"
+                | "updateExtractedText"
+                | "updateCursorAnchorInfo"
+                | "sendAppPrivateCommand"
+                | "startStylusHandwriting",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/telephony/TelephonyManager;",
+                "getPhoneType" | "getCallState" | "getDataState" | "getDataActivity"
+                | "getDataNetworkType",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/telephony/TelephonyManager;",
+                "getNetworkOperator"
+                | "getNetworkOperatorName"
+                | "getSimOperator"
+                | "getSimOperatorName"
+                | "getSimCountryIso"
+                | "getNetworkCountryIso",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(String::new())))));
+            }
+            ("Landroid/telephony/TelephonyManager;", "getSignalStrength", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/telephony/TelephonyManager;",
+                "registerTelephonyCallback" | "unregisterTelephonyCallback" | "listen",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/net/wifi/WifiManager;", "isWifiEnabled", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/net/wifi/WifiManager;", "getConnectionInfo", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/net/wifi/WifiManager;", "calculateSignalLevel", "(II)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/BatteryManager;", "isCharging", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/BatteryManager;", "getIntProperty", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(80)))));
+            }
+            ("Landroid/os/BatteryManager;", "getLongProperty", "(I)J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(80)))));
+            }
+            (
+                "Landroid/os/Vibrator;",
+                "hasVibrator" | "hasAmplitudeControl" | "areAllPrimitivesSupported",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/Vibrator;", "vibrate" | "cancel", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/storage/StorageManager;", "getCacheQuotaBytes", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    64 * 1024 * 1024,
+                )))));
+            }
+            ("Landroid/os/storage/StorageManager;", "getUuidForPath", _) => {
+                let id = self.alloc("Ljava/util/UUID;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/os/storage/StorageManager;", "getStorageVolume", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/os/UserManager;", "isUserUnlocked" | "isSystemUser", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/UserManager;", "isDemoUser", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/hardware/display/DisplayManager;",
+                "getDisplay",
+                "(I)Landroid/view/Display;",
+            ) => {
+                let did = self.alloc("Landroid/view/Display;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Landroid/hardware/display/DisplayManager;",
+                "getDisplays",
+                "()[Landroid/view/Display;",
+            ) => {
+                let did = self.alloc("Landroid/view/Display;")?;
+                let aid = self.alloc_array("[Landroid/view/Display;", 1)?;
+                self.arrays[aid].items = vec![Value::Obj(did)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/hardware/display/DisplayManager;",
+                "registerDisplayListener"
+                | "unregisterDisplayListener"
+                | "registerTopologyListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/hardware/display/DisplayManager;", "getDisplayTopology", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/pm/ShortcutManager;",
+                "getDynamicShortcuts" | "getManifestShortcuts" | "getPinnedShortcuts",
+                "()Ljava/util/List;",
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/content/pm/ShortcutManager;", "getMaxShortcutCountPerActivity", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(4)))));
+            }
+            ("Landroid/content/pm/ShortcutManager;", "reportShortcutUsed", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Class;", "getFields", "()[Ljava/lang/reflect/Field;") => {
+                let aid = self.alloc_array("[Ljava/lang/reflect/Field;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "getMethod" | "getDeclaredMethod",
+                "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            ) => {
+                let (Some(Value::Class(target_cls)), Some(Value::Str(mname))) =
+                    (args.first().cloned(), args.get(1).cloned())
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Class.getMethod(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mut param_descs = String::new();
+                if let Some(Value::Arr(aid)) = args.get(2) {
+                    for item in &self.arrays[*aid].items {
+                        if let Value::Class(cd) = item {
+                            param_descs.push_str(cd);
+                        }
+                    }
+                }
+                let prefix = format!("({param_descs})");
+                let mut found_proto: Option<String> = None;
+                let mut cur = Some(target_cls.clone());
+                for _ in 0..32 {
+                    let Some(c) = cur else { break };
+                    if let Some(&owner) = self.class_owner.get(&c)
+                        && let Some(mp) =
+                            self.images[owner].find_method_proto_by_params(&c, &mname, &prefix)?
+                    {
+                        found_proto = Some(mp);
+                    }
+                    if found_proto.is_some() || sig.name == "getDeclaredMethod" {
+                        break;
+                    }
+                    cur = self
+                        .superclass_of(&c)
+                        .or_else(|| Self::framework_superclass(&c))
+                        .map(str::to_owned);
+                }
+                if found_proto.is_none() {
+                    found_proto = match (target_cls.as_str(), mname.as_str(), prefix.as_str()) {
+                        ("Landroid/os/Handler;", "createAsync", "(Landroid/os/Looper;)") => {
+                            Some("(Landroid/os/Looper;)Landroid/os/Handler;".into())
+                        }
+                        (
+                            "Landroid/os/Handler;",
+                            "createAsync",
+                            "(Landroid/os/Looper;Landroid/os/Handler$Callback;)",
+                        ) => Some(
+                            "(Landroid/os/Looper;Landroid/os/Handler$Callback;)Landroid/os/Handler;"
+                                .into(),
+                        ),
+                        ("Landroid/os/Trace;", "isTagEnabled", "(J)") => Some("(J)Z".into()),
+                        ("Landroid/os/Trace;", "traceBegin", "(JLjava/lang/String;)") => {
+                            Some("(JLjava/lang/String;)V".into())
+                        }
+                        ("Landroid/os/Trace;", "traceEnd", "(J)") => Some("(J)V".into()),
+                        ("Landroid/os/SystemProperties;", "get", "(Ljava/lang/String;)") => {
+                            Some("(Ljava/lang/String;)Ljava/lang/String;".into())
+                        }
+                        (
+                            "Landroid/os/SystemProperties;",
+                            "get",
+                            "(Ljava/lang/String;Ljava/lang/String;)",
+                        ) => Some("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".into()),
+                        ("Landroid/os/SystemProperties;", "getInt", "(Ljava/lang/String;I)") => {
+                            Some("(Ljava/lang/String;I)I".into())
+                        }
+                        ("Landroid/os/SystemProperties;", "getLong", "(Ljava/lang/String;J)") => {
+                            Some("(Ljava/lang/String;J)J".into())
+                        }
+                        (
+                            "Landroid/os/SystemProperties;",
+                            "getBoolean",
+                            "(Ljava/lang/String;Z)",
+                        ) => Some("(Ljava/lang/String;Z)Z".into()),
+                        _ => None,
+                    };
+                }
+                let Some(proto) = found_proto else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NoSuchMethodException;",
+                        &format!("{target_cls}.{mname}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mid = self.alloc("Ljava/lang/reflect/Method;")?;
+                if let Some(obj) = self.heap.get_mut(mid) {
+                    let mc = "Ljava/lang/reflect/Method;".to_owned();
+                    obj.fields
+                        .insert((mc.clone(), "cls".into()), Value::Str(target_cls));
+                    obj.fields
+                        .insert((mc.clone(), "name".into()), Value::Str(mname));
+                    obj.fields.insert((mc, "proto".into()), Value::Str(proto));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "getConstructor" | "getDeclaredConstructor",
+                "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+            ) => {
+                let Some(Value::Class(target_cls)) = args.first().cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Class.getConstructor(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mut param_descs = String::new();
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    for item in &self.arrays[*aid].items {
+                        if let Value::Class(cd) = item {
+                            param_descs.push_str(cd);
+                        }
+                    }
+                }
+                let proto = format!("({param_descs})V");
+                let exists = self
+                    .class_owner
+                    .get(&target_cls)
+                    .and_then(|&owner| {
+                        self.images[owner]
+                            .find_method(&target_cls, "<init>", &proto)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some()
+                    || matches!(
+                        (target_cls.as_str(), proto.as_str()),
+                        (
+                            "Landroid/os/Handler;",
+                            "()V"
+                                | "(Landroid/os/Looper;)V"
+                                | "(Landroid/os/Handler$Callback;)V"
+                                | "(Landroid/os/Looper;Landroid/os/Handler$Callback;)V"
+                                | "(Landroid/os/Looper;Landroid/os/Handler$Callback;Z)V"
+                        )
+                    );
+                if !exists {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NoSuchMethodException;",
+                        &format!("{target_cls}.<init>{proto}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let cid = self.alloc("Ljava/lang/reflect/Constructor;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    let cc = "Ljava/lang/reflect/Constructor;".to_owned();
+                    obj.fields
+                        .insert((cc.clone(), "cls".into()), Value::Str(target_cls));
+                    obj.fields.insert((cc, "proto".into()), Value::Str(proto));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Ljava/lang/Class;",
+                "getField" | "getDeclaredField",
+                "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            ) => {
+                let (Some(Value::Class(target_cls)), Some(Value::Str(fname))) =
+                    (args.first().cloned(), args.get(1).cloned())
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Class.getField(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if target_cls == "Lsun/misc/Unsafe;" && fname == "theUnsafe" {
+                    let fid = self.alloc("Ljava/lang/reflect/Field;")?;
+                    if let Some(obj) = self.heap.get_mut(fid) {
+                        let fc = "Ljava/lang/reflect/Field;".to_owned();
+                        obj.fields
+                            .insert((fc.clone(), "cls".into()), Value::Str(target_cls));
+                        obj.fields
+                            .insert((fc.clone(), "name".into()), Value::Str(fname));
+                        obj.fields.insert(
+                            (fc.clone(), "type".into()),
+                            Value::Str("Lsun/misc/Unsafe;".into()),
+                        );
+                        obj.fields
+                            .insert((fc, "modifiers".into()), Value::Int(0x001a));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+                }
+                let mut found: Option<(String, String, u32)> = None;
+                let mut cur = Some(target_cls.clone());
+                for _ in 0..32 {
+                    let Some(c) = cur else { break };
+                    if let Some(&owner) = self.class_owner.get(&c)
+                        && let Some((fty, acc)) = self.images[owner].find_field(&c, &fname)?
+                    {
+                        found = Some((c.clone(), fty, acc));
+                    }
+                    if found.is_some() || sig.name == "getDeclaredField" {
+                        break;
+                    }
+                    cur = self
+                        .superclass_of(&c)
+                        .or_else(|| Self::framework_superclass(&c))
+                        .map(str::to_owned);
+                }
+                let Some((decl_cls, fty, acc)) = found else {
+                    let exc = self.alloc_exception("Ljava/lang/NoSuchFieldException;", &fname)?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let fid = self.alloc("Ljava/lang/reflect/Field;")?;
+                if let Some(obj) = self.heap.get_mut(fid) {
+                    let fc = "Ljava/lang/reflect/Field;".to_owned();
+                    obj.fields
+                        .insert((fc.clone(), "cls".into()), Value::Str(decl_cls));
+                    obj.fields
+                        .insert((fc.clone(), "name".into()), Value::Str(fname));
+                    obj.fields
+                        .insert((fc.clone(), "type".into()), Value::Str(fty));
+                    obj.fields
+                        .insert((fc, "modifiers".into()), Value::Int(acc as i32));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Ljava/lang/reflect/Method;"
+                | "Ljava/lang/reflect/Constructor;"
+                | "Ljava/lang/reflect/Field;"
+                | "Ljava/lang/reflect/AccessibleObject;",
+                "setAccessible",
+                "(Z)V",
+            ) => {
+                if args.first().is_none_or(Value::is_null_ref) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "AccessibleObject.setAccessible on null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/reflect/Field;", "getModifiers", "()I") => {
+                let Some(Value::Obj(fid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Field null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let m = self
+                    .heap
+                    .get(*fid)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/reflect/Field;".into(), "modifiers".into()))
+                    })
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(m)))));
+            }
+            ("Ljava/lang/reflect/Field;", "getName", "()Ljava/lang/String;") => {
+                let Some(Value::Obj(fid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Field null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let n = self
+                    .heap
+                    .get(*fid)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/reflect/Field;".into(), "name".into()))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(n))));
+            }
+            ("Ljava/lang/reflect/Field;", "getType", "()Ljava/lang/Class;") => {
+                let Some(Value::Obj(fid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Field null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let t = self
+                    .heap
+                    .get(*fid)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/reflect/Field;".into(), "type".into()))
+                    })
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(Value::Class(s.clone())),
+                        _ => None,
+                    })
+                    .unwrap_or(Value::Class("Ljava/lang/Object;".into()));
+                return Ok(Some(CallOutcome::Returned(Some(t))));
+            }
+            ("Ljava/lang/reflect/Field;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;") => {
+                let Some(Value::Obj(fid)) = args.first().cloned() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Field.get null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (fcls, fname, mods) = self.heap.get(fid).map_or_else(
+                    || (String::new(), String::new(), 0),
+                    |o| {
+                        let fc = "Ljava/lang/reflect/Field;".to_owned();
+                        let c = match o.fields.get(&(fc.clone(), "cls".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let n = match o.fields.get(&(fc.clone(), "name".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let m = o
+                            .fields
+                            .get(&(fc, "modifiers".into()))
+                            .map_or(0, Value::as_i32);
+                        (c, n, m)
+                    },
+                );
+                if fcls == "Lsun/misc/Unsafe;" && fname == "theUnsafe" {
+                    let uid = self.alloc("Lsun/misc/Unsafe;")?;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+                }
+                if (mods & 0x0008) != 0 {
+                    if self.class_owner.contains_key(&fcls) {
+                        match self.ensure_clinit(
+                            &fcls,
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            depth,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    let val = self
+                        .statics
+                        .get(&(fcls, fname))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    return Ok(Some(CallOutcome::Returned(Some(val))));
+                }
+                let Some(Value::Obj(oid)) = args.get(1) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Field.get instance null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let val = self
+                    .heap
+                    .get(*oid)
+                    .and_then(|o| o.fields.get(&(fcls, fname)))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(val))));
+            }
+            ("Ljava/lang/reflect/Field;", "set", "(Ljava/lang/Object;Ljava/lang/Object;)V") => {
+                let Some(Value::Obj(fid)) = args.first().cloned() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Field.set null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (fcls, fname, mods) = self.heap.get(fid).map_or_else(
+                    || (String::new(), String::new(), 0),
+                    |o| {
+                        let fc = "Ljava/lang/reflect/Field;".to_owned();
+                        let c = match o.fields.get(&(fc.clone(), "cls".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let n = match o.fields.get(&(fc.clone(), "name".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let m = o
+                            .fields
+                            .get(&(fc, "modifiers".into()))
+                            .map_or(0, Value::as_i32);
+                        (c, n, m)
+                    },
+                );
+                let v = args.get(2).cloned().unwrap_or(Value::Null);
+                if (mods & 0x0008) != 0 {
+                    self.statics.insert((fcls, fname), v);
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                let Some(Value::Obj(oid)) = args.get(1) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Field.set instance null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if let Some(obj) = self.heap.get_mut(*oid) {
+                    obj.fields.insert((fcls, fname), v);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/lang/reflect/Modifier;",
+                "isStatic" | "isPublic" | "isPrivate" | "isProtected" | "isFinal" | "isAbstract",
+                "(I)Z",
+            ) => {
+                let m = args.first().map_or(0, Value::as_i32);
+                let bit = match sig.name.as_str() {
+                    "isPublic" => 0x0001,
+                    "isPrivate" => 0x0002,
+                    "isProtected" => 0x0004,
+                    "isStatic" => 0x0008,
+                    "isFinal" => 0x0010,
+                    "isAbstract" => 0x0400,
+                    _ => 0,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    (m & bit) != 0,
+                ))))));
+            }
+            ("Ljava/util/Collections;", "newSetFromMap", "(Ljava/util/Map;)Ljava/util/Set;") => {
+                if args.first().is_none_or(Value::is_null_ref) {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Collections.newSetFromMap(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let sid = self.alloc("Ljava/util/HashSet;")?;
+                self.sets.insert(sid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            ("Lsun/misc/Unsafe;", "objectFieldOffset", "(Ljava/lang/reflect/Field;)J") => {
+                let Some(Value::Obj(fid)) = args.get(1) else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Unsafe.objectFieldOffset(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (fcls, fname) = self.heap.get(*fid).map_or_else(
+                    || (String::new(), String::new()),
+                    |o| {
+                        let fc = "Ljava/lang/reflect/Field;".to_owned();
+                        let c = match o.fields.get(&(fc.clone(), "cls".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let n = match o.fields.get(&(fc, "name".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        (c, n)
+                    },
+                );
+                let pos = if let Some(idx) = self
+                    .unsafe_offsets
+                    .iter()
+                    .position(|(c, n)| c == &fcls && n == &fname)
+                {
+                    idx
+                } else {
+                    let idx = self.unsafe_offsets.len();
+                    self.unsafe_offsets.push((fcls, fname));
+                    idx
+                };
+                let off = ((pos + 1) * 8) as u64;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(off)))));
+            }
+            ("Lsun/misc/Unsafe;", "arrayBaseOffset", "(Ljava/lang/Class;)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(16)))));
+            }
+            ("Lsun/misc/Unsafe;", "arrayIndexScale", "(Ljava/lang/Class;)I") => {
+                let scale = match args.get(1) {
+                    Some(Value::Class(d)) if matches!(d.as_str(), "[J" | "[D") => 8,
+                    Some(Value::Class(d)) if matches!(d.as_str(), "[B" | "[Z") => 1,
+                    Some(Value::Class(d)) if matches!(d.as_str(), "[S" | "[C") => 2,
+                    _ => 4,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(scale)))));
+            }
+            ("Lsun/misc/Unsafe;", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;") => {
+                let Some(Value::Class(desc)) = args.get(1).cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Unsafe.allocateInstance(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let id = self.alloc(&desc)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "compareAndSwapObject",
+                "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+            ) => {
+                let off = arg_wide(args, 2);
+                let exp = args.get(4).cloned().unwrap_or(Value::Null);
+                let upd = args.get(5).cloned().unwrap_or(Value::Null);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    let cur = obj.fields.get(&key).cloned().unwrap_or(Value::Null);
+                    if cur.same_ref(&exp) {
+                        obj.fields.insert(key, upd);
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                }
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    let elem_idx = (off.saturating_sub(16) / 4) as usize;
+                    if let Some(slot) = self.arrays[*aid].items.get_mut(elem_idx)
+                        && slot.same_ref(&exp)
+                    {
+                        *slot = upd;
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "getAndSetObject",
+                "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
+            ) => {
+                let off = arg_wide(args, 2);
+                let upd = args.get(4).cloned().unwrap_or(Value::Null);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    let prev = obj.fields.insert(key, upd).unwrap_or(Value::Null);
+                    return Ok(Some(CallOutcome::Returned(Some(prev))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Lsun/misc/Unsafe;", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z") => {
+                let off = arg_wide(args, 2);
+                let exp = args.get(4).map_or(0, Value::as_i32);
+                let upd = args.get(5).map_or(0, Value::as_i32);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    let cur = obj.fields.get(&key).map_or(0, Value::as_i32);
+                    if cur == exp {
+                        obj.fields.insert(key, Value::Int(upd));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Lsun/misc/Unsafe;", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z") => {
+                let off = arg_wide(args, 2);
+                let exp = arg_wide(args, 4);
+                let upd = arg_wide(args, 6);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    let cur = match obj.fields.get(&key) {
+                        Some(Value::Wide(w)) => *w,
+                        Some(other) => other.as_i32() as u64,
+                        None => 0,
+                    };
+                    if cur == exp {
+                        obj.fields.insert(key, Value::Wide(upd));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "getObject" | "getObjectVolatile",
+                "(Ljava/lang/Object;J)Ljava/lang/Object;",
+            ) => {
+                let off = arg_wide(args, 2);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx)
+                    && let Some(obj) = self.heap.get(*oid)
+                {
+                    let v = obj.fields.get(key).cloned().unwrap_or(Value::Null);
+                    return Ok(Some(CallOutcome::Returned(Some(v))));
+                }
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    let elem_idx = (off.saturating_sub(16) / 4) as usize;
+                    let v = self.arrays[*aid]
+                        .items
+                        .get(elem_idx)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    return Ok(Some(CallOutcome::Returned(Some(v))));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "putObject" | "putObjectVolatile" | "putOrderedObject",
+                "(Ljava/lang/Object;JLjava/lang/Object;)V",
+            ) => {
+                let off = arg_wide(args, 2);
+                let val = args.get(4).cloned().unwrap_or(Value::Null);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    obj.fields.insert(key, val);
+                } else if let Some(Value::Arr(aid)) = args.get(1) {
+                    let elem_idx = (off.saturating_sub(16) / 4) as usize;
+                    if let Some(slot) = self.arrays[*aid].items.get_mut(elem_idx) {
+                        *slot = val;
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "getInt" | "getIntVolatile" | "getBoolean" | "getByte" | "getFloat",
+                _,
+            ) => {
+                let off = arg_wide(args, 2);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                let v = if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx)
+                    && let Some(obj) = self.heap.get(*oid)
+                {
+                    obj.fields.get(key).map_or(0, Value::as_i32)
+                } else {
+                    0
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "putInt" | "putIntVolatile" | "putOrderedInt" | "putBoolean" | "putByte"
+                | "putFloat",
+                _,
+            ) => {
+                let off = arg_wide(args, 2);
+                let val = args.get(4).map_or(0, Value::as_i32);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    obj.fields.insert(key, Value::Int(val));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Lsun/misc/Unsafe;", "getLong" | "getLongVolatile" | "getDouble", _) => {
+                let off = arg_wide(args, 2);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                let v = if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx)
+                    && let Some(obj) = self.heap.get(*oid)
+                {
+                    match obj.fields.get(key) {
+                        Some(Value::Wide(w)) => *w,
+                        Some(other) => other.as_i32() as u64,
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(v)))));
+            }
+            (
+                "Lsun/misc/Unsafe;",
+                "putLong" | "putLongVolatile" | "putOrderedLong" | "putDouble",
+                _,
+            ) => {
+                let off = arg_wide(args, 2);
+                let val = arg_wide(args, 4);
+                let idx = (off / 8).wrapping_sub(1) as usize;
+                if let Some(Value::Obj(oid)) = args.get(1)
+                    && let Some(key) = self.unsafe_offsets.get(idx).cloned()
+                    && let Some(obj) = self.heap.get_mut(*oid)
+                {
+                    obj.fields.insert(key, Value::Wide(val));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/lang/reflect/Method;",
+                "invoke",
+                "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ) => {
+                let Some(Value::Obj(mid)) = args.first().cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Method.invoke null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (mcls, mname, mproto) = self.heap.get(mid).map_or_else(
+                    || (String::new(), String::new(), String::new()),
+                    |o| {
+                        let mc = "Ljava/lang/reflect/Method;".to_owned();
+                        let c = match o.fields.get(&(mc.clone(), "cls".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let n = match o.fields.get(&(mc.clone(), "name".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let p = match o.fields.get(&(mc, "proto".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        (c, n, p)
+                    },
+                );
+                let recv = args.get(1).cloned().unwrap_or(Value::Null);
+                let mut call_args = Vec::new();
+                let is_static = recv.is_null_ref();
+                if !is_static {
+                    call_args.push(recv);
+                }
+                if let Some(Value::Arr(aid)) = args.get(2) {
+                    let raw_items = self.arrays[*aid].items.clone();
+                    self.unbox_reflection_args(&mproto, &raw_items, &mut call_args);
+                }
+                let tsig = MethodSig {
+                    class: mcls,
+                    name: mname,
+                    proto: mproto.clone(),
+                };
+                let op = if is_static { 0x71 } else { 0x6e };
+                let res = self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    op,
+                    &tsig,
+                    &call_args,
+                    depth + 1,
+                )?;
+                return Ok(Some(match res {
+                    CallOutcome::Returned(Some(v)) => {
+                        let boxed = self.box_reflection_return(&mproto, v)?;
+                        CallOutcome::Returned(Some(boxed))
+                    }
+                    CallOutcome::Returned(None) => CallOutcome::Returned(Some(Value::Null)),
+                    other => other,
+                }));
+            }
+            (
+                "Ljava/lang/reflect/Constructor;",
+                "newInstance",
+                "([Ljava/lang/Object;)Ljava/lang/Object;",
+            ) => {
+                let Some(Value::Obj(cid)) = args.first().cloned() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "Constructor null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let (ccls, cproto) = self.heap.get(cid).map_or_else(
+                    || (String::new(), String::new()),
+                    |o| {
+                        let cc = "Ljava/lang/reflect/Constructor;".to_owned();
+                        let c = match o.fields.get(&(cc.clone(), "cls".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let p = match o.fields.get(&(cc, "proto".into())) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        (c, p)
+                    },
+                );
+                let inst_id = self.alloc(&ccls)?;
+                let mut call_args = vec![Value::Obj(inst_id)];
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    let raw_items = self.arrays[*aid].items.clone();
+                    self.unbox_reflection_args(&cproto, &raw_items, &mut call_args);
+                }
+                let tsig = MethodSig {
+                    class: ccls,
+                    name: "<init>".into(),
+                    proto: cproto,
+                };
+                let res = self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    0x70,
+                    &tsig,
+                    &call_args,
+                    depth + 1,
+                )?;
+                return Ok(Some(match res {
+                    CallOutcome::Returned(_) => CallOutcome::Returned(Some(Value::Obj(inst_id))),
+                    other => other,
+                }));
+            }
+            (
+                "Landroid/text/TextUtils;",
+                "join",
+                "(Ljava/lang/CharSequence;[Ljava/lang/Object;)Ljava/lang/String;"
+                | "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
+            ) => {
+                let delim = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let elems: Vec<Value> = match args.get(1) {
+                    Some(Value::Arr(aid)) => self.arrays[*aid].items.clone(),
+                    other => self.collect_collection_items(other).unwrap_or_default(),
+                };
+                let joined: Vec<String> =
+                    elems.iter().map(|v| self.value_to_java_string(v)).collect();
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    joined.join(&delim),
+                )))));
+            }
+            ("Landroid/os/SystemProperties;", "get", "(Ljava/lang/String;)Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(String::new())))));
+            }
+            (
+                "Landroid/os/SystemProperties;",
+                "get",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            ) => {
+                let def = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                return Ok(Some(CallOutcome::Returned(Some(def))));
+            }
+            ("Landroid/os/SystemProperties;", "getInt", "(Ljava/lang/String;I)I")
+            | ("Landroid/os/SystemProperties;", "getBoolean", "(Ljava/lang/String;Z)Z") => {
+                let def = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(def)))));
+            }
+            ("Landroid/os/SystemProperties;", "getLong", "(Ljava/lang/String;J)J") => {
+                let def = arg_wide(args, 1);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(def)))));
+            }
+            ("Landroid/os/StatFs;", "<init>", "(Ljava/lang/String;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/StatFs;",
+                "getTotalBytes" | "getAvailableBytes" | "getFreeBytes",
+                "()J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    1024 * 1024 * 1024,
+                )))));
+            }
+            ("Landroid/os/StatFs;", "getBlockSizeLong", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(4096)))));
+            }
+            (
+                "Landroid/os/StatFs;",
+                "getBlockCountLong" | "getAvailableBlocksLong" | "getFreeBlocksLong",
+                "()J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(262_144)))));
+            }
+            ("Landroid/app/ActivityManager;", "getMemoryClass" | "getLargeMemoryClass", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(256)))));
+            }
+            ("Landroid/app/ActivityManager;", "isLowRamDevice", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/ActivityManager;", "getAppTasks", "()Ljava/util/List;")
+            | (
+                "Landroid/app/ActivityManager;",
+                "getHistoricalProcessExitReasons",
+                "(Ljava/lang/String;II)Ljava/util/List;",
+            )
+            | ("Landroid/app/ActivityManager;", "getRunningAppProcesses", "()Ljava/util/List;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "isRestricted",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/lang/Class;", "getPackage", "()Ljava/lang/Package;") => {
+                let Some(Value::Class(desc)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Class.getPackage on non-Class",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if !desc.starts_with('L') {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                }
+                let dotted = class_name_dotted(desc);
+                let pkg_name = dotted
+                    .rsplit_once('.')
+                    .map_or_else(String::new, |(p, _)| p.to_owned());
+                let pid = self.alloc("Ljava/lang/Package;")?;
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields.insert(
+                        ("Ljava/lang/Package;".into(), "name".into()),
+                        Value::Str(pkg_name),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Ljava/lang/Package;", "getName", "()Ljava/lang/String;") => {
+                let name = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/lang/Package;".into(), "name".into())))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                return Ok(Some(CallOutcome::Returned(Some(name))));
+            }
+            ("Landroid/content/res/Resources;", "getValue", "(ILandroid/util/TypedValue;Z)V") => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                if rid == 0 {
+                    let exc = self.alloc_exception(
+                        "Landroid/content/res/Resources$NotFoundException;",
+                        "Resource ID #0x0",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let resolved = self
+                    .resolve_arsc_string(rid)
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if let Some(Value::Obj(tv_id)) = args.get(2)
+                    && let Some(obj) = self.heap.get_mut(*tv_id)
+                {
+                    let tc = "Landroid/util/TypedValue;".to_owned();
+                    obj.fields
+                        .insert((tc.clone(), "resourceId".into()), Value::Int(rid as i32));
+                    obj.fields
+                        .insert((tc.clone(), "type".into()), Value::Int(3));
+                    obj.fields
+                        .insert((tc, "string".into()), Value::Str(resolved));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getXml" | "getLayout" | "getAnimation",
+                "(I)Landroid/content/res/XmlResourceParser;",
+            ) => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                let exc = self.alloc_exception(
+                    "Landroid/content/res/Resources$NotFoundException;",
+                    &format!("XML Resource ID #{rid:#010x}"),
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getResourceName"
+                | "getResourceEntryName"
+                | "getResourceTypeName"
+                | "getResourcePackageName",
+                "(I)Ljava/lang/String;",
+            ) => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(format!(
+                    "res_{rid:08x}"
+                ))))));
+            }
+            (
+                "Ljava/lang/reflect/Proxy;",
+                "newProxyInstance",
+                "(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;",
+            ) => {
+                let Some(Value::Obj(hid)) = args.get(2).cloned() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Proxy.newProxyInstance null InvocationHandler",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mut ifaces = Vec::new();
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    for item in &self.arrays[*aid].items {
+                        if let Value::Class(cd) = item {
+                            ifaces.push(cd.clone());
+                        }
+                    }
+                }
+                let primary = ifaces
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Ljava/lang/reflect/Proxy;".to_owned());
+                let pid = self.alloc(&primary)?;
+                self.proxy_handlers.insert(pid, (hid, ifaces));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Landroid/content/ClipboardManager;", "clearPrimaryClip", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/ClipboardManager;", "hasPrimaryClip", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/PowerManager;", "isInteractive" | "isScreenOn", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/PowerManager;", "isPowerSaveMode" | "isDeviceIdleMode", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/PowerManager;", "getCurrentThermalStatus", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/os/PowerManager;",
+                "addThermalStatusListener" | "removeThermalStatusListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/PowerManager;",
+                "newWakeLock",
+                "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+            ) => {
+                let wid = self.alloc("Landroid/os/PowerManager$WakeLock;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            (
+                "Landroid/os/PowerManager$WakeLock;",
+                "acquire" | "release" | "setReferenceCounted" | "setWorkSource",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/PowerManager$WakeLock;", "isHeld", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/media/AudioManager;", "stopBluetoothSco", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "generateViewId", "()I") => {
+                let id = self.next_view_id;
+                self.next_view_id = (self.next_view_id % 0x00ff_fffe) + 1;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(id)))));
+            }
+            ("Landroid/view/View;", "getDrawableState", "()[I") => {
+                let aid = self.alloc_array("[I", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/view/View;", "getElevation", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getImportantForAccessibility" | "getImportantForAutofill" | "getOverScrollMode",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "isClickable" | "isFocusable" | "isInEditMode" | "isLongClickable",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getOutlineProvider",
+                "()Landroid/view/ViewOutlineProvider;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/View;",
+                "clearFocus"
+                | "postInvalidate"
+                | "postInvalidateOnAnimation"
+                | "refreshDrawableState"
+                | "saveAttributeDataForStyleable"
+                | "setAccessibilityDelegate"
+                | "setAccessibilityLiveRegion"
+                | "setClipToOutline"
+                | "setDefaultFocusHighlightEnabled"
+                | "setFilterTouchesWhenObscured"
+                | "setFocusableInTouchMode"
+                | "setHorizontalFadingEdgeEnabled"
+                | "setImportantForAccessibility"
+                | "setKeyboardNavigationCluster"
+                | "setLayerType"
+                | "setLongClickable"
+                | "setMinimumHeight"
+                | "setMinimumWidth"
+                | "setNextFocusLeftId"
+                | "setNextFocusRightId"
+                | "setOnHoverListener"
+                | "setOnScrollChangeListener"
+                | "setOnSystemUiVisibilityChangeListener"
+                | "setOutlineProvider"
+                | "setPointerIcon"
+                | "setSaveEnabled"
+                | "setScrollContainer"
+                | "setSoundEffectsEnabled"
+                | "setStateListAnimator"
+                | "setTooltipText"
+                | "setTouchDelegate",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/ViewGroup;",
+                "setAddStatesFromChildren"
+                | "setChildrenDrawingOrderEnabled"
+                | "setDescendantFocusability"
+                | "setOnHierarchyChangeListener"
+                | "setTouchscreenBlocksFocus",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/ViewGroup;",
+                "getLayoutTransition",
+                "()Landroid/animation/LayoutTransition;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/ViewGroup$MarginLayoutParams;",
+                "setMarginStart" | "setMarginEnd" | "setMargins",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "addTextChangedListener"
+                | "setCompoundDrawablesRelativeWithIntrinsicBounds"
+                | "setCompoundDrawablesWithIntrinsicBounds"
+                | "setElegantTextHeight"
+                | "setFilters"
+                | "setFontFeatureSettings"
+                | "setHint"
+                | "setInputType"
+                | "setKeyListener"
+                | "setMaxEms"
+                | "setMaxWidth"
+                | "setMinEms"
+                | "setMinWidth"
+                | "setMovementMethod"
+                | "setOnEditorActionListener"
+                | "setPaintFlags"
+                | "setPrivateImeOptions"
+                | "setRawInputType"
+                | "setSelectAllOnFocus",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getInputType" | "getLineHeight" | "getPaintFlags",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(16)))));
+            }
+            ("Landroid/widget/TextView;", "getTextSize", "()F")
+            | ("Landroid/graphics/Paint;" | "Landroid/text/TextPaint;", "getTextSize", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (14.0f32).to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getTextColors",
+                "()Landroid/content/res/ColorStateList;",
+            )
+            | (
+                "Landroid/widget/ImageView;",
+                "getImageTintList",
+                "()Landroid/content/res/ColorStateList;",
+            ) => {
+                let cid = self.alloc("Landroid/content/res/ColorStateList;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getCompoundDrawablesRelative",
+                "()[Landroid/graphics/drawable/Drawable;",
+            ) => {
+                let aid = self.alloc_array("[Landroid/graphics/drawable/Drawable;", 4)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getKeyListener",
+                "()Landroid/text/method/KeyListener;",
+            )
+            | (
+                "Landroid/widget/ImageView;",
+                "getImageTintMode",
+                "()Landroid/graphics/PorterDuff$Mode;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/widget/ImageView;", "setImageMatrix" | "setImageTintMode", _)
+            | ("Landroid/widget/CheckedTextView;", "setChecked", _)
+            | (
+                "Landroid/widget/ScrollView;" | "Landroid/widget/HorizontalScrollView;",
+                "setFillViewport",
+                _,
+            )
+            | ("Landroid/widget/ListView;", "setDivider", _)
+            | ("Landroid/widget/SeekBar;", "setOnSeekBarChangeListener", _)
+            | ("Landroid/widget/ArrayAdapter;", "setDropDownViewResource", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/widget/CompoundButton;", "isChecked", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "setFakeBoldText" | "setStrokeCap" | "setTextAlign" | "setTextScaleX"
+                | "setTextSkewX",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "setMaskFilter" | "setXfermode",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.get(1).cloned())));
+            }
+            ("Landroid/graphics/Typeface;", "getStyle", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/Outline;", "setConvexPath", _)
+            | ("Landroid/graphics/drawable/Drawable;", "invalidateSelf" | "setAutoMirrored", _)
+            | ("Landroid/graphics/drawable/LevelListDrawable;", "addLevel", _)
+            | ("Landroid/graphics/drawable/RippleDrawable;", "setRadius", _)
+            | ("Landroid/graphics/drawable/StateListDrawable;", "addState", _)
+            | ("Landroid/view/GestureDetector;", "setOnDoubleTapListener", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "setState" | "setVisible", _)
+            | ("Landroid/graphics/drawable/LayerDrawable;", "setDrawableByLayerId", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/graphics/Bitmap;",
+                "createScaledBitmap",
+                "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;",
+            ) => {
+                let bid = self.alloc("Landroid/graphics/Bitmap;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            (
+                "Landroid/animation/AnimatorInflater;",
+                "loadStateListAnimator",
+                "(Landroid/content/Context;I)Landroid/animation/StateListAnimator;",
+            ) => {
+                let sid = self.alloc("Landroid/animation/StateListAnimator;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            ("Landroid/animation/StateListAnimator;", "<init>" | "addState", _)
+            | (
+                "Landroid/animation/AnimatorSet;",
+                "playSequentially" | "playTogether" | "setStartDelay",
+                _,
+            )
+            | ("Landroid/animation/TimeAnimator;", "<init>" | "setTimeListener", _)
+            | ("Landroid/animation/ValueAnimator;", "setFloatValues", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/animation/AnimatorSet;",
+                "play",
+                "(Landroid/animation/Animator;)Landroid/animation/AnimatorSet$Builder;",
+            ) => {
+                let bid = self.alloc("Landroid/animation/AnimatorSet$Builder;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/animation/AnimatorSet$Builder;", "with" | "before" | "after", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/content/res/TypedArray;",
+                "getTextArray",
+                "(I)[Ljava/lang/CharSequence;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/util/StateSet;", "stateSetMatches", "([I[I)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/content/res/TypedArray;", "getIndex", "(I)I") => {
+                let idx = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(idx)))));
+            }
+            ("Landroid/view/Gravity;", "getAbsoluteGravity", "(II)I") => {
+                let g = args.first().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    g & !0x0080_0000,
+                )))));
+            }
+            (
+                "Landroid/view/View;",
+                "getFitsSystemWindows"
+                | "getClipToOutline"
+                | "isAccessibilityHeading"
+                | "isActivated"
+                | "isFocused"
+                | "isHovered"
+                | "isScreenReaderFocusable"
+                | "isSelected"
+                | "performAccessibilityAction",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getWindowVisibility" | "getPivotX" | "getPivotY" | "getRotationX" | "getRotationY",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "getScaleX" | "getScaleY", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (1.0f32).to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/view/View;",
+                "getAccessibilityDelegate"
+                | "getAccessibilityPaneTitle"
+                | "getBackgroundTintList"
+                | "getBackgroundTintMode"
+                | "getStateListAnimator",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/View;", "getOverlay", "()Landroid/view/ViewOverlay;") => {
+                let oid = self.alloc("Landroid/view/ViewOverlay;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(oid)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getWindowVisibleDisplayFrame",
+                "(Landroid/graphics/Rect;)V",
+            ) => {
+                if let Some(Value::Obj(rid)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*rid)
+                {
+                    let c = "Landroid/graphics/Rect;".to_owned();
+                    obj.fields.insert((c.clone(), "left".into()), Value::Int(0));
+                    obj.fields.insert((c.clone(), "top".into()), Value::Int(0));
+                    obj.fields
+                        .insert((c.clone(), "right".into()), Value::Int(512));
+                    obj.fields.insert((c, "bottom".into()), Value::Int(384));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/View;",
+                "draw"
+                | "scrollTo"
+                | "setAccessibilityHeading"
+                | "setAccessibilityPaneTitle"
+                | "setActivated"
+                | "setBackgroundTintList"
+                | "setBackgroundTintMode"
+                | "setOutlineAmbientShadowColor"
+                | "setOutlineSpotShadowColor"
+                | "setScreenReaderFocusable"
+                | "setSelected"
+                | "setTextAlignment"
+                | "stopNestedScroll"
+                | "unscheduleDrawable",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewGroup;", "attachViewToParent" | "bringChildToFront", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewGroup;", "addViewInLayout", _) => {
+                if let (Some(&Value::Obj(pid)), Some(&Value::Obj(cid))) =
+                    (args.first(), args.get(1))
+                {
+                    if let Some(cobj) = self.heap.get_mut(cid) {
+                        cobj.fields.insert(
+                            ("Landroid/view/View;".to_owned(), "parent".into()),
+                            Value::Obj(pid),
+                        );
+                    }
+                    let list = self.view_children.entry(pid).or_default();
+                    if list.len() < MAX_COLLECTION_ITEMS && !list.contains(&cid) {
+                        list.push(cid);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/view/ViewGroup$MarginLayoutParams;",
+                "getMarginStart" | "getMarginEnd",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/ViewParent;", "requestSendAccessibilityEvent", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/ViewPropertyAnimator;", "setListener", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/view/WindowInsets$Builder;", "setSystemWindowInsets", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/view/animation/AnimationUtils;",
+                "loadAnimation",
+                "(Landroid/content/Context;I)Landroid/view/animation/Animation;",
+            ) => {
+                let aid = self.alloc("Landroid/view/animation/AlphaAnimation;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            (
+                "Landroid/view/animation/AnimationUtils;",
+                "loadInterpolator",
+                "(Landroid/content/Context;I)Landroid/view/animation/Interpolator;",
+            ) => {
+                let iid = self.alloc("Landroid/view/animation/LinearInterpolator;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Landroid/view/textclassifier/TextClassificationManager;",
+                "getTextClassifier",
+                "()Landroid/view/textclassifier/TextClassifier;",
+            ) => {
+                let tid = self.alloc("Landroid/view/textclassifier/TextClassifier;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getCompoundDrawablePadding"
+                | "getCompoundPaddingTop"
+                | "getCompoundPaddingBottom"
+                | "getGravity",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/widget/TextView;", "getLineCount", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/widget/TextView;", "getCurrentTextColor", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getCompoundDrawables",
+                "()[Landroid/graphics/drawable/Drawable;",
+            ) => {
+                let aid = self.alloc_array("[Landroid/graphics/drawable/Drawable;", 4)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/widget/TextView;", "getTypeface", "()Landroid/graphics/Typeface;")
+            | (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "getTypeface",
+                "()Landroid/graphics/Typeface;",
+            ) => {
+                let tid = self.alloc("Landroid/graphics/Typeface;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "getTextCursorDrawable" | "getTransformationMethod",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "removeTextChangedListener"
+                | "setCompoundDrawablePadding"
+                | "setCompoundDrawablesRelative"
+                | "setEditableFactory"
+                | "setLineSpacing"
+                | "setTextClassifier"
+                | "setTextLocales",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/EditText;",
+                "getHandwritingBoundsOffsetBottom"
+                | "getHandwritingBoundsOffsetLeft"
+                | "getHandwritingBoundsOffsetRight",
+                "()F",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/widget/EditText;",
+                "setHandwritingBoundsOffsets" | "setIsHandwritingDelegate",
+                _,
+            )
+            | ("Landroid/widget/AbsSeekBar;", "setThumb" | "setThumbOffset", _)
+            | ("Landroid/widget/AutoCompleteTextView;", "setDropDownBackgroundDrawable", _)
+            | ("Landroid/widget/ImageView;", "clearColorFilter" | "setMaxHeight", _)
+            | ("Landroid/widget/OverScroller;", "abortAnimation", _)
+            | ("Landroid/widget/PopupWindow;", "setInputMethodMode" | "setOverlapAnchor", _)
+            | (
+                "Landroid/widget/ProgressBar;",
+                "setIndeterminateDrawable" | "setProgressDrawable",
+                _,
+            )
+            | ("Landroid/widget/RelativeLayout$LayoutParams;", "addRule", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/AutoCompleteTextView;",
+                "getDropDownBackground",
+                "()Landroid/graphics/drawable/Drawable;",
+            )
+            | (
+                "Landroid/widget/ProgressBar;",
+                "getIndeterminateDrawable",
+                "()Landroid/graphics/drawable/Drawable;",
+            ) => {
+                let did = self.alloc("Landroid/graphics/drawable/ColorDrawable;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/widget/ProgressBar;", "getMax", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(100)))));
+            }
+            ("Landroid/widget/ProgressBar;", "getProgress", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/graphics/BitmapFactory;",
+                "decodeResource",
+                "(Landroid/content/res/Resources;I)Landroid/graphics/Bitmap;",
+            ) => {
+                let bid = self.alloc("Landroid/graphics/Bitmap;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/graphics/Bitmap;", "getScaledHeight", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(16)))));
+            }
+            ("Landroid/graphics/Color;", "HSVToColor", "([F)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+            }
+            ("Landroid/graphics/Matrix;", "mapPoints", "([F)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Matrix;", "setRectToRect", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/graphics/Paint;" | "Landroid/text/TextPaint;", "ascent", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (-12.0f32).to_bits() as i32,
+                )))));
+            }
+            ("Landroid/graphics/Paint;" | "Landroid/text/TextPaint;", "descent", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (4.0f32).to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "getFontMetricsInt",
+                "()Landroid/graphics/Paint$FontMetricsInt;",
+            ) => {
+                let fid = self.alloc("Landroid/graphics/Paint$FontMetricsInt;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "getTextBounds" | "getTextPath" | "setLetterSpacing" | "setLinearText"
+                | "setShadowLayer" | "setSubpixelText",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "setShader",
+                "(Landroid/graphics/Shader;)Landroid/graphics/Shader;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.get(1).cloned())));
+            }
+            ("Landroid/graphics/Path;", "rCubicTo" | "rLineTo" | "rMoveTo" | "rQuadTo", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Path;", "op", _)
+            | ("Landroid/graphics/RectF;", "intersects", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/Typeface;", "getWeight", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(400)))));
+            }
+            ("Landroid/graphics/Typeface;", "isItalic", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "clearColorFilter" | "setTintMode", _)
+            | ("Landroid/graphics/drawable/GradientDrawable;", "setColors", _)
+            | ("Landroid/graphics/drawable/RippleDrawable;", "setHotspotBounds", _)
+            | ("Landroid/graphics/drawable/AnimatedStateListDrawable;", "addTransition", _)
+            | ("Landroid/graphics/drawable/AnimationDrawable;", "addFrame" | "setOneShot", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "copyBounds", "()Landroid/graphics/Rect;") => {
+                let rid = self.alloc("Landroid/graphics/Rect;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(rid)))));
+            }
+            (
+                "Landroid/graphics/drawable/Drawable;",
+                "getCurrent",
+                "()Landroid/graphics/drawable/Drawable;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "getConstantState", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "getLevel", "()I")
+            | ("Landroid/graphics/drawable/AnimationDrawable;", "getNumberOfFrames", "()I")
+            | ("Landroid/graphics/drawable/AnimationDrawable;", "isOneShot", "()Z")
+            | ("Landroid/graphics/drawable/LayerDrawable;", "addLayer", _)
+            | ("Landroid/graphics/drawable/LayerDrawable;", "getNumberOfLayers", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/drawable/Drawable;", "getPadding", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/drawable/LayerDrawable;", "findDrawableByLayerId", _) => {
+                let did = self.alloc("Landroid/graphics/drawable/ColorDrawable;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Landroid/graphics/drawable/BitmapDrawable;",
+                "getBitmap",
+                "()Landroid/graphics/Bitmap;",
+            ) => {
+                let bid = self.alloc("Landroid/graphics/Bitmap;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/view/ActionMode;", "invalidateContentRect", "()V")
+            | ("Landroid/view/Menu;", "setGroupDividerEnabled", "(Z)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/MenuItem;", "getActionView" | "getSubMenu", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/MenuItem;", "setActionView", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/view/SurfaceView;",
+                "setZOrderMediaOverlay" | "setZOrderOnTop" | "setSecure",
+                _,
+            )
+            | ("Landroid/view/TextureView;", "setSurfaceTextureListener" | "setOpaque", _)
+            | ("Landroid/view/GestureDetector;", "setIsLongpressEnabled", _)
+            | (
+                "Landroid/transition/TransitionManager;",
+                "beginDelayedTransition" | "endTransitions",
+                _,
+            )
+            | ("Landroid/transition/ChangeBounds;", "<init>" | "setResizeClip", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/transition/Transition;", "addTarget", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/transition/Transition;", "getInterpolator", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/Surface;", "isValid", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/text/TextUtils;",
+                "getLayoutDirectionFromLocale",
+                "(Ljava/util/Locale;)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/text/Spannable;"
+                | "Landroid/text/SpannableString;"
+                | "Landroid/text/SpannableStringBuilder;",
+                "setSpan" | "removeSpan",
+                _,
+            )
+            | ("Landroid/text/Selection;", "extendSelection", _)
+            | ("Landroid/text/method/MetaKeyKeyListener;", "resetMetaState", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/text/Spanned;"
+                | "Landroid/text/SpannableString;"
+                | "Landroid/text/SpannableStringBuilder;",
+                "getSpanStart" | "getSpanEnd" | "getSpanFlags" | "nextSpanTransition",
+                _,
+            )
+            | ("Landroid/text/Selection;", "getSelectionStart" | "getSelectionEnd", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+            }
+            ("Landroid/text/Spanned;", "getSpans", _) => {
+                let desc = args
+                    .get(3)
+                    .and_then(|v| match v {
+                        Value::Class(c) => Some(format!("[{c}")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "[Ljava/lang/Object;".into());
+                let aid = self.alloc_array(&desc, 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/text/Editable;", "getFilters", "()[Landroid/text/InputFilter;") => {
+                let aid = self.alloc_array("[Landroid/text/InputFilter;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/view/View;",
+                "addOnUnhandledKeyEventListener"
+                | "removeOnUnhandledKeyEventListener"
+                | "invalidateDrawable"
+                | "invalidateOutline"
+                | "onDraw"
+                | "onFocusChanged"
+                | "onInitializeAccessibilityEvent"
+                | "onInitializeAccessibilityNodeInfo"
+                | "onMeasure"
+                | "onPopulateAccessibilityEvent"
+                | "onSizeChanged"
+                | "onWindowVisibilityChanged"
+                | "sendAccessibilityEventUnchecked"
+                | "setAccessibilityTraversalBefore"
+                | "setBottom"
+                | "setForegroundTintList"
+                | "setNextFocusForwardId"
+                | "setOnContextClickListener"
+                | "setPivotX"
+                | "setPivotY"
+                | "setPressed"
+                | "setRotationX"
+                | "setRotationY"
+                | "setSaveFromParentEnabled"
+                | "setScrollY"
+                | "setTextDirection"
+                | "setZ",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/View;",
+                "dispatchDragEvent"
+                | "dispatchGenericMotionEvent"
+                | "dispatchHoverEvent"
+                | "getLocalVisibleRect"
+                | "isFocusableInTouchMode"
+                | "isInLayout"
+                | "isLayoutRequested"
+                | "onHoverEvent"
+                | "performClick"
+                | "performLongClick"
+                | "showContextMenu"
+                | "verifyDrawable"
+                | "getAccessibilityLiveRegion"
+                | "getScrollX"
+                | "getScrollY"
+                | "getTextAlignment",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "findFocus"
+                | "focusSearch"
+                | "getAccessibilityClassName"
+                | "getReceiveContentMimeTypes"
+                | "getStateDescription"
+                | "onCreateInputConnection"
+                | "onResolvePointerIcon"
+                | "performReceiveContent",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/ViewConfiguration;", "getScrollFriction", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (0.015f32).to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/view/ViewGroup;",
+                "offsetDescendantRectToMyCoords" | "onViewAdded" | "requestChildFocus",
+                _,
+            )
+            | ("Landroid/widget/FrameLayout;", "onMeasure", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/ViewGroup;",
+                "drawChild"
+                | "getClipToPadding"
+                | "onInterceptHoverEvent"
+                | "showContextMenuForChild",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/ViewPropertyAnimator;", "withEndAction" | "withStartAction", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/widget/CompoundButton;", "setOnCheckedChangeListener", _)
+            | ("Landroid/widget/EdgeEffect;", "onAbsorb", _)
+            | ("Landroid/widget/ListPopupWindow;", "setModal", _)
+            | ("Landroid/widget/OverScroller;", "setFriction", _)
+            | (
+                "Landroid/widget/PopupWindow;",
+                "setAnimationStyle"
+                | "setTouchInterceptor"
+                | "setTouchModal"
+                | "setWindowLayoutType",
+                _,
+            )
+            | (
+                "Landroid/widget/TextView;",
+                "onTextChanged"
+                | "setCursorVisible"
+                | "setHintTextColor"
+                | "setHorizontallyScrolling",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/widget/PopupWindow;", "getContentView", "()Landroid/view/View;")
+            | ("Landroid/widget/TextView;", "getEditableText" | "getHint", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/widget/TextView;",
+                "bringPointIntoView"
+                | "getCompoundPaddingLeft"
+                | "getCompoundPaddingRight"
+                | "getHighlightColor"
+                | "getMaxWidth"
+                | "getOffsetForPosition"
+                | "getSelectionEnd"
+                | "getSelectionStart"
+                | "isHorizontallyScrollable",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/widget/TextView;", "getTextLocale", "()Ljava/util/Locale;") => {
+                let lid = self.alloc("Ljava/util/Locale;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/animation/AnimatorInflater;",
+                "loadAnimator",
+                "(Landroid/content/Context;I)Landroid/animation/Animator;",
+            ) => {
+                let aid = self.alloc("Landroid/animation/ValueAnimator;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            ("Landroid/view/autofill/AutofillManager;", "notifyValueChanged", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/contentcapture/ContentCaptureManager;",
+                "isContentCaptureEnabled",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/contentcapture/ContentCaptureManager;",
+                "getContentCaptureConditions" | "getServiceComponentName",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/View;", "setRight" | "setLeft" | "setTop", "(I)V")
+            | ("Landroid/graphics/Canvas;", "drawPaint", _)
+            | ("Landroid/graphics/Rect;", "union", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Canvas;", "clipRect", _)
+            | ("Landroid/graphics/Rect;", "intersect", _)
+            | ("Landroid/graphics/Region;", "quickContains" | "quickReject", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/DisplayCutout;",
+                "getSafeInsetTop" | "getSafeInsetBottom" | "getSafeInsetLeft" | "getSafeInsetRight",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/PictureInPictureParams$Builder;",
+                "setAutoEnterEnabled"
+                | "setAspectRatio"
+                | "setSourceRectHint"
+                | "setActions"
+                | "setSeamlessResizeEnabled",
+                _,
+            )
+            | (
+                "Landroid/os/StrictMode$VmPolicy$Builder;",
+                "detectActivityLeaks"
+                | "detectContentUriWithoutPermission"
+                | "detectCredentialProtectedWhileLocked"
+                | "detectFileUriExposure"
+                | "detectImplicitDirectBoot"
+                | "detectLeakedClosableObjects"
+                | "detectLeakedRegistrationObjects"
+                | "detectLeakedSqlLiteObjects"
+                | "penaltyDeath"
+                | "penaltyLog",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/os/SystemClock;", "currentThreadTimeMillis", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    self.steps / 100,
+                )))));
+            }
+            (
+                "Landroid/widget/ImageView;",
+                "getDrawable",
+                "()Landroid/graphics/drawable/Drawable;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/widget/ImageView;", "getImageMatrix", "()Landroid/graphics/Matrix;") => {
+                let mid = self.alloc("Landroid/graphics/Matrix;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            (
+                "Landroid/widget/ImageView;",
+                "getScaleType",
+                "()Landroid/widget/ImageView$ScaleType;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/widget/ImageView;", "hasOverlappingRendering" | "setFrame", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/widget/ImageView;",
+                "drawableStateChanged"
+                | "setAdjustViewBounds"
+                | "setImageAlpha"
+                | "setImageIcon"
+                | "setImageLevel"
+                | "setImageURI",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/TypedValue;",
+                "complexToDimensionPixelSize",
+                "(ILandroid/util/DisplayMetrics;)I",
+            ) => {
+                let data = args.first().map_or(0, Value::as_i32);
+                let px = (data >> 8).max(0);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(px)))));
+            }
+            (
+                "Landroid/util/Xml;",
+                "asAttributeSet",
+                "(Lorg/xmlpull/v1/XmlPullParser;)Landroid/util/AttributeSet;",
+            ) => {
+                let aid = self.alloc("Landroid/util/AttributeSet;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            (
+                "Landroid/view/PointerIcon;",
+                "getSystemIcon",
+                "(Landroid/content/Context;I)Landroid/view/PointerIcon;",
+            ) => {
+                let pid = self.alloc("Landroid/view/PointerIcon;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Ljava/text/NumberFormat;",
+                "getPercentInstance",
+                "()Ljava/text/NumberFormat;" | "(Ljava/util/Locale;)Ljava/text/NumberFormat;",
+            ) => {
+                let nid = self.alloc("Ljava/text/DecimalFormat;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(nid)))));
+            }
+            (
+                "Landroid/view/Display;",
+                "getMetrics" | "getRealMetrics",
+                "(Landroid/util/DisplayMetrics;)V",
+            ) => {
+                if let Some(Value::Obj(did)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*did)
+                {
+                    let cls = "Landroid/util/DisplayMetrics;".to_owned();
+                    obj.fields
+                        .insert((cls.clone(), "widthPixels".into()), Value::Int(512));
+                    obj.fields
+                        .insert((cls.clone(), "heightPixels".into()), Value::Int(384));
+                    obj.fields
+                        .insert((cls.clone(), "densityDpi".into()), Value::Int(160));
+                    obj.fields.insert(
+                        (cls.clone(), "density".into()),
+                        Value::Int(1.0f32.to_bits() as i32),
+                    );
+                    obj.fields.insert(
+                        (cls.clone(), "scaledDensity".into()),
+                        Value::Int(1.0f32.to_bits() as i32),
+                    );
+                    obj.fields.insert(
+                        (cls.clone(), "xdpi".into()),
+                        Value::Int(160.0f32.to_bits() as i32),
+                    );
+                    obj.fields
+                        .insert((cls, "ydpi".into()), Value::Int(160.0f32.to_bits() as i32));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/Display;", "getRectSize", "(Landroid/graphics/Rect;)V") => {
+                if let Some(Value::Obj(rid)) = args.get(1)
+                    && let Some(obj) = self.heap.get_mut(*rid)
+                {
+                    let c = "Landroid/graphics/Rect;".to_owned();
+                    obj.fields.insert((c.clone(), "left".into()), Value::Int(0));
+                    obj.fields.insert((c.clone(), "top".into()), Value::Int(0));
+                    obj.fields
+                        .insert((c.clone(), "right".into()), Value::Int(512));
+                    obj.fields.insert((c, "bottom".into()), Value::Int(384));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/Display;",
+                "getDisplayId" | "getRotation" | "getOrientation",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/Display;", "getWidth", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(512)))));
+            }
+            ("Landroid/view/Display;", "getHeight", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(384)))));
+            }
+            ("Landroid/view/Display;", "getState", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(2)))));
+            }
+            ("Landroid/view/Display;", "getName", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "Sandboxed Display".into(),
+                )))));
+            }
+            (
+                "Landroid/view/Display;",
+                "isWideColorGamut" | "isHdr" | "isHdrSdrRatioAvailable" | "hasArrSupport",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/Display;", "getHdrSdrRatio", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    1.0f32.to_bits() as i32,
+                )))));
+            }
+            ("Landroid/view/Display;", "getRefreshRate", "()F")
+            | ("Landroid/view/Display;", "getSuggestedFrameRate", "(I)F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    60.0f32.to_bits() as i32,
+                )))));
+            }
+            ("Landroid/view/Display;", "getSupportedRefreshRates", "()[F") => {
+                let aid = self.alloc_array("[F", 1)?;
+                self.arrays[aid].items = vec![Value::Int(60.0f32.to_bits() as i32)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/view/Display;", "getMode", "()Landroid/view/Display$Mode;") => {
+                let mid = self.alloc("Landroid/view/Display$Mode;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            ("Landroid/view/Display;", "getSupportedModes", "()[Landroid/view/Display$Mode;") => {
+                let mid = self.alloc("Landroid/view/Display$Mode;")?;
+                let aid = self.alloc_array("[Landroid/view/Display$Mode;", 1)?;
+                self.arrays[aid].items = vec![Value::Obj(mid)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/view/Display;",
+                "getCutout" | "getRoundedCorner" | "getDeviceProductInfo",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/Display;", "getFrameRateVelocityMapping", "()Ljava/util/List;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/view/Display;",
+                "registerHdrSdrRatioChangedListener" | "unregisterHdrSdrRatioChangedListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/Display$Mode;", "getModeId", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/view/Display$Mode;", "getPhysicalWidth", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(512)))));
+            }
+            ("Landroid/view/Display$Mode;", "getPhysicalHeight", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(384)))));
+            }
+            ("Landroid/view/Display$Mode;", "getRefreshRate", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    60.0f32.to_bits() as i32,
+                )))));
+            }
+            ("Landroid/os/AsyncTask;", "<init>", _)
+            | (
+                "Landroid/os/AsyncTask;",
+                "publishProgress" | "onPreExecute" | "onPostExecute" | "onProgressUpdate"
+                | "onCancelled",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/AsyncTask;", "execute", "(Ljava/lang/Runnable;)V") => {
+                if let Some(r) = args.first().cloned()
+                    && !r.is_null_ref()
+                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                {
+                    self.pending_runnables.push(r);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/AsyncTask;", "execute" | "executeOnExecutor", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/os/AsyncTask;", "cancel", "(Z)Z") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    obj.fields.insert(
+                        ("Landroid/os/AsyncTask;".into(), "cancelled".into()),
+                        Value::Int(1),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/os/AsyncTask;", "isCancelled", "()Z") => {
+                let c = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/os/AsyncTask;".into(), "cancelled".into()))
+                    })
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    c != 0,
+                ))))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getSystemAvailableFeatures",
+                "()[Landroid/content/pm/FeatureInfo;",
+            ) => {
+                let aid = self.alloc_array("[Landroid/content/pm/FeatureInfo;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getInstalledPackages" | "getInstalledApplications" | "queryIntentActivityOptions",
+                _,
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getInstallerPackageName" | "getLaunchIntentForPackage" | "getNameForUid",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getPackagesForUid",
+                "(I)[Ljava/lang/String;",
+            ) => {
+                let uid = args.get(1).map_or(0, Value::as_i32);
+                if uid == 10_000 {
+                    let aid = self.alloc_array("[Ljava/lang/String;", 1)?;
+                    self.arrays[aid].items = vec![Value::Str(self.package.clone())];
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                }
+                let aid = self.alloc_array("[Ljava/lang/String;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "getPackageUid", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(10_000)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "isInstantApp" | "isPermissionRevokedByPolicy" | "hasSigningCertificate",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getApplicationIcon"
+                | "getActivityIcon"
+                | "getApplicationLogo"
+                | "getDefaultActivityIcon"
+                | "getDrawable",
+                _,
+            ) => {
+                let did = self.alloc("Landroid/graphics/drawable/ColorDrawable;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "getResourcesForApplication", _) => {
+                return self.handle_get_resources().map(Some);
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getApplicationInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$ApplicationInfoFlags;)Landroid/content/pm/ApplicationInfo;",
+            ) => {
+                let pkg = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if pkg != self.package {
+                    let exc = self.alloc_exception(
+                        "Landroid/content/pm/PackageManager$NameNotFoundException;",
+                        &format!("package not installed: {pkg}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let id = self.alloc_application_info()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getPackageInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$PackageInfoFlags;)Landroid/content/pm/PackageInfo;",
+            ) => {
+                let pkg = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if pkg != self.package {
+                    let exc = self.alloc_exception(
+                        "Landroid/content/pm/PackageManager$NameNotFoundException;",
+                        &format!("package not installed: {pkg}"),
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let app_info = self.alloc_application_info()?;
+                let cls = "Landroid/content/pm/PackageInfo;".to_owned();
+                let id = self.alloc(&cls)?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields
+                        .insert((cls.clone(), "packageName".into()), Value::Str(pkg));
+                    obj.fields.insert(
+                        (cls.clone(), "applicationInfo".into()),
+                        Value::Obj(app_info),
+                    );
+                    obj.fields
+                        .insert((cls.clone(), "versionCode".into()), Value::Int(0));
+                    obj.fields.insert((cls, "versionName".into()), Value::Null);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getMainExecutor",
+                "()Ljava/util/concurrent/Executor;",
+            ) => {
+                let id = self.alloc("Ljava/util/concurrent/ThreadPoolExecutor;")?;
+                self.executors.insert(id, false);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/app/Activity;", "startActivityForResult", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/res/Configuration;",
+                "isScreenWideColorGamut" | "isScreenHdr",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/Choreographer;", "getInstance", "()Landroid/view/Choreographer;") => {
+                let cid = self.alloc("Landroid/view/Choreographer;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/view/Choreographer;",
+                "postFrameCallback" | "postFrameCallbackDelayed" | "removeFrameCallback",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/hardware/SensorManager;", "getDefaultSensor", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/hardware/SensorManager;", "getSensorList", _) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/app/LocaleManager;", "getApplicationLocales" | "getSystemLocales", _) => {
+                let lid = self.alloc("Landroid/os/LocaleList;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/app/LocaleManager;", "setApplicationLocales", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "animate", "()Landroid/view/ViewPropertyAnimator;") => {
+                let aid = self.alloc("Landroid/view/ViewPropertyAnimator;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            ("Landroid/view/ViewPropertyAnimator;", _, _)
+                if sig.proto.ends_with("Landroid/view/ViewPropertyAnimator;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/view/ViewPropertyAnimator;", "start" | "cancel" | "withLayer", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewPropertyAnimator;", "getDuration" | "getStartDelay", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "getWindowToken" | "getApplicationWindowToken",
+                "()Landroid/os/IBinder;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/View;", "getOnFocusChangeListener", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/View;",
+                "willNotDraw" | "hasOnClickListeners" | "onCheckIsTextEditor",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/View;",
+                "setOnFocusChangeListener"
+                | "setOnTouchListener"
+                | "setOnKeyListener"
+                | "setOnLongClickListener"
+                | "requestPointerCapture"
+                | "releasePointerCapture"
+                | "getLocationInWindow"
+                | "getLocationOnScreen"
+                | "setHorizontalScrollBarEnabled"
+                | "setVerticalScrollBarEnabled"
+                | "setTranslationX"
+                | "setTranslationY"
+                | "setTranslationZ"
+                | "setScaleX"
+                | "setScaleY"
+                | "setRotation"
+                | "setElevation"
+                | "setWillNotDraw",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/ViewGroup;", "indexOfChild", "(Landroid/view/View;)I") => {
+                let idx = match (args.first(), args.get(1)) {
+                    (Some(Value::Obj(pid)), Some(Value::Obj(cid))) => self
+                        .view_children
+                        .get(pid)
+                        .and_then(|list| list.iter().position(|x| x == cid))
+                        .map_or(0, |i| i as i32),
+                    _ => -1,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(idx)))));
+            }
+            ("Landroid/widget/FrameLayout;", "getMeasureAllChildren", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/widget/TextView;", "getPaint", "()Landroid/text/TextPaint;") => {
+                let pid = self.alloc("Landroid/text/TextPaint;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "measureText",
+                "(Ljava/lang/String;)F",
+            ) => {
+                let n = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Str(s) => Some(s.chars().count()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let w = (n as f32 * 8.0).to_bits() as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(w)))));
+            }
+            (
+                "Landroid/graphics/Paint;" | "Landroid/text/TextPaint;",
+                "getFontMetrics",
+                "(Landroid/graphics/Paint$FontMetrics;)F",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (16.0f32).to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/graphics/drawable/LayerDrawable;",
+                "<init>" | "setLayerGravity" | "setLayerHeight" | "setLayerInset" | "setLayerSize"
+                | "setPadding",
+                _,
+            )
+            | ("Landroid/graphics/drawable/AnimationDrawable;", "<init>" | "start" | "stop", _)
+            | (
+                "Landroid/view/autofill/AutofillManager;",
+                "registerCallback" | "unregisterCallback" | "requestAutofill" | "cancel" | "commit",
+                _,
+            )
+            | ("Landroid/view/autofill/AutofillManager$AutofillCallback;", "<init>", "()V")
+            | (
+                "Landroid/content/ClipboardManager;",
+                "addPrimaryClipChangedListener" | "removePrimaryClipChangedListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/autofill/AutofillManager;",
+                "isAutofillSupported" | "isEnabled",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/autofill/AutofillManager;",
+                "getAutofillServiceComponentName",
+                "()Landroid/content/ComponentName;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/ActivityManager$TaskDescription$Builder;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/ActivityManager$TaskDescription$Builder;",
+                "setPrimaryColor"
+                | "setBackgroundColor"
+                | "setStatusBarColor"
+                | "setNavigationBarColor"
+                | "setLabel"
+                | "setIcon",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/app/ActivityManager$TaskDescription$Builder;",
+                "build",
+                "()Landroid/app/ActivityManager$TaskDescription;",
+            ) => {
+                let td = self.alloc("Landroid/app/ActivityManager$TaskDescription;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(td)))));
+            }
+            ("Landroid/text/TextUtils;", "ellipsize", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/view/ViewGroup;", "onInterceptTouchEvent", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/ViewGroup;",
+                "setClipToPadding" | "setClipChildren" | "setLayoutTransition",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/animation/Animator;"
+                | "Landroid/animation/ValueAnimator;"
+                | "Landroid/animation/ObjectAnimator;"
+                | "Landroid/animation/AnimatorSet;"
+                | "Landroid/animation/LayoutTransition;",
+                "<init>"
+                | "addListener"
+                | "removeListener"
+                | "removeAllListeners"
+                | "addUpdateListener"
+                | "start"
+                | "cancel"
+                | "end"
+                | "pause"
+                | "resume"
+                | "enableTransitionType"
+                | "disableTransitionType"
+                | "setInterpolator",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/animation/Animator;"
+                | "Landroid/animation/ValueAnimator;"
+                | "Landroid/animation/ObjectAnimator;"
+                | "Landroid/animation/AnimatorSet;",
+                "isStarted" | "isRunning" | "isPaused",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/animation/ValueAnimator;" | "Landroid/animation/ObjectAnimator;",
+                "ofFloat" | "ofInt" | "ofArgb",
+                _,
+            ) => {
+                let id = self.alloc(&sig.class)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/animation/Animator;"
+                | "Landroid/animation/ValueAnimator;"
+                | "Landroid/animation/ObjectAnimator;",
+                "setDuration",
+                _,
+            ) if !sig.proto.ends_with('V') => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/graphics/RegionIterator;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/RegionIterator;", "next", "(Landroid/graphics/Rect;)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/SurfaceView;", "getHolder", "()Landroid/view/SurfaceHolder;") => {
+                let hid = self.alloc("Landroid/view/SurfaceHolder;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(hid)))));
+            }
+            (
+                "Landroid/view/SurfaceHolder;",
+                "addCallback" | "removeCallback" | "setFormat" | "setFixedSize" | "setKeepScreenOn",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/SurfaceHolder;", "getSurface", "()Landroid/view/Surface;") => {
+                let sid = self.alloc("Landroid/view/Surface;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            (
+                "Landroid/graphics/drawable/GradientDrawable;",
+                "<init>" | "setColor" | "setShape" | "setCornerRadius" | "setCornerRadii"
+                | "setStroke",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Bitmap;", "createBitmap", _) => {
+                let bid = self.alloc("Landroid/graphics/Bitmap;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/graphics/Bitmap;", "getWidth" | "getHeight", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(16)))));
+            }
+            ("Landroid/graphics/Bitmap;", "isRecycled", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/graphics/Bitmap;", "getPixels" | "recycle" | "eraseColor", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/AlertDialog$Builder;",
+                "create" | "show",
+                "()Landroid/app/AlertDialog;",
+            ) => {
+                let did = self.alloc("Landroid/app/AlertDialog;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/app/AlertDialog$Builder;", _, _)
+                if sig.proto.ends_with("Landroid/app/AlertDialog$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/app/ProgressDialog;",
+                "<init>" | "setIndeterminate" | "setMessage" | "setProgress",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/widget/PopupWindow;",
+                "dismiss"
+                | "setContentView"
+                | "setWidth"
+                | "setHeight"
+                | "setBackgroundDrawable"
+                | "setOutsideTouchable"
+                | "setFocusable"
+                | "showAsDropDown"
+                | "showAtLocation",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/widget/PopupWindow;", "isShowing", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/webkit/WebView;",
+                "<init>"
+                | "loadUrl"
+                | "loadData"
+                | "loadDataWithBaseURL"
+                | "reload"
+                | "goBack"
+                | "onPause"
+                | "onResume"
+                | "destroy"
+                | "setWebViewClient"
+                | "setWebChromeClient"
+                | "addJavascriptInterface",
+                _,
+            )
+            | (
+                "Landroid/webkit/WebViewClient;",
+                "<init>"
+                | "onLoadResource"
+                | "onPageCommitVisible"
+                | "onPageFinished"
+                | "onPageStarted"
+                | "onReceivedError",
+                _,
+            )
+            | ("Landroid/webkit/WebChromeClient;", "<init>" | "onProgressChanged", _)
+            | ("Landroid/webkit/WebSettings;", _, _)
+                if sig.class != "Landroid/webkit/WebSettings;" || sig.proto.ends_with('V') =>
+            {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/webkit/WebView;", "getSettings", "()Landroid/webkit/WebSettings;") => {
+                let sid = self.alloc("Landroid/webkit/WebSettings;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            ("Landroid/webkit/WebView;", "canGoBack", "()Z")
+            | ("Landroid/webkit/WebViewClient;", "shouldOverrideUrlLoading", _)
+            | ("Landroid/webkit/WebChromeClient;", "onCreateWindow", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/webkit/WebView;",
+                "getUrl" | "getOriginalUrl" | "getTitle",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/lang/Class;", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;") => {
+                return Ok(Some(CallOutcome::Returned(args.get(1).cloned())));
+            }
+            ("Ljava/lang/Class;", "asSubclass", "(Ljava/lang/Class;)Ljava/lang/Class;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Ljava/lang/Character;", "isHighSurrogate", "(C)Z") => {
+                let c = args.first().map_or(0, Value::as_i32) as u16;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    (0xD800..=0xDBFF).contains(&c),
+                ))))));
+            }
+            ("Ljava/lang/Character;", "isLowSurrogate", "(C)Z") => {
+                let c = args.first().map_or(0, Value::as_i32) as u16;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    (0xDC00..=0xDFFF).contains(&c),
+                ))))));
+            }
+            ("Ljava/lang/Character;", "isSurrogate", "(C)Z") => {
+                let c = args.first().map_or(0, Value::as_i32) as u16;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    (0xD800..=0xDFFF).contains(&c),
+                ))))));
+            }
+            ("Ljava/lang/Math;", "sin" | "cos" | "tan" | "asin" | "acos" | "atan", "(D)D") => {
+                let x = f64::from_bits(arg_wide(args, 0));
+                let r = match sig.name.as_str() {
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "asin" => x.asin(),
+                    "acos" => x.acos(),
+                    _ => x.atan(),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r.to_bits())))));
+            }
+            ("Ljava/lang/System;", "getenv", "(Ljava/lang/String;)Ljava/lang/String;") => {
+                // Never leak host environment variables into sandboxed guest code.
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Ljava/util/Locale;",
+                "<init>",
+                "(Ljava/lang/String;)V"
+                | "(Ljava/lang/String;Ljava/lang/String;)V"
+                | "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            ) => {
+                let lang = args.get(1).map_or_else(String::new, |v| {
+                    self.value_to_java_string(v).to_ascii_lowercase()
+                });
+                let country = args.get(2).map_or_else(String::new, |v| {
+                    self.value_to_java_string(v).to_ascii_uppercase()
+                });
+                let variant = args
+                    .get(3)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Ljava/util/Locale;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "language".into()), Value::Str(lang));
+                    obj.fields
+                        .insert((c.clone(), "country".into()), Value::Str(country));
+                    obj.fields
+                        .insert((c, "variant".into()), Value::Str(variant));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Locale;", "forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;") => {
+                let raw = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let mut parts = raw.split(['-', '_']);
+                let lang = parts.next().unwrap_or("").to_ascii_lowercase();
+                let country = parts.next().unwrap_or("").to_ascii_uppercase();
+                let variant = parts.next().unwrap_or("").to_owned();
+                let id = self.alloc("Ljava/util/Locale;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    let c = "Ljava/util/Locale;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "language".into()), Value::Str(lang));
+                    obj.fields
+                        .insert((c.clone(), "country".into()), Value::Str(country));
+                    obj.fields
+                        .insert((c, "variant".into()), Value::Str(variant));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/util/Locale;", "setDefault", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Locale;", "getAvailableLocales", "()[Ljava/util/Locale;") => {
+                let lid = self.alloc("Ljava/util/Locale;")?;
+                let aid = self.alloc_array("[Ljava/util/Locale;", 1)?;
+                self.arrays[aid].items = vec![Value::Obj(lid)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljava/util/Locale;",
+                "getLanguage" | "getCountry" | "getVariant" | "getDisplayLanguage"
+                | "getDisplayCountry" | "getDisplayName",
+                _,
+            ) => {
+                let field = match sig.name.as_str() {
+                    "getCountry" | "getDisplayCountry" => "country",
+                    "getVariant" => "variant",
+                    _ => "language",
+                };
+                let s = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/Locale;".into(), field.into())))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                return Ok(Some(CallOutcome::Returned(Some(s))));
+            }
+            (
+                "Ljava/util/Locale;",
+                "getUnicodeLocaleType",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/util/Locale;", "toLanguageTag" | "toString", "()Ljava/lang/String;") => {
+                let (lang, country) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || (String::new(), String::new()),
+                        |o| {
+                            let c = "Ljava/util/Locale;".to_owned();
+                            let l = match o.fields.get(&(c.clone(), "language".into())) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            let cn = match o.fields.get(&(c, "country".into())) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            (l, cn)
+                        },
+                    );
+                let out = if sig.name == "toLanguageTag" {
+                    if lang.is_empty() {
+                        "und".into()
+                    } else if country.is_empty() {
+                        lang
+                    } else {
+                        format!("{lang}-{country}")
+                    }
+                } else if country.is_empty() {
+                    lang
+                } else {
+                    format!("{lang}_{country}")
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(out)))));
+            }
+            ("Ljava/util/Locale$Builder;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Locale$Builder;", "build", "()Ljava/util/Locale;") => {
+                let lid = self.alloc("Ljava/util/Locale;")?;
+                if let Some(Value::Obj(bid)) = args.first()
+                    && let Some(lang) = self
+                        .heap
+                        .get(*bid)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Ljava/util/Locale$Builder;".into(), "lang".into()))
+                        })
+                        .cloned()
+                    && let Some(lobj) = self.heap.get_mut(lid)
+                {
+                    lobj.fields
+                        .insert(("Ljava/util/Locale;".into(), "language".into()), lang);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Ljava/util/Locale$Builder;", _, _)
+                if sig.proto.ends_with("Ljava/util/Locale$Builder;") =>
+            {
+                if sig.name == "setLanguage"
+                    && let Some(Value::Obj(bid)) = args.first()
+                    && let Some(lang) = args.get(1).cloned()
+                    && let Some(obj) = self.heap.get_mut(*bid)
+                {
+                    obj.fields
+                        .insert(("Ljava/util/Locale$Builder;".into(), "lang".into()), lang);
+                }
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getDisplay",
+                "()Landroid/view/Display;",
+            ) => {
+                let did = self.alloc("Landroid/view/Display;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getCodeCacheDir" | "getNoBackupFilesDir" | "getObbDir" | "getExternalCacheDir",
+                "()Ljava/io/File;",
+            ) => {
+                let sub = match sig.name.as_str() {
+                    "getCodeCacheDir" => "code_cache",
+                    "getNoBackupFilesDir" => "no_backup",
+                    "getObbDir" => "obb",
+                    _ => "ext_cache",
+                };
+                let path = format!("/data/user/0/{}/{sub}", self.package);
+                let fid = self.alloc_sandboxed_file(&path)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getExternalFilesDir" | "getDatabasePath" | "getFileStreamPath" | "getDir",
+                _,
+            ) if sig.proto.ends_with(")Ljava/io/File;") => {
+                let sub = args
+                    .get(1)
+                    .map_or_else(|| "files".into(), |v| self.value_to_java_string(v));
+                let clean = sub.trim_matches('/');
+                let path = if clean.is_empty() {
+                    format!("/data/user/0/{}/files", self.package)
+                } else {
+                    format!("/data/user/0/{}/files/{clean}", self.package)
+                };
+                let fid = self.alloc_sandboxed_file(&path)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getExternalFilesDirs"
+                | "getExternalCacheDirs"
+                | "getExternalMediaDirs"
+                | "getObbDirs",
+                _,
+            ) => {
+                let path = format!("/data/user/0/{}/files", self.package);
+                let fid = self.alloc_sandboxed_file(&path)?;
+                let aid = self.alloc_array("[Ljava/io/File;", 1)?;
+                self.arrays[aid].items = vec![Value::Obj(fid)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getOpPackageName",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    self.package.clone(),
+                )))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getAttributionTag",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "createAttributionContext"
+                | "createContextForSplit"
+                | "createDeviceContext"
+                | "createWindowContext"
+                | "createDeviceProtectedStorageContext",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "isUiContext" | "isDeviceProtectedStorage",
+                "()Z",
+            ) => {
+                let v = i32::from(sig.name == "isUiContext");
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "checkCallingOrSelfPermission" | "checkCallingPermission" | "checkUriPermission",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "deleteFile" | "deleteDatabase" | "deleteSharedPreferences" | "bindIsolatedService",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "rebindService"
+                | "updateServiceBindings"
+                | "updateServiceGroup"
+                | "startIntentSender",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "openFileInput" | "openFileOutput",
+                _,
+            ) => {
+                let name = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let exc = self.alloc_exception("Ljava/io/FileNotFoundException;", &name)?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            ("Landroid/app/Activity;", "getMenuInflater", "()Landroid/view/MenuInflater;") => {
+                let mid = self.alloc("Landroid/view/MenuInflater;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "onCreateView"
+                | "getLaunchedFromPackage"
+                | "getCurrentCaller"
+                | "getInitialCaller"
+                | "requestDragAndDropPermissions",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/Activity;", "checkContentUriPermissionFull", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "onCreateOptionsMenu"
+                | "onPrepareOptionsMenu"
+                | "onTouchEvent"
+                | "dispatchKeyShortcutEvent"
+                | "isHandoffEnabled"
+                | "setTranslucent"
+                | "shouldShowRequestPermissionRationale",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "closeContextMenu"
+                | "dump"
+                | "finishActivity"
+                | "onActivityResult"
+                | "onBackPressed"
+                | "onCreateContextMenu"
+                | "onRequestPermissionsResult"
+                | "onRestoreInstanceState"
+                | "onUserInteraction"
+                | "onUserLeaveHint"
+                | "overrideActivityTransition"
+                | "registerScreenCaptureCallback"
+                | "unregisterScreenCaptureCallback"
+                | "requestFullscreenMode"
+                | "setAllowCrossUidActivitySwitchFromBelow"
+                | "setFinishOnTouchOutside"
+                | "setHandoffEnabled"
+                | "setPictureInPictureParams"
+                | "setRecentsScreenshotEnabled"
+                | "startIntentSenderForResult",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/media/RingtoneManager;", "getDefaultUri", "(I)Landroid/net/Uri;") => {
+                let uid = self.alloc("Landroid/net/Uri;")?;
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields.insert(
+                        ("Landroid/net/Uri;".into(), "raw".into()),
+                        Value::Str("content://settings/system/notification_sound".into()),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Landroid/media/AudioAttributes$Builder;", "<init>", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/media/AudioAttributes$Builder;",
+                "build",
+                "()Landroid/media/AudioAttributes;",
+            ) => {
+                let aid = self.alloc("Landroid/media/AudioAttributes;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            ("Landroid/media/AudioAttributes$Builder;", _, _)
+                if sig
+                    .proto
+                    .ends_with("Landroid/media/AudioAttributes$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Ljava/lang/Math;" | "Ljava/lang/StrictMath;",
+                "cbrt" | "ceil" | "floor" | "exp" | "log" | "log10" | "log1p" | "rint" | "sqrt"
+                | "toDegrees" | "toRadians" | "signum" | "ulp",
+                "(D)D",
+            ) => {
+                let x = f64::from_bits(arg_wide(args, 0));
+                let r = match sig.name.as_str() {
+                    "cbrt" => x.cbrt(),
+                    "ceil" => x.ceil(),
+                    "floor" => x.floor(),
+                    "exp" => x.exp(),
+                    "log" => x.ln(),
+                    "log10" => x.log10(),
+                    "log1p" => x.ln_1p(),
+                    "rint" => x.round_ties_even(),
+                    "sqrt" => x.sqrt(),
+                    "toDegrees" => x.to_degrees(),
+                    "toRadians" => x.to_radians(),
+                    "signum" => {
+                        if x == 0.0 || x.is_nan() {
+                            x
+                        } else {
+                            x.signum()
+                        }
+                    }
+                    _ => 1e-16,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r.to_bits())))));
+            }
+            (
+                "Ljava/lang/Math;" | "Ljava/lang/StrictMath;",
+                "atan2" | "pow" | "hypot" | "copySign" | "nextAfter",
+                "(DD)D",
+            ) => {
+                let a = f64::from_bits(arg_wide(args, 0));
+                let b = f64::from_bits(arg_wide(args, 2));
+                let r = match sig.name.as_str() {
+                    "atan2" => a.atan2(b),
+                    "pow" => a.powf(b),
+                    "hypot" => a.hypot(b),
+                    "copySign" => a.copysign(b),
+                    _ => b,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(r.to_bits())))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "random", "()D") => {
+                let frac = ((self.steps % 1000) as f64) / 1000.0;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    frac.to_bits(),
+                )))));
+            }
+            ("Ljava/lang/Math;" | "Ljava/lang/StrictMath;", "signum", "(F)F") => {
+                let x = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                let r = if x == 0.0 || x.is_nan() {
+                    x
+                } else {
+                    x.signum()
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    r.to_bits() as i32
+                )))));
+            }
+            ("Ljava/lang/Math;", "scalb", "(FI)F") => {
+                let x = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                let s = args.get(1).map_or(0, Value::as_i32);
+                let r = x * 2.0f32.powi(s);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    r.to_bits() as i32
+                )))));
+            }
+            ("Ljava/lang/Math;", "floorMod", "(II)I") => {
+                let x = args.first().map_or(0, Value::as_i32);
+                let y = args.get(1).map_or(0, Value::as_i32);
+                if y == 0 {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/ArithmeticException;", "/ by zero")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    x.rem_euclid(y),
+                )))));
+            }
+            ("Ljava/lang/Float;", "isFinite", "(F)Z") => {
+                let x = f32::from_bits(args.first().map_or(0, Value::as_i32) as u32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    x.is_finite(),
+                ))))));
+            }
+            ("Ljava/lang/Double;", "isFinite", "(D)Z") => {
+                let x = f64::from_bits(arg_wide(args, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    x.is_finite(),
+                ))))));
+            }
+            ("Ljava/lang/Integer;", "signum", "(I)I") => {
+                let x = args.first().map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(x.signum())))));
+            }
+            ("Ljava/lang/Integer;", "sum", "(II)I") => {
+                let a = args.first().map_or(0, Value::as_i32);
+                let b = args.get(1).map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    a.wrapping_add(b),
+                )))));
+            }
+            ("Ljava/lang/Long;", "signum", "(J)I") => {
+                let x = arg_wide(args, 0) as i64;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    x.signum() as i32
+                )))));
+            }
+            ("Ljava/lang/Long;", "compareUnsigned", "(JJ)I") => {
+                let a = arg_wide(args, 0);
+                let b = arg_wide(args, 2);
+                let cmp = match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cmp)))));
+            }
+            ("Ljava/lang/Short;", "toUnsignedInt", "(S)I") => {
+                let v = args.first().map_or(0, Value::as_i32) as u16;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
+            }
+            ("Ljava/lang/Byte;", "toUnsignedInt", "(B)I") => {
+                let v = args.first().map_or(0, Value::as_i32) as u8;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
+            }
+            ("Ljava/lang/Character;", "toCodePoint", "(CC)I") => {
+                let hi = (args.first().map_or(0, Value::as_i32) & 0xFFFF) as u32;
+                let lo = (args.get(1).map_or(0, Value::as_i32) & 0xFFFF) as u32;
+                let cp = 0x1_0000u32
+                    .wrapping_add(hi.wrapping_sub(0xD800) << 10)
+                    .wrapping_add(lo.wrapping_sub(0xDC00));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cp as i32)))));
+            }
+            ("Ljava/lang/Character;", "isSurrogatePair", "(CC)Z") => {
+                let hi = (args.first().map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                let lo = (args.get(1).map_or(0, Value::as_i32) & 0xFFFF) as u16;
+                let ok = (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+            }
+            ("Ljava/lang/Character;", "toChars", "(I)[C") => {
+                let cp = args.first().map_or(0, Value::as_i32) as u32;
+                let Some(ch) = char::from_u32(cp) else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/IllegalArgumentException;", "toChars")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let mut buf = [0u16; 2];
+                let enc = ch.encode_utf16(&mut buf);
+                let aid = self.alloc_array("[C", enc.len())?;
+                for (i, &u) in enc.iter().enumerate() {
+                    self.arrays[aid].items[i] = Value::Int(i32::from(u));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/lang/Character;", "toChars", "(I[CI)I") => {
+                let cp = args.first().map_or(0, Value::as_i32) as u32;
+                let Some(ch) = char::from_u32(cp) else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/IllegalArgumentException;", "toChars")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let Some(&Value::Arr(aid)) = args.get(1) else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "toChars null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let dst = args.get(2).map_or(0, Value::as_i32) as usize;
+                let mut buf = [0u16; 2];
+                let enc = ch.encode_utf16(&mut buf);
+                for (i, &u) in enc.iter().enumerate() {
+                    if dst + i < self.arrays[aid].items.len() {
+                        self.arrays[aid].items[dst + i] = Value::Int(i32::from(u));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    enc.len() as i32
+                )))));
+            }
+            ("Ljava/lang/Character;", "isISOControl", "(C)Z" | "(I)Z") => {
+                let cp = args.first().map_or(0, Value::as_i32) as u32;
+                let ctl = cp <= 0x1F || (0x7F..=0x9F).contains(&cp);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    ctl,
+                ))))));
+            }
+            ("Ljava/lang/Character;", "getDirectionality", "(C)B" | "(I)B") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/lang/System;", "gc" | "runFinalization", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/System;", "lineSeparator", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str("\n".into())))));
+            }
+            ("Ljava/lang/System;", "getSecurityManager", "()Ljava/lang/SecurityManager;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/lang/System;", "getProperties", "()Ljava/util/Properties;") => {
+                let pid = self.alloc("Ljava/util/Properties;")?;
+                self.maps.insert(pid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Ljava/lang/Object;", "notify" | "notifyAll" | "finalize", "()V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Runtime;", "addShutdownHook", "(Ljava/lang/Thread;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/Runtime;", "removeShutdownHook", "(Ljava/lang/Thread;)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Ljava/lang/Throwable;",
+                "initCause",
+                "(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+            ) => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(cause) = args.get(1).cloned()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    obj.fields
+                        .insert(("Ljava/lang/Throwable;".into(), "cause".into()), cause);
+                }
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Ljava/lang/Throwable;", "getLocalizedMessage", "()Ljava/lang/String;") => {
+                let msg = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Ljava/lang/Throwable;".to_owned(), "detailMessage".into()))
+                        })
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(msg))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "checkSelfPermission",
+                "(Ljava/lang/String;)I",
+            ) => {
+                let perm = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let code = if perm == "android.permission.INTERNET"
+                    || perm == "android.permission.ACCESS_NETWORK_STATE"
+                {
+                    0
+                } else {
+                    -1
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(code)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "getDataDir",
+                "()Ljava/io/File;",
+            ) => {
+                let path = format!("/data/user/0/{}", self.package);
+                let fid = self.alloc_sandboxed_file(&path)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getSystem",
+                "()Landroid/content/res/Resources;",
+            ) => {
+                return self.handle_get_resources().map(Some);
+            }
+            (
+                "Landroid/content/res/ColorStateList;",
+                "valueOf",
+                "(I)Landroid/content/res/ColorStateList;",
+            ) => {
+                let cid = self.alloc("Landroid/content/res/ColorStateList;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/res/ColorStateList;".into(),
+                            "color".into(),
+                        ),
+                        Value::Int(args.first().map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Landroid/content/res/ColorStateList;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/res/ColorStateList;", "getDefaultColor" | "getColorForState", _) => {
+                let col = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/content/res/ColorStateList;".into(),
+                            "color".into(),
+                        ))
+                    })
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(col)))));
+            }
+            ("Landroid/content/res/ColorStateList;", "isStateful", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/res/ColorStateList;",
+                "withAlpha",
+                "(I)Landroid/content/res/ColorStateList;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/content/res/Resources;",
+                "getColorStateList",
+                "(I)Landroid/content/res/ColorStateList;"
+                | "(ILandroid/content/res/Resources$Theme;)Landroid/content/res/ColorStateList;",
+            ) => {
+                let cid = self.alloc("Landroid/content/res/ColorStateList;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/res/ColorStateList;".into(),
+                            "color".into(),
+                        ),
+                        Value::Int(0xFF22_4466u32 as i32),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/view/ContextThemeWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/content/res/Resources;",
+                "getText",
+                "(I)Ljava/lang/CharSequence;",
+            ) => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                let s = self
+                    .resolve_arsc_string(rid)
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| format!("res_{rid:08x}"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            ("Landroid/content/res/Resources;", "getDrawableForDensity", _) => {
+                let did = self.alloc("Landroid/graphics/drawable/ColorDrawable;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/content/res/Resources;", "getFloat" | "getFraction", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    1.0f32.to_bits() as i32,
+                )))));
+            }
+            ("Landroid/content/res/Resources;", "obtainAttributes" | "obtainTypedArray", _) => {
+                let ta = self.alloc("Landroid/content/res/TypedArray;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(ta)))));
+            }
+            ("Landroid/content/res/Resources;", "getValue" | "parseBundleExtra", _) => {
+                if sig.name == "getValue"
+                    && let Some(&Value::Obj(tv_id)) = args.get(2)
+                    && let Some(obj) = self.heap.get_mut(tv_id)
+                {
+                    let c = "Landroid/util/TypedValue;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "type".into()), Value::Int(0x1c));
+                    obj.fields
+                        .insert((c, "data".into()), Value::Int(0xFF20_2124u32 as i32));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/net/InetAddress;",
+                "getAllByName" | "getByName" | "getByAddress" | "getLocalHost",
+                _,
+            ) => {
+                let host = args
+                    .first()
+                    .map_or_else(|| "localhost".into(), |v| self.value_to_java_string(v));
+                let exc = self.alloc_exception(
+                    "Ljava/net/UnknownHostException;",
+                    &format!("network disabled in sandboxed runtime: {host}"),
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Ljava/net/InetAddress;",
+                "getHostAddress" | "getHostName" | "getCanonicalHostName",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "127.0.0.1".into(),
+                )))));
+            }
+            (
+                "Ljava/net/InetAddress;",
+                "isLoopbackAddress" | "isAnyLocalAddress" | "isLinkLocalAddress",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/net/InetAddress;", "getAddress", "()[B") => {
+                let aid = self.alloc_array("[B", 4)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Ljava/net/InetSocketAddress;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/net/InetSocketAddress;",
+                "createUnresolved",
+                "(Ljava/lang/String;I)Ljava/net/InetSocketAddress;",
+            ) => {
+                let sid = self.alloc("Ljava/net/InetSocketAddress;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            ("Landroid/graphics/Color;", "argb", "(IIII)I") => {
+                let a = (args.first().map_or(0, Value::as_i32) & 0xFF) as u32;
+                let r = (args.get(1).map_or(0, Value::as_i32) & 0xFF) as u32;
+                let g = (args.get(2).map_or(0, Value::as_i32) & 0xFF) as u32;
+                let b = (args.get(3).map_or(0, Value::as_i32) & 0xFF) as u32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    ((a << 24) | (r << 16) | (g << 8) | b) as i32,
+                )))));
+            }
+            ("Landroid/graphics/Color;", "rgb", "(III)I") => {
+                let r = (args.first().map_or(0, Value::as_i32) & 0xFF) as u32;
+                let g = (args.get(1).map_or(0, Value::as_i32) & 0xFF) as u32;
+                let b = (args.get(2).map_or(0, Value::as_i32) & 0xFF) as u32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    (0xFF00_0000 | (r << 16) | (g << 8) | b) as i32,
+                )))));
+            }
+            ("Landroid/graphics/Color;", "alpha" | "red" | "green" | "blue", "(I)I") => {
+                let c = args.first().map_or(0, Value::as_i32) as u32;
+                let v = match sig.name.as_str() {
+                    "alpha" => (c >> 24) & 0xFF,
+                    "red" => (c >> 16) & 0xFF,
+                    "green" => (c >> 8) & 0xFF,
+                    _ => c & 0xFF,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v as i32)))));
+            }
+            (
+                "Landroid/graphics/Typeface;",
+                "create" | "defaultFromStyle" | "createFromAsset" | "createFromFile",
+                _,
+            ) => {
+                let tid = self.alloc("Landroid/graphics/Typeface;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/graphics/Matrix;",
+                "<init>" | "reset" | "set" | "getValues" | "setValues",
+                _,
+            )
+            | (
+                "Landroid/graphics/Path;",
+                "<init>" | "reset" | "moveTo" | "lineTo" | "quadTo" | "cubicTo" | "close"
+                | "addRect" | "addRoundRect" | "addCircle",
+                _,
+            )
+            | (
+                "Landroid/graphics/Canvas;",
+                "<init>" | "drawBitmap" | "drawCircle" | "drawRect" | "drawPath" | "drawColor"
+                | "restore" | "restoreToCount" | "scale" | "translate" | "rotate",
+                _,
+            )
+            | ("Landroid/graphics/PorterDuffColorFilter;", "<init>", _)
+            | (
+                "Landroid/animation/AnimatorListenerAdapter;",
+                "<init>" | "onAnimationStart" | "onAnimationEnd" | "onAnimationCancel"
+                | "onAnimationRepeat",
+                _,
+            )
+            | (
+                "Landroid/content/ContentResolver;",
+                "registerContentObserver" | "unregisterContentObserver",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Canvas;", "save", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/graphics/Matrix;",
+                "preScale" | "postScale" | "preTranslate" | "postTranslate" | "preConcat"
+                | "postConcat" | "mapRect",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/accounts/AccountManager;",
+                "get",
+                "(Landroid/content/Context;)Landroid/accounts/AccountManager;",
+            ) => {
+                let aid = self.alloc("Landroid/accounts/AccountManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            ("Landroid/accounts/AccountManager;", "getAccounts" | "getAccountsByType", _) => {
+                let aid = self.alloc_array("[Landroid/accounts/Account;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/bluetooth/BluetoothAdapter;", "getDefaultAdapter", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/pm/PackageManager$PackageInfoFlags;",
+                "of",
+                "(J)Landroid/content/pm/PackageManager$PackageInfoFlags;",
+            ) => {
+                let id = self.alloc("Landroid/content/pm/PackageManager$PackageInfoFlags;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager$ApplicationInfoFlags;",
+                "of",
+                "(J)Landroid/content/pm/PackageManager$ApplicationInfoFlags;",
+            ) => {
+                let id = self.alloc("Landroid/content/pm/PackageManager$ApplicationInfoFlags;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/view/ContextThemeWrapper;",
+                "applyOverrideConfiguration",
+                "(Landroid/content/res/Configuration;)V",
+            )
+            | ("Landroid/content/res/Resources$Theme;", "applyStyle" | "rebase" | "setTo", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/WindowManager;",
+                "getCurrentWindowMetrics" | "getMaximumWindowMetrics",
+                "()Landroid/view/WindowMetrics;",
+            ) => {
+                let wid = self.alloc("Landroid/view/WindowMetrics;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            ("Landroid/view/WindowManager;", "transferTouchGesture", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/WindowManager;", "unregisterTrustedPresentationListener", _)
+            | ("Landroid/view/WindowManager$LayoutParams;", "setFitInsetsTypes", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/WindowManager$LayoutParams;", "getFitInsetsTypes", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/WindowMetrics;", "getBounds", "()Landroid/graphics/Rect;") => {
+                let rid = self.alloc("Landroid/graphics/Rect;")?;
+                if let Some(obj) = self.heap.get_mut(rid) {
+                    let c = "Landroid/graphics/Rect;".to_owned();
+                    obj.fields.insert((c.clone(), "left".into()), Value::Int(0));
+                    obj.fields.insert((c.clone(), "top".into()), Value::Int(0));
+                    obj.fields
+                        .insert((c.clone(), "right".into()), Value::Int(512));
+                    obj.fields.insert((c, "bottom".into()), Value::Int(384));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(rid)))));
+            }
+            ("Landroid/view/WindowMetrics;", "getDensity", "()F") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    1.0f32.to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/view/WindowMetrics;",
+                "getWindowInsets",
+                "()Landroid/view/WindowInsets;",
+            )
+            | ("Landroid/view/View;", "getRootWindowInsets", "()Landroid/view/WindowInsets;") => {
+                let iid = self.alloc("Landroid/view/WindowInsets;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Landroid/view/View;" | "Landroid/view/Window;",
+                "getWindowInsetsController" | "getInsetsController",
+                "()Landroid/view/WindowInsetsController;",
+            ) => {
+                let cid = self.alloc("Landroid/view/WindowInsetsController;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/view/WindowInsetsController;",
+                "getSystemBarsAppearance" | "getSystemBarsBehavior",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/WindowInsetsController;",
+                "show"
+                | "hide"
+                | "setSystemBarsAppearance"
+                | "setSystemBarsBehavior"
+                | "addOnControllableInsetsChangedListener"
+                | "removeOnControllableInsetsChangedListener",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/Insets;", "of", "(IIII)Landroid/graphics/Insets;") => {
+                let iid = self.alloc("Landroid/graphics/Insets;")?;
+                if let Some(obj) = self.heap.get_mut(iid) {
+                    let c = "Landroid/graphics/Insets;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "left".into()),
+                        Value::Int(args.first().map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "top".into()),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "right".into()),
+                        Value::Int(args.get(2).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c, "bottom".into()),
+                        Value::Int(args.get(3).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Landroid/graphics/Insets;",
+                "of",
+                "(Landroid/graphics/Rect;)Landroid/graphics/Insets;",
+            ) => {
+                let iid = self.alloc("Landroid/graphics/Insets;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Landroid/view/WindowInsets$Type;",
+                "statusBars"
+                | "navigationBars"
+                | "captionBar"
+                | "ime"
+                | "systemGestures"
+                | "mandatorySystemGestures"
+                | "tappableElement"
+                | "displayCutout"
+                | "systemBars"
+                | "systemOverlays",
+                "()I",
+            ) => {
+                let mask = match sig.name.as_str() {
+                    "statusBars" => 1,
+                    "navigationBars" => 2,
+                    "captionBar" => 4,
+                    "ime" => 8,
+                    "systemGestures" => 16,
+                    "mandatorySystemGestures" => 32,
+                    "tappableElement" => 64,
+                    "displayCutout" => 128,
+                    "systemBars" => 7,
+                    _ => 512,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(mask)))));
+            }
+            ("Landroid/view/WindowInsets;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/view/WindowInsets;",
+                "getInsets"
+                | "getInsetsIgnoringVisibility"
+                | "getSystemWindowInsets"
+                | "getSystemGestureInsets"
+                | "getMandatorySystemGestureInsets"
+                | "getTappableElementInsets",
+                _,
+            ) if sig.proto.ends_with("Landroid/graphics/Insets;") => {
+                let iid = self.alloc("Landroid/graphics/Insets;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Landroid/view/WindowInsets;",
+                "getSystemWindowInsetLeft"
+                | "getSystemWindowInsetTop"
+                | "getSystemWindowInsetRight"
+                | "getSystemWindowInsetBottom"
+                | "getStableInsetLeft"
+                | "getStableInsetTop"
+                | "getStableInsetRight"
+                | "getStableInsetBottom",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/WindowInsets;", "isConsumed" | "isRound" | "isVisible", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/WindowInsets;",
+                "consumeSystemWindowInsets"
+                | "consumeStableInsets"
+                | "consumeDisplayCutout"
+                | "inset"
+                | "replaceSystemWindowInsets",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/view/WindowInsets;",
+                "getDisplayCutout" | "getRoundedCorner" | "getPrivacyIndicatorBounds",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/WindowInsets;", "getFrame", "()Landroid/util/Size;") => {
+                let sid = self.alloc("Landroid/util/Size;")?;
+                if let Some(obj) = self.heap.get_mut(sid) {
+                    let c = "Landroid/util/Size;".to_owned();
+                    obj.fields.insert((c.clone(), "w".into()), Value::Int(512));
+                    obj.fields.insert((c, "h".into()), Value::Int(384));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            (
+                "Landroid/view/WindowInsets;",
+                "getBoundingRects" | "getBoundingRectsIgnoringVisibility",
+                _,
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/view/WindowInsets$Builder;", "<init>", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/WindowInsets$Builder;", "build", "()Landroid/view/WindowInsets;") => {
+                let iid = self.alloc("Landroid/view/WindowInsets;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            ("Landroid/view/WindowInsets$Builder;", _, _)
+                if sig.proto.ends_with("Landroid/view/WindowInsets$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/view/View;", "hasOnLongClickListeners", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;" | "Landroid/view/SurfaceView;", "getRootSurfaceControl", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/view/View;",
+                "setStateDescription"
+                | "setWindowInsetsAnimationCallback"
+                | "setScrollCaptureCallback"
+                | "setScrollCaptureHint",
+                _,
+            )
+            | ("Landroid/content/res/Resources;", "addLoaders", _)
+            | (
+                "Landroid/graphics/Outline;",
+                "<init>" | "setRect" | "setRoundRect" | "setOval" | "setPath" | "setAlpha",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/ext/SdkExtensions;", "getExtensionVersion", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/concurrent/locks/LockSupport;", "unpark", "(Ljava/lang/Thread;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/util/concurrent/locks/LockSupport;",
+                "getBlocker",
+                "(Ljava/lang/Thread;)Ljava/lang/Object;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/util/concurrent/locks/LockSupport;", "park" | "parkNanos" | "parkUntil", _) => {
+                if self.in_park_pump {
+                    // Cooperatively unwind the parked worker loop back to the blocking caller.
+                    self.yield_coop_worker = true;
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                self.park_calls += 1;
+                if self.park_calls > 16
+                    || (self.pending_threads.is_empty() && self.pending_runnables.is_empty())
+                {
+                    self.stop_at(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        format!("LockSupport.{} blocked in single-threaded probe", sig.name),
+                    );
+                    return Ok(Some(CallOutcome::Stopped));
+                }
+                // Cooperatively pump the most recently started worker thread / queued runnable.
+                if let Some(tid) = self.pending_threads.pop() {
+                    let tcls = self
+                        .heap
+                        .get(tid)
+                        .map_or_else(|| "Ljava/lang/Thread;".to_owned(), |o| o.class.clone());
+                    let saved_fuel = self.fuel;
+                    self.fuel = saved_fuel.min(self.steps.saturating_add(40_000));
+                    self.in_park_pump = true;
+                    self.yield_coop_worker = false;
+                    let run_res = if self.resolve_virtual(&tcls, "run", "()V")?.is_some() {
+                        let rsig = MethodSig {
+                            class: tcls,
+                            name: "run".into(),
+                            proto: "()V".into(),
+                        };
+                        self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x6e,
+                            &rsig,
+                            &[Value::Obj(tid)],
+                            depth + 1,
+                        )
+                    } else if let Some(target) = self
+                        .heap
+                        .get(tid)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Ljava/lang/Thread;".into(), "target".into()))
+                        })
+                        .cloned()
+                        .filter(|v| !v.is_null_ref())
+                    {
+                        let rsig = MethodSig {
+                            class: "Ljava/lang/Runnable;".into(),
+                            name: "run".into(),
+                            proto: "()V".into(),
+                        };
+                        self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &rsig,
+                            &[target],
+                            depth + 1,
+                        )
+                    } else {
+                        Ok(CallOutcome::Returned(None))
+                    };
+                    self.in_park_pump = false;
+                    self.yield_coop_worker = false;
+                    self.fuel = saved_fuel;
+                    if let Ok(CallOutcome::Stopped) = run_res
+                        && self.steps < self.fuel
+                        && self
+                            .stop
+                            .as_ref()
+                            .is_some_and(|s| s.reason.contains("instruction budget"))
+                    {
+                        self.stop = None;
+                    }
+                }
+                while let Some(r) = self.pending_runnables.pop() {
+                    let rsig = MethodSig {
+                        class: "Ljava/lang/Runnable;".into(),
+                        name: "run".into(),
+                        proto: "()V".into(),
+                    };
+                    self.in_park_pump = true;
+                    self.yield_coop_worker = false;
+                    let _ = self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &rsig,
+                        &[r],
+                        depth + 1,
+                    );
+                    self.in_park_pump = false;
+                    self.yield_coop_worker = false;
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/ActivityManager;", "isLowMemoryKillReportSupported", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/system/Os;", "setenv", _)
+            | ("Landroid/widget/LinearLayout;", "setOrientation" | "setGravity", _)
+            | (
+                "Landroid/widget/ProgressBar;",
+                "setMax" | "setMin" | "setProgress" | "setIndeterminate",
+                _,
+            )
+            | ("Landroid/content/DialogInterface;", "dismiss" | "cancel", _)
+            | (
+                "Ljava/io/Closeable;"
+                | "Ljava/lang/AutoCloseable;"
+                | "Ljava/io/InputStream;"
+                | "Ljava/io/OutputStream;"
+                | "Ljava/io/RandomAccessFile;",
+                "close",
+                "()V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/io/RandomAccessFile;", "<init>", _) => {
+                let exc = self.alloc_exception(
+                    "Ljava/io/FileNotFoundException;",
+                    "RandomAccessFile unavailable in sandboxed probe",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Landroid/webkit/WebSettings;",
+                "getDefaultUserAgent",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "Mozilla/5.0 (Linux; Android 14; a64_runtime)".into(),
+                )))));
+            }
+            ("Ljava/lang/Comparable;", "compareTo", "(Ljava/lang/Object;)I") => {
+                let (a, b) = (args.first(), args.get(1));
+                let cmp = match (a, b) {
+                    (Some(Value::Str(sa)), Some(Value::Str(sb))) => match sa.cmp(sb) {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    },
+                    (Some(va), Some(vb)) => {
+                        let s1 = self.value_to_java_string(va);
+                        let s2 = self.value_to_java_string(vb);
+                        match s1.cmp(&s2) {
+                            std::cmp::Ordering::Less => -1,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        }
+                    }
+                    _ => 0,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cmp)))));
+            }
+            ("Ljava/util/Objects;", "hash", "([Ljava/lang/Object;)I") => {
+                return Ok(Some(self.handle_arrays_hash(args)));
+            }
+            (
+                "Ljava/nio/file/Paths;",
+                "get",
+                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+            ) => {
+                let mut base = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if let Some(Value::Arr(aid)) = args.get(1) {
+                    for item in self.arrays[*aid].items.clone() {
+                        let seg = self.value_to_java_string(&item);
+                        base = join_posix_path(&base, &seg);
+                    }
+                }
+                let pid = self.alloc("Ljava/nio/file/Path;")?;
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields.insert(
+                        ("Ljava/nio/file/Path;".into(), "path".into()),
+                        Value::Str(base),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Ljava/nio/file/Path;", "toString", "()Ljava/lang/String;") => {
+                let p = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/nio/file/Path;".into(), "path".into()))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                return Ok(Some(CallOutcome::Returned(Some(p))));
+            }
+            ("Ljava/nio/file/Path;", "toFile", "()Ljava/io/File;") => {
+                let p = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/nio/file/Path;".into(), "path".into()))
+                    })
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let fid = self.alloc_sandboxed_file(&p)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            ("Ljava/nio/file/Path;", "toRealPath", _) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Ljava/nio/file/Path;",
+                "resolve",
+                "(Ljava/lang/String;)Ljava/nio/file/Path;"
+                | "(Ljava/nio/file/Path;)Ljava/nio/file/Path;",
+            ) => {
+                let base = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/nio/file/Path;".into(), "path".into()))
+                    })
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let child = match args.get(1) {
+                    Some(Value::Obj(cid)) => self
+                        .heap
+                        .get(*cid)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Ljava/nio/file/Path;".into(), "path".into()))
+                        })
+                        .map_or_else(String::new, |v| self.value_to_java_string(v)),
+                    Some(other) => self.value_to_java_string(other),
+                    None => String::new(),
+                };
+                let joined = if child.starts_with('/') {
+                    child
+                } else {
+                    join_posix_path(&base, &child)
+                };
+                let pid = self.alloc("Ljava/nio/file/Path;")?;
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields.insert(
+                        ("Ljava/nio/file/Path;".into(), "path".into()),
+                        Value::Str(joined),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Ljava/nio/file/Path;", "getParent" | "getFileName", "()Ljava/nio/file/Path;") => {
+                let base = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/nio/file/Path;".into(), "path".into()))
+                    })
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let sub = if sig.name == "getParent" {
+                    posix_parent(&base).map(str::to_owned)
+                } else {
+                    let trimmed = base.trim_end_matches('/');
+                    (!trimmed.is_empty())
+                        .then(|| trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned())
+                };
+                let Some(s) = sub else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+                };
+                let pid = self.alloc("Ljava/nio/file/Path;")?;
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields.insert(
+                        ("Ljava/nio/file/Path;".into(), "path".into()),
+                        Value::Str(s),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Ljava/nio/file/Files;",
+                "exists" | "notExists" | "isDirectory" | "isRegularFile" | "isSymbolicLink",
+                _,
+            ) => {
+                let v = i32::from(sig.name == "notExists");
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Ljava/nio/file/Files;",
+                "createDirectories" | "createDirectory" | "createFile" | "write",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Ljava/nio/file/Files;", "move", _) => {
+                return Ok(Some(CallOutcome::Returned(args.get(1).cloned())));
+            }
+            ("Ljava/nio/file/Files;", "size" | "copy", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Ljava/nio/file/Files;",
+                "newInputStream" | "readAllLines" | "readAllBytes" | "readAttributes"
+                | "readSymbolicLink",
+                _,
+            ) => {
+                let exc = self.alloc_exception(
+                    "Ljava/nio/file/NoSuchFileException;",
+                    "sandboxed path does not exist",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            ("Ljava/io/FileInputStream;" | "Ljava/io/FileOutputStream;", "<init>", _)
+            | ("Landroid/content/res/AssetManager;", "openFd" | "openNonAssetFd", _) => {
+                let exc = self.alloc_exception(
+                    "Ljava/io/FileNotFoundException;",
+                    "sandboxed file unavailable",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getActivityInfo",
+                "(Landroid/content/ComponentName;I)Landroid/content/pm/ActivityInfo;",
+            ) => {
+                let app_info = self.alloc_application_info()?;
+                let aid = self.alloc("Landroid/content/pm/ActivityInfo;")?;
+                if let Some(obj) = self.heap.get_mut(aid) {
+                    let cls = "Landroid/content/pm/ActivityInfo;".to_owned();
+                    obj.fields.insert(
+                        (cls.clone(), "packageName".into()),
+                        Value::Str(self.package.clone()),
+                    );
+                    obj.fields.insert(
+                        (cls.clone(), "applicationInfo".into()),
+                        Value::Obj(app_info),
+                    );
+                    obj.fields.insert((cls, "theme".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(aid)))));
+            }
+            ("Landroid/content/pm/ActivityInfo;", "getThemeResource", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getServiceInfo",
+                "(Landroid/content/ComponentName;I)Landroid/content/pm/ServiceInfo;",
+            ) => {
+                let exc = self.alloc_exception(
+                    "Landroid/content/pm/PackageManager$NameNotFoundException;",
+                    "service not registered",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getApplicationLabel",
+                "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    self.package.clone(),
+                )))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "queryIntentActivities" | "queryIntentServices" | "queryBroadcastReceivers",
+                _,
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "resolveActivity" | "resolveService", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/Activity;", "getVolumeControlStream", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(-0x8000_0000)))));
+            }
+            ("Landroid/app/Activity;", "hasWindowFocus", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/app/Activity;", "isInPictureInPictureMode" | "isChild", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "getMaxNumPictureInPictureActions" | "getTaskId" | "getRequestedOrientation",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/Activity;", "getParent", "()Landroid/app/Activity;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/Activity;", "getFragmentManager", "()Landroid/app/FragmentManager;") => {
+                let fid = self.alloc("Landroid/app/FragmentManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Landroid/app/FragmentManager;",
+                "beginTransaction",
+                "()Landroid/app/FragmentTransaction;",
+            ) => {
+                let tid = self.alloc("Landroid/app/FragmentTransaction;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            ("Landroid/app/FragmentManager;", "executePendingTransactions", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/app/FragmentManager;",
+                "isDestroyed" | "isStateSaved" | "popBackStackImmediate",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/FragmentManager;", "findFragmentByTag" | "findFragmentById", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/app/FragmentTransaction;",
+                "add"
+                | "replace"
+                | "remove"
+                | "hide"
+                | "show"
+                | "attach"
+                | "detach"
+                | "addToBackStack"
+                | "setReorderingAllowed"
+                | "setTransition"
+                | "setCustomAnimations",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/app/FragmentTransaction;", "commit" | "commitAllowingStateLoss", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/FragmentTransaction;",
+                "commitNow" | "commitNowAllowingStateLoss",
+                "()V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Fragment;", "getActivity", "()Landroid/app/Activity;") => {
+                let out = self.activity_obj.map_or(Value::Null, Value::Obj);
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            ("Landroid/app/Fragment;", "getContext", "()Landroid/content/Context;") => {
+                let out = self
+                    .activity_obj
+                    .or(self.application_obj)
+                    .map_or(Value::Null, Value::Obj);
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            ("Landroid/app/Fragment;", "getArguments", "()Landroid/os/Bundle;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/Fragment;", "setArguments" | "setRetainInstance", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Activity;",
+                "moveTaskToBack"
+                | "navigateUpTo"
+                | "shouldUpRecreateTask"
+                | "dispatchTouchEvent"
+                | "dispatchKeyEvent"
+                | "onKeyDown"
+                | "onKeyUp",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "enterPictureInPictureMode",
+                "(Landroid/app/PictureInPictureParams;)Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/app/Activity;",
+                "setTaskDescription"
+                | "onPictureInPictureUiStateChanged"
+                | "onMultiWindowModeChanged"
+                | "onPictureInPictureModeChanged"
+                | "onAttachedToWindow"
+                | "onDetachedFromWindow"
+                | "onEnterAnimationComplete"
+                | "onLowMemory"
+                | "onTrimMemory"
+                | "onTitleChanged"
+                | "onTopResumedActivityChanged"
+                | "onWindowFocusChanged"
+                | "enterPictureInPictureMode",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Application;",
+                "onLowMemory" | "onTrimMemory" | "onConfigurationChanged" | "onTerminate",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/ContextWrapper;",
+                "getBaseContext",
+                "()Landroid/content/Context;",
+            ) => {
+                let base = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/content/ContextWrapper;".into(), "mBase".into()))
+                    })
+                    .cloned()
+                    .or_else(|| args.first().cloned())
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(base))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "grantUriPermission"
+                | "revokeUriPermission"
+                | "startActivity"
+                | "startActivities"
+                | "sendBroadcast"
+                | "unbindService"
+                | "registerComponentCallbacks"
+                | "unregisterComponentCallbacks"
+                | "unregisterReceiver",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "startService" | "startForegroundService" | "registerReceiver",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
+                "bindService",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "getQuantityString",
+                "(II)Ljava/lang/String;" | "(II[Ljava/lang/Object;)Ljava/lang/String;",
+            ) => {
+                let rid = args.get(1).map_or(0, Value::as_i32) as u32;
+                let s = self
+                    .resolve_arsc_string(rid)
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| format!("res_{rid:08x}"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "newTheme",
+                "()Landroid/content/res/Resources$Theme;",
+            ) => {
+                let tid = self.alloc("Landroid/content/res/Resources$Theme;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/content/res/Resources;",
+                "updateConfiguration",
+                "(Landroid/content/res/Configuration;Landroid/util/DisplayMetrics;)V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/media/AudioManager;", "playSoundEffect", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/Size;", "<init>", "(II)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/util/Size;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "w".into()),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c, "h".into()),
+                        Value::Int(args.get(2).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/util/Size;", "getWidth" | "getHeight", "()I") => {
+                let f = if sig.name == "getWidth" { "w" } else { "h" };
+                let v = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Landroid/util/Size;".into(), f.into())))
+                    .map_or(0, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Landroid/graphics/drawable/ColorDrawable;"
+                | "Landroid/graphics/drawable/Drawable;",
+                "<init>" | "setColor" | "setBounds" | "setAlpha" | "setTint" | "setTintList"
+                | "setCallback",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/graphics/drawable/ColorDrawable;"
+                | "Landroid/graphics/drawable/Drawable;",
+                "mutate",
+                "()Landroid/graphics/drawable/Drawable;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
+                "Landroid/graphics/drawable/ColorDrawable;"
+                | "Landroid/graphics/drawable/Drawable;",
+                "getColor" | "getIntrinsicWidth" | "getIntrinsicHeight" | "getOpacity",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/inspector/WindowInspector;",
+                "getGlobalWindowViews",
+                "()Ljava/util/List;",
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                let mut views = Vec::new();
+                if let Some(did) = self.decor_view_obj {
+                    views.push(Value::Obj(did));
+                }
+                self.lists.insert(lid, views);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/widget/Toast;",
+                "makeText",
+                "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"
+                | "(Landroid/content/Context;II)Landroid/widget/Toast;",
+            ) => {
+                let tid = self.alloc("Landroid/widget/Toast;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Landroid/widget/Toast;",
+                "show" | "cancel" | "setGravity" | "setDuration" | "setText",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/app/Dialog;",
+                "show"
+                | "dismiss"
+                | "cancel"
+                | "hide"
+                | "setCancelable"
+                | "setCanceledOnTouchOutside"
+                | "setOnDismissListener"
+                | "setOnCancelListener"
+                | "setContentView"
+                | "setTitle",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/Dialog;", "isShowing", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/app/Dialog;", "getWindow", "()Landroid/view/Window;") => {
+                let wid = self.ensure_window()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(wid)))));
+            }
+            ("Landroid/app/Dialog;", "findViewById", "(I)Landroid/view/View;") => {
+                return Ok(Some(self.handle_find_view_by_id(args)));
+            }
+            (
+                "Landroid/app/DialogFragment;",
+                "setArguments" | "show" | "dismiss" | "dismissAllowingStateLoss",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/DialogFragment;", "getArguments", "()Landroid/os/Bundle;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/ActivityManager$TaskDescription;", "<init>", _)
+            | ("Landroid/app/PictureInPictureParams$Builder;", "<init>", "()V")
+            | ("Landroid/app/assist/AssistContent;", "setStructuredData" | "setWebUri", _)
+            | ("Landroid/text/style/ClickableSpan;", "<init>", "()V")
+            | ("Landroid/view/DragAndDropPermissions;", "release", "()V")
+            | ("Landroid/view/KeyboardShortcutInfo;", "<init>", _)
+            | ("Landroid/view/KeyboardShortcutGroup;", "addItem", _)
+            | ("Landroid/widget/AbsListView;", "setAdapter", _)
+            | ("Landroid/widget/AdapterView;", "setOnItemClickListener", _)
+            | ("Landroid/widget/EditText;", "selectAll" | "setSelection", _)
+            | ("Ljava/net/CookieHandler;", "setDefault", _)
+            | ("Ljava/net/CookieManager;", "<init>" | "setCookiePolicy", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/net/CookieHandler;", "getDefault", "()Ljava/net/CookieHandler;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/webkit/CookieManager;",
+                "getInstance",
+                "()Landroid/webkit/CookieManager;",
+            ) => {
+                let cid = self.alloc("Landroid/webkit/CookieManager;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/webkit/CookieManager;",
+                "getCookie",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/webkit/CookieManager;",
+                "setCookie"
+                | "flush"
+                | "setAcceptCookie"
+                | "setAcceptThirdPartyCookies"
+                | "removeAllCookies"
+                | "removeSessionCookies",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Lorg/json/JSONObject;" | "Lorg/json/JSONArray;" | "Lorg/json/JSONTokener;", _, _) => {
+                if let Some(outcome) =
+                    self.handle_org_json_op(&sig.class, &sig.name, &sig.proto, args)?
+                {
+                    return Ok(Some(outcome));
+                }
+            }
+            (
+                "Landroid/database/sqlite/SQLiteOpenHelper;",
+                "<init>",
+                "(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V"
+                | "(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;ILandroid/database/DatabaseErrorHandler;)V",
+            ) => {
+                if let Some(&Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(id)
+                {
+                    let c = "Landroid/database/sqlite/SQLiteOpenHelper;".to_owned();
+                    let db_name = args.get(2).cloned().unwrap_or(Value::Null);
+                    let ver = Value::Int(args.get(4).map_or(1, Value::as_i32));
+                    obj.fields.insert((c.clone(), "name".into()), db_name);
+                    obj.fields.insert((c, "version".into()), ver);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteOpenHelper;",
+                "getDatabaseName",
+                "()Ljava/lang/String;",
+            ) => {
+                let out = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/database/sqlite/SQLiteOpenHelper;".into(),
+                            "name".into(),
+                        ))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteOpenHelper;",
+                "getWritableDatabase" | "getReadableDatabase",
+                "()Landroid/database/sqlite/SQLiteDatabase;",
+            ) => {
+                let Some(&Value::Obj(hid)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "SQLiteOpenHelper null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let c = "Landroid/database/sqlite/SQLiteOpenHelper;".to_owned();
+                if let Some(Value::Obj(existing)) = self
+                    .heap
+                    .get(hid)
+                    .and_then(|o| o.fields.get(&(c.clone(), "db".into())))
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*existing)))));
+                }
+                let db_name = self
+                    .heap
+                    .get(hid)
+                    .and_then(|o| o.fields.get(&(c.clone(), "name".into())))
+                    .map_or_else(|| "memory.db".into(), |v| self.value_to_java_string(v));
+                let ver = self
+                    .heap
+                    .get(hid)
+                    .and_then(|o| o.fields.get(&(c.clone(), "version".into())))
+                    .map_or(1, Value::as_i32);
+                let db_id = self.alloc("Landroid/database/sqlite/SQLiteDatabase;")?;
+                if let Some(dobj) = self.heap.get_mut(db_id) {
+                    let dc = "Landroid/database/sqlite/SQLiteDatabase;".to_owned();
+                    dobj.fields.insert(
+                        (dc.clone(), "path".into()),
+                        Value::Str(format!("/data/user/0/{}/databases/{db_name}", self.package)),
+                    );
+                    dobj.fields.insert((dc, "version".into()), Value::Int(ver));
+                }
+                if let Some(hobj) = self.heap.get_mut(hid) {
+                    hobj.fields.insert((c, "db".into()), Value::Obj(db_id));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(db_id)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteOpenHelper;",
+                "close" | "setWriteAheadLoggingEnabled" | "onConfigure" | "onOpen" | "onDowngrade",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/database/sqlite/SQLiteDatabase;", "getPath", "()Ljava/lang/String;") => {
+                let out = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/database/sqlite/SQLiteDatabase;".into(),
+                            "path".into(),
+                        ))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(":memory:".into()));
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            ("Landroid/database/sqlite/SQLiteDatabase;", "getVersion", "()I") => {
+                let ver = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields.get(&(
+                            "Landroid/database/sqlite/SQLiteDatabase;".into(),
+                            "version".into(),
+                        ))
+                    })
+                    .map_or(1, Value::as_i32);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(ver)))));
+            }
+            ("Landroid/database/sqlite/SQLiteDatabase;", "setVersion", "(I)V") => {
+                if let Some(&Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(id)
+                {
+                    obj.fields.insert(
+                        (
+                            "Landroid/database/sqlite/SQLiteDatabase;".into(),
+                            "version".into(),
+                        ),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/database/sqlite/SQLiteDatabase;", "isOpen", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;",
+                "inTransaction"
+                | "isWriteAheadLoggingEnabled"
+                | "enableWriteAheadLogging"
+                | "deleteDatabase"
+                | "isReadOnly",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;",
+                "getAttachedDbs",
+                "()Ljava/util/List;",
+            ) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;",
+                "compileStatement",
+                "(Ljava/lang/String;)Landroid/database/sqlite/SQLiteStatement;",
+            ) => {
+                let sid = self.alloc("Landroid/database/sqlite/SQLiteStatement;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;",
+                "query" | "rawQuery" | "rawQueryWithFactory" | "queryWithFactory",
+                _,
+            ) => {
+                let cid = self.alloc("Landroid/database/MatrixCursor;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;",
+                "insert" | "insertOrThrow" | "insertWithOnConflict" | "replace" | "replaceOrThrow",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(1)))));
+            }
+            ("Landroid/database/sqlite/SQLiteDatabase;", "update" | "delete", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteDatabase;"
+                | "Landroid/database/sqlite/SQLiteClosable;"
+                | "Landroid/database/sqlite/SQLiteProgram;"
+                | "Landroid/database/sqlite/SQLiteStatement;",
+                "beginTransaction"
+                | "beginTransactionNonExclusive"
+                | "beginTransactionWithListener"
+                | "beginTransactionWithListenerNonExclusive"
+                | "endTransaction"
+                | "setTransactionSuccessful"
+                | "execSQL"
+                | "disableWriteAheadLogging"
+                | "setForeignKeyConstraintsEnabled"
+                | "setMaxSqlCacheSize"
+                | "close"
+                | "bindNull"
+                | "bindLong"
+                | "bindDouble"
+                | "bindString"
+                | "bindBlob"
+                | "clearBindings"
+                | "execute",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/database/sqlite/SQLiteStatement;", "executeUpdateDelete", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteStatement;",
+                "executeInsert" | "simpleQueryForLong",
+                "()J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Landroid/database/sqlite/SQLiteStatement;",
+                "simpleQueryForString",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(String::new())))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "<init>"
+                | "close"
+                | "addRow"
+                | "registerContentObserver"
+                | "unregisterContentObserver"
+                | "registerDataSetObserver"
+                | "unregisterDataSetObserver",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "moveToFirst" | "moveToNext" | "moveToPosition" | "moveToLast" | "moveToPrevious"
+                | "requery" | "isClosed",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "isAfterLast" | "isBeforeFirst" | "isNull",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getCount" | "getColumnCount" | "getPosition" | "getInt" | "getShort" | "getType",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getColumnIndex" | "getColumnIndexOrThrow",
+                "(Ljava/lang/String;)I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getLong" | "getDouble",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getString" | "getColumnName",
+                "(I)Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(String::new())))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getColumnNames",
+                "()[Ljava/lang/String;",
+            ) => {
+                let aid = self.alloc_array("[Ljava/lang/String;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getBlob",
+                "(I)[B",
+            ) => {
+                let aid = self.alloc_array("[B", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/database/Cursor;"
+                | "Landroid/database/AbstractCursor;"
+                | "Landroid/database/MatrixCursor;"
+                | "Landroid/database/sqlite/SQLiteCursor;",
+                "getExtras",
+                "()Landroid/os/Bundle;",
+            ) => {
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            (
+                "Landroid/database/ContentObserver;"
+                | "Landroid/database/DataSetObserver;"
+                | "Landroid/database/DataSetObservable;"
+                | "Landroid/database/Observable;",
+                "<init>" | "registerObserver" | "unregisterObserver" | "unregisterAll"
+                | "notifyChanged" | "notifyInvalidated" | "onChanged" | "onInvalidated",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/database/ContentObserver;", "deliverSelfNotifications", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/ContentValues;",
+                "<init>" | "put" | "putNull" | "putAll" | "clear" | "remove",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/ContentValues;", "size", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/content/ContentValues;", "containsKey", "(Ljava/lang/String;)Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/content/ContentValues;",
+                "get" | "getAsString" | "getAsInteger" | "getAsLong" | "getAsBoolean"
+                | "getAsDouble",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Ljavax/net/ssl/TrustManagerFactory;",
+                "getDefaultAlgorithm",
+                "()Ljava/lang/String;",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str("PKIX".into())))));
+            }
+            (
+                "Ljavax/net/ssl/TrustManagerFactory;",
+                "getInstance",
+                "(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;"
+                | "(Ljava/lang/String;Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;"
+                | "(Ljava/lang/String;Ljava/security/Provider;)Ljavax/net/ssl/TrustManagerFactory;",
+            ) => {
+                let tid = self.alloc("Ljavax/net/ssl/TrustManagerFactory;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            ("Ljavax/net/ssl/TrustManagerFactory;", "init", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljavax/net/ssl/TrustManagerFactory;",
+                "getTrustManagers",
+                "()[Ljavax/net/ssl/TrustManager;",
+            ) => {
+                let tm = self.alloc("Ljavax/net/ssl/X509TrustManager;")?;
+                let aid = self.alloc_array("[Ljavax/net/ssl/TrustManager;", 1)?;
+                self.arrays[aid].items = vec![Value::Obj(tm)];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljavax/net/ssl/X509TrustManager;",
+                "getAcceptedIssuers",
+                "()[Ljava/security/cert/X509Certificate;",
+            ) => {
+                let aid = self.alloc_array("[Ljava/security/cert/X509Certificate;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljavax/net/ssl/X509TrustManager;",
+                "checkClientTrusted" | "checkServerTrusted",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljavax/net/ssl/SSLContext;", "getInstance" | "getDefault", _)
+                if sig.proto.ends_with(")Ljavax/net/ssl/SSLContext;") =>
+            {
+                let cid = self.alloc("Ljavax/net/ssl/SSLContext;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Ljavax/net/ssl/SSLContext;", "init", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljavax/net/ssl/SSLContext;",
+                "getSocketFactory",
+                "()Ljavax/net/ssl/SSLSocketFactory;",
+            )
+            | ("Ljavax/net/ssl/SSLSocketFactory;", "getDefault", "()Ljavax/net/SocketFactory;")
+            | (
+                "Ljavax/net/ssl/HttpsURLConnection;",
+                "getDefaultSSLSocketFactory" | "getSSLSocketFactory",
+                "()Ljavax/net/ssl/SSLSocketFactory;",
+            ) => {
+                let fid = self.alloc("Ljavax/net/ssl/SSLSocketFactory;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Ljavax/net/ssl/SSLSocketFactory;",
+                "getDefaultCipherSuites" | "getSupportedCipherSuites",
+                "()[Ljava/lang/String;",
+            ) => {
+                let aid = self.alloc_array("[Ljava/lang/String;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Ljavax/net/ssl/HttpsURLConnection;",
+                "setDefaultSSLSocketFactory"
+                | "setSSLSocketFactory"
+                | "setDefaultHostnameVerifier"
+                | "setHostnameVerifier",
+                _,
+            )
+            | ("Ljavax/net/ssl/SSLParameters;", "setApplicationProtocols", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/security/KeyStore;", "getDefaultType", "()Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str("BKS".into())))));
+            }
+            ("Ljava/security/KeyStore;", "getInstance", _)
+                if sig.proto.ends_with(")Ljava/security/KeyStore;") =>
+            {
+                let kid = self.alloc("Ljava/security/KeyStore;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(kid)))));
+            }
+            (
+                "Ljava/security/KeyStore;",
+                "load"
+                | "store"
+                | "deleteEntry"
+                | "setEntry"
+                | "setCertificateEntry"
+                | "setKeyEntry",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/security/KeyStore;",
+                "containsAlias" | "isCertificateEntry" | "isKeyEntry",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/security/KeyStore;", "size", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/security/KeyStore;", "aliases", "()Ljava/util/Enumeration;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                let iid = self.alloc("Ljava/util/Enumeration;")?;
+                self.iterators.insert(
+                    iid,
+                    IterState {
+                        kind: IterKind::List(lid),
+                        next_idx: 0,
+                        last_returned: None,
+                    },
+                );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Ljava/security/KeyStore;",
+                "getKey" | "getEntry" | "getCertificate" | "getCertificateChain",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Ljava/security/cert/CertificateFactory;", "getInstance", _)
+                if sig
+                    .proto
+                    .ends_with(")Ljava/security/cert/CertificateFactory;") =>
+            {
+                let cid = self.alloc("Ljava/security/cert/CertificateFactory;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Ljava/util/TimeZone;", "getTimeZone" | "getDefault", _)
+                if sig.proto.ends_with(")Ljava/util/TimeZone;") =>
+            {
+                let tz_id = if sig.name == "getTimeZone" {
+                    args.first()
+                        .map_or_else(|| "GMT".into(), |v| self.value_to_java_string(v))
+                } else {
+                    "UTC".into()
+                };
+                let tid = self.alloc("Ljava/util/TimeZone;")?;
+                if let Some(obj) = self.heap.get_mut(tid) {
+                    obj.fields.insert(
+                        ("Ljava/util/TimeZone;".to_owned(), "id".into()),
+                        Value::Str(tz_id),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            ("Ljava/util/TimeZone;", "setDefault", "(Ljava/util/TimeZone;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/TimeZone;", "getID" | "getDisplayName", _) => {
+                let s = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/TimeZone;".into(), "id".into())))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str("UTC".into()));
+                return Ok(Some(CallOutcome::Returned(Some(s))));
+            }
+            ("Ljava/util/TimeZone;", "getOffset" | "getRawOffset" | "getDSTSavings", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/TimeZone;", "inDaylightTime" | "useDaylightTime", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Ljava/util/Date;", "<init>", "()V" | "(J)V") => {
+                if let Some(&Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(id)
+                {
+                    let ms = if sig.proto == "(J)V" {
+                        arg_wide(args, 1)
+                    } else {
+                        1_700_000_000_000u64.saturating_add(self.steps)
+                    };
+                    obj.fields.insert(
+                        ("Ljava/util/Date;".to_owned(), "time".into()),
+                        Value::Wide(ms),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Date;", "getTime", "()J") => {
+                let ms = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/Date;".into(), "time".into())))
+                    .map_or(1_700_000_000_000u64, |v| match v {
+                        Value::Wide(w) => *w,
+                        other => other.as_i32() as u64,
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms)))));
+            }
+            ("Ljava/util/Date;", "setTime", "(J)V") => {
+                if let Some(&Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(id)
+                {
+                    obj.fields.insert(
+                        ("Ljava/util/Date;".to_owned(), "time".into()),
+                        Value::Wide(arg_wide(args, 1)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Date;", "after" | "before", "(Ljava/util/Date;)Z") => {
+                let get_ms = |v: Option<&Value>| -> i64 {
+                    v.and_then(|x| match x {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/Date;".into(), "time".into())))
+                    .map_or(0i64, |x| match x {
+                        Value::Wide(w) => *w as i64,
+                        other => i64::from(other.as_i32()),
+                    })
+                };
+                let a = get_ms(args.first());
+                let b = get_ms(args.get(1));
+                let ok = if sig.name == "after" { a > b } else { a < b };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+            }
+            ("Ljava/util/Date;", "compareTo", "(Ljava/util/Date;)I") => {
+                let get_ms = |v: Option<&Value>| -> i64 {
+                    v.and_then(|x| match x {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/Date;".into(), "time".into())))
+                    .map_or(0i64, |x| match x {
+                        Value::Wide(w) => *w as i64,
+                        other => i64::from(other.as_i32()),
+                    })
+                };
+                let cmp = get_ms(args.first()).cmp(&get_ms(args.get(1))) as i32;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(cmp)))));
+            }
+            ("Ljava/util/Calendar;", "getInstance", _)
+                if sig.proto.ends_with(")Ljava/util/Calendar;") =>
+            {
+                let cid = self.alloc("Ljava/util/GregorianCalendar;")?;
+                if let Some(obj) = self.heap.get_mut(cid) {
+                    obj.fields.insert(
+                        ("Ljava/util/Calendar;".into(), "time".into()),
+                        Value::Wide(1_700_000_000_000u64),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            (
+                "Ljava/util/Calendar;" | "Ljava/util/GregorianCalendar;",
+                "<init>"
+                | "set"
+                | "add"
+                | "clear"
+                | "setTime"
+                | "setTimeInMillis"
+                | "setTimeZone"
+                | "setFirstDayOfWeek"
+                | "setLenient"
+                | "setMinimalDaysInFirstWeek"
+                | "setGregorianChange",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Calendar;", "getTimeInMillis", "()J") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
+                    1_700_000_000_000u64,
+                )))));
+            }
+            ("Ljava/util/Calendar;", "getTime", "()Ljava/util/Date;") => {
+                let did = self.alloc("Ljava/util/Date;")?;
+                if let Some(obj) = self.heap.get_mut(did) {
+                    obj.fields.insert(
+                        ("Ljava/util/Date;".into(), "time".into()),
+                        Value::Wide(1_700_000_000_000u64),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Ljava/util/Calendar;", "getTimeZone", "()Ljava/util/TimeZone;")
+            | ("Ljava/text/DateFormat;", "getTimeZone", "()Ljava/util/TimeZone;") => {
+                let tid = self.alloc("Ljava/util/TimeZone;")?;
+                if let Some(obj) = self.heap.get_mut(tid) {
+                    obj.fields.insert(
+                        ("Ljava/util/TimeZone;".into(), "id".into()),
+                        Value::Str("UTC".into()),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(tid)))));
+            }
+            (
+                "Ljava/util/Calendar;",
+                "get" | "getActualMaximum" | "getMaximum" | "getFirstDayOfWeek" | "compareTo",
+                _,
+            ) => {
+                let v = match sig.name.as_str() {
+                    "getFirstDayOfWeek" => 1,
+                    "getActualMaximum" | "getMaximum" => 31,
+                    "get" => match args.get(1).map_or(0, Value::as_i32) {
+                        1 => 2023, // YEAR
+                        5 => 14,   // DAY_OF_MONTH
+                        _ => 1,
+                    },
+                    _ => 0,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            ("Ljava/util/Calendar;", "after" | "before", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Ljava/text/DateFormat;",
+                "getDateInstance" | "getDateTimeInstance" | "getTimeInstance" | "getInstance",
+                _,
+            ) if sig.proto.ends_with(")Ljava/text/DateFormat;") => {
+                let fid = self.alloc("Ljava/text/SimpleDateFormat;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            (
+                "Ljava/text/SimpleDateFormat;" | "Ljava/text/DateFormat;",
+                "<init>" | "setTimeZone" | "setLenient",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/text/SimpleDateFormat;" | "Ljava/text/DateFormat;",
+                "format" | "toPattern",
+                _,
+            ) if sig.proto.ends_with(")Ljava/lang/String;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(
+                    "1970-01-01T00:00:00Z".into(),
+                )))));
+            }
+            ("Ljava/text/SimpleDateFormat;" | "Ljava/text/DateFormat;", "parse", _)
+                if sig.proto.ends_with(")Ljava/util/Date;") =>
+            {
+                let did = self.alloc("Ljava/util/Date;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Ljava/net/URLEncoder;" | "Ljava/net/URLDecoder;", "encode" | "decode", _)
+                if sig.proto.ends_with(")Ljava/lang/String;") =>
+            {
+                let s = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            ("Ljava/net/URI;", "create", "(Ljava/lang/String;)Ljava/net/URI;") => {
+                let uid = self.alloc("Ljava/net/URI;")?;
+                let s = args
+                    .first()
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields
+                        .insert(("Ljava/net/URI;".into(), "uri".into()), Value::Str(s));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Ljava/net/URI;" | "Ljava/net/URL;", "<init>", _) => {
+                if let Some(&Value::Obj(id)) = args.first() {
+                    let s = args
+                        .get(1)
+                        .map_or_else(String::new, |v| self.value_to_java_string(v));
+                    if let Some(obj) = self.heap.get_mut(id) {
+                        obj.fields
+                            .insert((sig.class.clone(), "uri".into()), Value::Str(s));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Ljava/net/URI;" | "Ljava/net/URL;",
+                "toString" | "toASCIIString" | "toExternalForm" | "getScheme" | "getProtocol"
+                | "getHost" | "getAuthority" | "getPath",
+                "()Ljava/lang/String;",
+            ) => {
+                let raw = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&(sig.class.clone(), "uri".into())))
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let out = match sig.name.as_str() {
+                    "getScheme" | "getProtocol" => raw
+                        .split_once("://")
+                        .map_or_else(|| "https".into(), |(sc, _)| sc.into()),
+                    "getHost" | "getAuthority" => raw
+                        .split_once("://")
+                        .map_or(raw.as_str(), |(_, rest)| rest)
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .into(),
+                    "getPath" => raw
+                        .split_once("://")
+                        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+                        .unwrap_or("/")
+                        .into(),
+                    _ => raw,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(out)))));
+            }
+            ("Ljava/net/URI;", "toURL", "()Ljava/net/URL;") => {
+                let raw = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/net/URI;".into(), "uri".into())))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                let uid = self.alloc("Ljava/net/URL;")?;
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields
+                        .insert(("Ljava/net/URL;".into(), "uri".into()), raw);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Ljava/net/URL;", "toURI", "()Ljava/net/URI;") => {
+                let raw = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/net/URL;".into(), "uri".into())))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                let uid = self.alloc("Ljava/net/URI;")?;
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields
+                        .insert(("Ljava/net/URI;".into(), "uri".into()), raw);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Ljava/net/URI;", "resolve", "(Ljava/lang/String;)Ljava/net/URI;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Ljava/net/URL;", "openConnection" | "openStream", _) => {
+                let exc = self.alloc_exception(
+                    "Ljava/io/IOException;",
+                    "network disabled in sandboxed runtime",
+                )?;
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
+            ("Ljava/net/ProxySelector;", "getDefault", "()Ljava/net/ProxySelector;") => {
+                let pid = self.alloc("Ljava/net/ProxySelector;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Ljava/net/ProxySelector;", "<init>" | "connectFailed", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/net/ProxySelector;", "select", "(Ljava/net/URI;)Ljava/util/List;") => {
+                let p = self
+                    .statics
+                    .get(&("Ljava/net/Proxy;".into(), "NO_PROXY".into()))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let proxy_val = if p.is_null_ref() {
+                    let pid = self.alloc("Ljava/net/Proxy;")?;
+                    Value::Obj(pid)
+                } else {
+                    p
+                };
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, vec![proxy_val]);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Ljavax/net/SocketFactory;", "getDefault", "()Ljavax/net/SocketFactory;") => {
+                let fid = self.alloc("Ljavax/net/SocketFactory;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(fid)))));
+            }
+            ("Ljava/util/BitSet;", "<init>" | "set" | "clear", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/BitSet;", "valueOf", _) => {
+                let bid = self.alloc("Ljava/util/BitSet;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Ljava/util/BitSet;", "get" | "isEmpty" | "length" | "size", _) => {
+                let v = i32::from(sig.name == "isEmpty");
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Landroid/app/PictureInPictureParams$Builder;",
+                "build",
+                "()Landroid/app/PictureInPictureParams;",
+            ) => {
+                let pid = self.alloc("Landroid/app/PictureInPictureParams;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            ("Landroid/app/PictureInPictureParams$Builder;", _, _)
+                if sig
+                    .proto
+                    .ends_with("Landroid/app/PictureInPictureParams$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/view/KeyCharacterMap;", "load", "(I)Landroid/view/KeyCharacterMap;") => {
+                let kid = self.alloc("Landroid/view/KeyCharacterMap;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(kid)))));
+            }
+            ("Landroid/view/KeyCharacterMap;", "getKeyboardType", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/view/KeyEvent;"
+                | "Landroid/view/MotionEvent;"
+                | "Landroid/view/MenuItem;",
+                "getAction" | "getActionMasked" | "getDeviceId" | "getFlags" | "getKeyCode"
+                | "getMetaState" | "getRepeatCount" | "getItemId",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/KeyEvent;" | "Landroid/view/MotionEvent;",
+                "getDownTime" | "getEventTime",
+                "()J",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+            }
+            (
+                "Landroid/view/KeyEvent;",
+                "isCtrlPressed" | "isAltPressed" | "isShiftPressed" | "isSystem",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            (
+                "Landroid/view/Window$Callback;",
+                "dispatchKeyEvent" | "onCreatePanelMenu" | "onMenuItemSelected" | "onMenuOpened"
+                | "onPreparePanel",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/Window$Callback;", "onCreatePanelView", "(I)Landroid/view/View;") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/view/Window$Callback;", "onPanelClosed", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/lang/reflect/AccessibleObject;", "isAccessible", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Ljava/lang/Runtime;", "exit" | "halt", "(I)V") => {
+                let code = args.get(1).map_or(0, Value::as_i32);
+                self.stop_at(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    format!("Runtime.{}({code})", sig.name),
+                );
+                return Ok(Some(CallOutcome::Stopped));
+            }
+            ("Landroid/graphics/RectF;", "<init>", "()V")
+            | ("Landroid/graphics/RectF;", "setEmpty", "()V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/graphics/RectF;".to_owned();
+                    for f in ["left", "top", "right", "bottom"] {
+                        obj.fields.insert((c.clone(), f.into()), Value::Int(0));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/RectF;", "<init>" | "set", "(FFFF)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/graphics/RectF;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "left".into()),
+                        Value::Int(args.get(1).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "top".into()),
+                        Value::Int(args.get(2).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c.clone(), "right".into()),
+                        Value::Int(args.get(3).map_or(0, Value::as_i32)),
+                    );
+                    obj.fields.insert(
+                        (c, "bottom".into()),
+                        Value::Int(args.get(4).map_or(0, Value::as_i32)),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/graphics/RectF;",
+                "<init>" | "set",
+                "(Landroid/graphics/RectF;)V" | "(Landroid/graphics/Rect;)V",
+            ) => {
+                let is_int_rect = sig.proto.contains("Landroid/graphics/Rect;");
+                let src_cls = if is_int_rect {
+                    "Landroid/graphics/Rect;".to_owned()
+                } else {
+                    "Landroid/graphics/RectF;".to_owned()
+                };
+                let vals = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Obj(sid) => self.heap.get(*sid),
+                        _ => None,
+                    })
+                    .map(|sobj| {
+                        ["left", "top", "right", "bottom"].map(|f| {
+                            let raw = sobj
+                                .fields
+                                .get(&(src_cls.clone(), f.into()))
+                                .map_or(0, Value::as_i32);
+                            if is_int_rect {
+                                (raw as f32).to_bits() as i32
+                            } else {
+                                raw
+                            }
+                        })
+                    })
+                    .unwrap_or([0, 0, 0, 0]);
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/graphics/RectF;".to_owned();
+                    for (f, v) in ["left", "top", "right", "bottom"].into_iter().zip(vals) {
+                        obj.fields.insert((c.clone(), f.into()), Value::Int(v));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/RectF;", "width" | "height" | "centerX" | "centerY", "()F") => {
+                let vals = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map(|obj| {
+                        let c = "Landroid/graphics/RectF;".to_owned();
+                        ["left", "top", "right", "bottom"].map(|f| {
+                            f32::from_bits(
+                                obj.fields
+                                    .get(&(c.clone(), f.into()))
+                                    .map_or(0, Value::as_i32)
+                                    as u32,
+                            )
+                        })
+                    })
+                    .unwrap_or([0.0; 4]);
+                let out = match sig.name.as_str() {
+                    "width" => vals[2] - vals[0],
+                    "height" => vals[3] - vals[1],
+                    "centerX" => (vals[0] + vals[2]) * 0.5,
+                    _ => (vals[1] + vals[3]) * 0.5,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    out.to_bits() as i32
+                )))));
+            }
+            ("Landroid/graphics/RectF;", "isEmpty", "()Z") => {
+                let vals = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map(|obj| {
+                        let c = "Landroid/graphics/RectF;".to_owned();
+                        ["left", "top", "right", "bottom"].map(|f| {
+                            f32::from_bits(
+                                obj.fields
+                                    .get(&(c.clone(), f.into()))
+                                    .map_or(0, Value::as_i32)
+                                    as u32,
+                            )
+                        })
+                    })
+                    .unwrap_or([0.0; 4]);
+                let empty = vals[0] >= vals[2] || vals[1] >= vals[3];
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    empty,
+                ))))));
+            }
+            ("Landroid/graphics/RectF;", "offset" | "inset", "(FF)V") => {
+                let dx = f32::from_bits(args.get(1).map_or(0, Value::as_i32) as u32);
+                let dy = f32::from_bits(args.get(2).map_or(0, Value::as_i32) as u32);
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/graphics/RectF;".to_owned();
+                    let getf = |o: &HeapObj, name: &str| {
+                        f32::from_bits(
+                            o.fields
+                                .get(&(c.clone(), name.into()))
+                                .map_or(0, Value::as_i32) as u32,
+                        )
+                    };
+                    let (mut l, mut t, mut r, mut b) = (
+                        getf(obj, "left"),
+                        getf(obj, "top"),
+                        getf(obj, "right"),
+                        getf(obj, "bottom"),
+                    );
+                    if sig.name == "offset" {
+                        l += dx;
+                        r += dx;
+                        t += dy;
+                        b += dy;
+                    } else {
+                        l += dx;
+                        r -= dx;
+                        t += dy;
+                        b -= dy;
+                    }
+                    for (f, v) in [("left", l), ("top", t), ("right", r), ("bottom", b)] {
+                        obj.fields
+                            .insert((c.clone(), f.into()), Value::Int(v.to_bits() as i32));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/graphics/RectF;", "round" | "roundOut", "(Landroid/graphics/Rect;)V") => {
+                let vals = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map(|obj| {
+                        let c = "Landroid/graphics/RectF;".to_owned();
+                        ["left", "top", "right", "bottom"].map(|f| {
+                            f32::from_bits(
+                                obj.fields
+                                    .get(&(c.clone(), f.into()))
+                                    .map_or(0, Value::as_i32)
+                                    as u32,
+                            )
+                        })
+                    })
+                    .unwrap_or([0.0; 4]);
+                if let Some(Value::Obj(dst_id)) = args.get(1)
+                    && let Some(dst) = self.heap.get_mut(*dst_id)
+                {
+                    let rc = "Landroid/graphics/Rect;".to_owned();
+                    let [l, t, r, b] = if sig.name == "roundOut" {
+                        [
+                            vals[0].floor() as i32,
+                            vals[1].floor() as i32,
+                            vals[2].ceil() as i32,
+                            vals[3].ceil() as i32,
+                        ]
+                    } else {
+                        [
+                            vals[0].round() as i32,
+                            vals[1].round() as i32,
+                            vals[2].round() as i32,
+                            vals[3].round() as i32,
+                        ]
+                    };
+                    for (f, v) in [("left", l), ("top", t), ("right", r), ("bottom", b)] {
+                        dst.fields.insert((rc.clone(), f.into()), Value::Int(v));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/media/AudioManager;",
+                "isBluetoothA2dpOn" | "isWiredHeadsetOn" | "isSpeakerphoneOn" | "isBluetoothScoOn"
+                | "isMicrophoneMute" | "isMusicActive",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/media/AudioManager;", "getStreamVolume", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(5)))));
+            }
+            ("Landroid/media/AudioManager;", "getStreamMaxVolume", "(I)I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(15)))));
+            }
+            ("Landroid/media/AudioManager;", "getStreamMinVolume", "(I)I")
+            | ("Landroid/media/AudioManager;", "getMode", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/media/AudioManager;", "getRingerMode", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(2)))));
+            }
+            (
+                "Landroid/media/AudioManager;",
+                "requestAudioFocus" | "abandonAudioFocus" | "abandonAudioFocusRequest",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/media/AudioManager;",
+                "registerAudioDeviceCallback" | "unregisterAudioDeviceCallback",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/media/AudioManager;",
+                "getDevices",
+                "(I)[Landroid/media/AudioDeviceInfo;",
+            ) => {
+                let aid = self.alloc_array("[Landroid/media/AudioDeviceInfo;", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            (
+                "Landroid/view/ViewConfiguration;",
+                "get",
+                "(Landroid/content/Context;)Landroid/view/ViewConfiguration;",
+            ) => {
+                let id = self.alloc("Landroid/view/ViewConfiguration;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/view/ViewConfiguration;",
+                "getScaledTouchSlop"
+                | "getTouchSlop"
+                | "getScaledPagingTouchSlop"
+                | "getScaledDoubleTapSlop"
+                | "getScaledMinimumFlingVelocity"
+                | "getScaledMaximumFlingVelocity"
+                | "getScaledEdgeSlop"
+                | "getScaledWindowTouchSlop"
+                | "getScaledOverflingDistance"
+                | "getScaledOverscrollDistance"
+                | "getDoubleTapTimeout"
+                | "getLongPressTimeout"
+                | "getTapTimeout"
+                | "getJumpTapTimeout"
+                | "getPressedStateDuration"
+                | "getKeyRepeatTimeout"
+                | "getKeyRepeatDelay"
+                | "getScrollBarSize"
+                | "getScaledScrollBarSize",
+                "()I",
+            ) => {
+                let v = match sig.name.as_str() {
+                    "getScaledTouchSlop"
+                    | "getTouchSlop"
+                    | "getScrollBarSize"
+                    | "getScaledScrollBarSize" => 8,
+                    "getScaledPagingTouchSlop" | "getScaledWindowTouchSlop" => 16,
+                    "getScaledDoubleTapSlop" | "getTapTimeout" => 100,
+                    "getScaledMinimumFlingVelocity" | "getKeyRepeatDelay" => 50,
+                    "getScaledMaximumFlingVelocity" => 8000,
+                    "getScaledEdgeSlop" => 12,
+                    "getScaledOverflingDistance" => 6,
+                    "getScaledOverscrollDistance" => 0,
+                    "getDoubleTapTimeout" => 300,
+                    "getLongPressTimeout" | "getKeyRepeatTimeout" => 400,
+                    "getJumpTapTimeout" => 500,
+                    _ => 64,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(v)))));
+            }
+            (
+                "Landroid/view/ViewConfiguration;",
+                "getScaledHorizontalScrollFactor" | "getScaledVerticalScrollFactor",
+                "()F",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    64.0f32.to_bits() as i32,
+                )))));
+            }
+            (
+                "Landroid/view/ViewConfiguration;",
+                "hasPermanentMenuKey" | "shouldShowMenuShortcutsWhenKeyboardPresent",
+                "()Z",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/os/Parcel;", "obtain", "()Landroid/os/Parcel;") => {
+                let pid = self.alloc("Landroid/os/Parcel;")?;
+                self.lists.insert(pid, Vec::new());
+                if let Some(obj) = self.heap.get_mut(pid) {
+                    obj.fields
+                        .insert(("Landroid/os/Parcel;".into(), "pos".into()), Value::Int(0));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(pid)))));
+            }
+            (
+                "Landroid/os/Parcel;",
+                "recycle"
+                | "writeNoException"
+                | "readException"
+                | "writeInterfaceToken"
+                | "enforceInterface"
+                | "setDataCapacity"
+                | "setDataSize"
+                | "unmarshall",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Parcel;", "setDataPosition", "(I)V") => {
+                let pos = args.get(1).map_or(0, Value::as_i32).max(0);
+                if let Some(Value::Obj(pid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*pid)
+                {
+                    obj.fields.insert(
+                        ("Landroid/os/Parcel;".into(), "pos".into()),
+                        Value::Int(pos),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Parcel;", "dataPosition" | "dataSize" | "dataAvail", "()I") => {
+                let Some(Value::Obj(pid)) = args.first() else {
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+                };
+                let len = self.lists.get(pid).map_or(0, Vec::len) as i32;
+                let pos = self
+                    .heap
+                    .get(*pid)
+                    .and_then(|o| o.fields.get(&("Landroid/os/Parcel;".into(), "pos".into())))
+                    .map_or(0, Value::as_i32)
+                    .clamp(0, len);
+                let out = match sig.name.as_str() {
+                    "dataPosition" => pos,
+                    "dataSize" => len,
+                    _ => (len - pos).max(0),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(out)))));
+            }
+            (
+                "Landroid/os/Parcel;",
+                "writeInt" | "writeFloat" | "writeByte",
+                "(I)V" | "(F)V" | "(B)V",
+            ) => {
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let v = Value::Int(args.get(1).map_or(0, Value::as_i32));
+                    let items = self.lists.entry(*pid).or_default();
+                    if items.len() < MAX_COLLECTION_ITEMS {
+                        items.push(v);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/os/Parcel;", "writeLong" | "writeDouble", "(J)V" | "(D)V") => {
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let v = Value::Wide(arg_wide(args, 1));
+                    let items = self.lists.entry(*pid).or_default();
+                    if items.len() < MAX_COLLECTION_ITEMS {
+                        items.push(v);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/Parcel;",
+                "writeString" | "writeValue",
+                "(Ljava/lang/String;)V" | "(Ljava/lang/Object;)V",
+            ) => {
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let v = args.get(1).cloned().unwrap_or(Value::Null);
+                    let items = self.lists.entry(*pid).or_default();
+                    if items.len() < MAX_COLLECTION_ITEMS {
+                        items.push(v);
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/os/Parcel;",
+                "readInt" | "readFloat" | "readByte",
+                "()I" | "()F" | "()B",
+            ) => {
+                let mut out = 0i32;
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let pos = self
+                        .heap
+                        .get(*pid)
+                        .and_then(|o| o.fields.get(&("Landroid/os/Parcel;".into(), "pos".into())))
+                        .map_or(0, Value::as_i32)
+                        .max(0) as usize;
+                    if let Some(v) = self.lists.get(pid).and_then(|l| l.get(pos)) {
+                        out = v.as_i32();
+                        if let Some(obj) = self.heap.get_mut(*pid) {
+                            obj.fields.insert(
+                                ("Landroid/os/Parcel;".into(), "pos".into()),
+                                Value::Int((pos + 1) as i32),
+                            );
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(out)))));
+            }
+            ("Landroid/os/Parcel;", "readLong" | "readDouble", "()J" | "()D") => {
+                let mut out = 0u64;
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let pos = self
+                        .heap
+                        .get(*pid)
+                        .and_then(|o| o.fields.get(&("Landroid/os/Parcel;".into(), "pos".into())))
+                        .map_or(0, Value::as_i32)
+                        .max(0) as usize;
+                    if let Some(v) = self.lists.get(pid).and_then(|l| l.get(pos)) {
+                        out = match v {
+                            Value::Wide(w) => *w,
+                            other => other.as_i32() as i64 as u64,
+                        };
+                        if let Some(obj) = self.heap.get_mut(*pid) {
+                            obj.fields.insert(
+                                ("Landroid/os/Parcel;".into(), "pos".into()),
+                                Value::Int((pos + 1) as i32),
+                            );
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(out)))));
+            }
+            ("Landroid/os/Parcel;", "readString", "()Ljava/lang/String;") => {
+                let mut out = Value::Null;
+                if let Some(Value::Obj(pid)) = args.first() {
+                    let pos = self
+                        .heap
+                        .get(*pid)
+                        .and_then(|o| o.fields.get(&("Landroid/os/Parcel;".into(), "pos".into())))
+                        .map_or(0, Value::as_i32)
+                        .max(0) as usize;
+                    if let Some(v) = self.lists.get(pid).and_then(|l| l.get(pos)).cloned() {
+                        out = v;
+                        if let Some(obj) = self.heap.get_mut(*pid) {
+                            obj.fields.insert(
+                                ("Landroid/os/Parcel;".into(), "pos".into()),
+                                Value::Int((pos + 1) as i32),
+                            );
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(out))));
+            }
+            ("Landroid/os/Parcel;", "marshall" | "createByteArray", "()[B") => {
+                let aid = self.alloc_array("[B", 0)?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
+            ("Landroid/os/Parcel;", "readBundle", _) => {
+                let bid = self.alloc("Landroid/os/Bundle;")?;
+                self.maps.insert(bid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/os/Parcel;", "readHashMap", _) => {
+                let mid = self.alloc("Ljava/util/HashMap;")?;
+                self.maps.insert(mid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
+            }
+            ("Landroid/os/Parcel;", "readParcelable", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/os/Parcel;",
+                "writeBundle" | "writeMap" | "writeParcelable" | "writeByteArray",
+                _,
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/view/View;", "getRootView", "()Landroid/view/View;") => {
+                let did = self.ensure_decor_view()?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
+            }
+            ("Landroid/view/View;", "getMinimumWidth" | "getMinimumHeight", "()I") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "hasFocus", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/view/View;", "getHandler", "()Landroid/os/Handler;") => {
+                let hid = self.alloc("Landroid/os/Handler;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(hid)))));
+            }
+            (
+                "Landroid/view/Window;",
+                "getStatusBarColor" | "getNavigationBarColor" | "getNavigationBarDividerColor",
+                "()I",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/util/Pair;", "<init>", "(Ljava/lang/Object;Ljava/lang/Object;)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Landroid/util/Pair;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "first".into()),
+                        args.get(1).cloned().unwrap_or(Value::Null),
+                    );
+                    obj.fields.insert(
+                        (c, "second".into()),
+                        args.get(2).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
+                "Landroid/util/Pair;",
+                "create",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Landroid/util/Pair;",
+            ) => {
+                let id = self.alloc("Landroid/util/Pair;")?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    let c = "Landroid/util/Pair;".to_owned();
+                    obj.fields.insert(
+                        (c.clone(), "first".into()),
+                        args.first().cloned().unwrap_or(Value::Null),
+                    );
+                    obj.fields.insert(
+                        (c, "second".into()),
+                        args.get(1).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/util/UUID;", "randomUUID", "()Ljava/util/UUID;") => {
+                let id = self.alloc("Ljava/util/UUID;")?;
+                let hi = 0x550e_8400_e29b_41d4u64 ^ self.steps;
+                let lo = 0xa716_4466_5544_0000u64.wrapping_add(id as u64);
+                if let Some(obj) = self.heap.get_mut(id) {
+                    let c = "Ljava/util/UUID;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "msb".into()), Value::Wide(hi));
+                    obj.fields.insert((c, "lsb".into()), Value::Wide(lo));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/util/UUID;", "<init>", "(JJ)V") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*id)
+                {
+                    let c = "Ljava/util/UUID;".to_owned();
+                    obj.fields
+                        .insert((c.clone(), "msb".into()), Value::Wide(arg_wide(args, 1)));
+                    obj.fields
+                        .insert((c, "lsb".into()), Value::Wide(arg_wide(args, 3)));
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/UUID;", "toString", "()Ljava/lang/String;") => {
+                let (hi, lo) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .map_or((0u64, 0u64), |o| {
+                        let c = "Ljava/util/UUID;".to_owned();
+                        let h = match o.fields.get(&(c.clone(), "msb".into())) {
+                            Some(Value::Wide(w)) => *w,
+                            _ => 0,
+                        };
+                        let l = match o.fields.get(&(c, "lsb".into())) {
+                            Some(Value::Wide(w)) => *w,
+                            _ => 0,
+                        };
+                        (h, l)
+                    });
+                let s = format!(
+                    "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                    (hi >> 32) as u32,
+                    ((hi >> 16) & 0xffff) as u16,
+                    (hi & 0xffff) as u16,
+                    (lo >> 48) as u16,
+                    lo & 0xffff_ffff_ffff
+                );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
+            }
+            ("Ljava/util/UUID;", "getMostSignificantBits" | "getLeastSignificantBits", "()J") => {
+                let field = if sig.name == "getMostSignificantBits" {
+                    "msb"
+                } else {
+                    "lsb"
+                };
+                let w = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| o.fields.get(&("Ljava/util/UUID;".to_owned(), field.into())))
+                    .map_or(0u64, |v| match v {
+                        Value::Wide(x) => *x,
+                        _ => 0,
+                    });
+                return Ok(Some(CallOutcome::Returned(Some(Value::Wide(w)))));
+            }
+            (
+                "Ljava/util/concurrent/ForkJoinPool;",
+                "commonPool",
+                "()Ljava/util/concurrent/ForkJoinPool;",
+            ) => {
+                let id = self.alloc("Ljava/util/concurrent/ForkJoinPool;")?;
+                self.executors.insert(id, false);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/Context;"
+                | "Landroid/content/ContextWrapper;"
+                | "Landroid/app/Activity;"
+                | "Landroid/app/Application;",
                 "getPackageManager",
                 "()Landroid/content/pm/PackageManager;",
             ) => {
                 let id = self.alloc("Landroid/content/pm/PackageManager;")?;
-                self.record_call(format!("hook Context.getPackageManager() -> obj#{id} [sandboxed]"));
+                self.record_call(format!(
+                    "hook Context.getPackageManager() -> obj#{id} [sandboxed]"
+                ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             (
@@ -8705,15 +24329,18 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/content/pm/PackageInfo;", "getLongVersionCode", "()J") => {
                 let Some(Value::Obj(id)) = args.first() else {
-                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "PackageInfo null")?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "PackageInfo null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let vc = self
                     .heap
                     .get(*id)
                     .and_then(|o| {
-                        o.fields
-                            .get(&("Landroid/content/pm/PackageInfo;".to_owned(), "versionCode".into()))
+                        o.fields.get(&(
+                            "Landroid/content/pm/PackageInfo;".to_owned(),
+                            "versionCode".into(),
+                        ))
                     })
                     .map_or(0u64, |v| match v {
                         Value::Wide(w) => *w,
@@ -8721,8 +24348,14 @@ impl<'a> Vm<'a> {
                     });
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(vc)))));
             }
-            ("Landroid/content/pm/PackageManager;", "getApplicationInfo", "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;") => {
-                let pkg = args.get(1).map_or_else(String::new, |v| self.value_to_java_string(v));
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getApplicationInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+            ) => {
+                let pkg = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
                 if pkg != self.package {
                     let exc = self.alloc_exception(
                         "Landroid/content/pm/PackageManager$NameNotFoundException;",
@@ -8733,8 +24366,14 @@ impl<'a> Vm<'a> {
                 let id = self.alloc_application_info()?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
-            ("Landroid/content/pm/PackageManager;", "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;") => {
-                let pkg = args.get(1).map_or_else(String::new, |v| self.value_to_java_string(v));
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getPackageInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+            ) => {
+                let pkg = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
                 if pkg != self.package {
                     let exc = self.alloc_exception(
                         "Landroid/content/pm/PackageManager$NameNotFoundException;",
@@ -8746,13 +24385,94 @@ impl<'a> Vm<'a> {
                 let cls = "Landroid/content/pm/PackageInfo;".to_owned();
                 let id = self.alloc(&cls)?;
                 if let Some(obj) = self.heap.get_mut(id) {
-                    obj.fields.insert((cls.clone(), "packageName".into()), Value::Str(pkg));
-                    obj.fields.insert((cls.clone(), "applicationInfo".into()), Value::Obj(app_info));
-                    obj.fields.insert((cls.clone(), "versionCode".into()), Value::Int(0));
+                    obj.fields
+                        .insert((cls.clone(), "packageName".into()), Value::Str(pkg));
+                    obj.fields.insert(
+                        (cls.clone(), "applicationInfo".into()),
+                        Value::Obj(app_info),
+                    );
+                    obj.fields
+                        .insert((cls.clone(), "versionCode".into()), Value::Int(0));
                     obj.fields.insert((cls, "versionName".into()), Value::Null);
                 }
-                self.record_call(format!("hook PackageManager.getPackageInfo({:?}) -> obj#{id}", self.package));
+                self.record_call(format!(
+                    "hook PackageManager.getPackageInfo({:?}) -> obj#{id}",
+                    self.package
+                ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getComponentEnabledSetting",
+                "(Landroid/content/ComponentName;)I",
+            ) => {
+                // COMPONENT_ENABLED_STATE_ENABLED = 1
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "setComponentEnabledSetting",
+                "(Landroid/content/ComponentName;II)V",
+            ) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/content/pm/PackageManager;", "queryIntentContentProviders", _) => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Landroid/content/pm/PackageManager;", "resolveContentProvider", _) => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "getActivityInfo" | "getReceiverInfo" | "getServiceInfo" | "getProviderInfo",
+                _,
+            ) => {
+                let cls = match sig.name.as_str() {
+                    "getServiceInfo" => "Landroid/content/pm/ServiceInfo;",
+                    "getProviderInfo" => "Landroid/content/pm/ProviderInfo;",
+                    _ => "Landroid/content/pm/ActivityInfo;",
+                };
+                let app_info = self.alloc_application_info()?;
+                let id = self.alloc(cls)?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/pm/PackageItemInfo;".into(),
+                            "packageName".into(),
+                        ),
+                        Value::Str(self.package.clone()),
+                    );
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/pm/ComponentInfo;".into(),
+                            "applicationInfo".into(),
+                        ),
+                        Value::Obj(app_info),
+                    );
+                    obj.fields
+                        .insert((cls.into(), "applicationInfo".into()), Value::Obj(app_info));
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/content/pm/PackageManager;",
+                "checkPermission",
+                "(Ljava/lang/String;Ljava/lang/String;)I",
+            ) => {
+                // PERMISSION_DENIED = -1 (honest ungranted default unless INTERNET)
+                let perm = args
+                    .get(1)
+                    .map_or_else(String::new, |v| self.value_to_java_string(v));
+                let code = if perm == "android.permission.INTERNET"
+                    || perm == "android.permission.ACCESS_NETWORK_STATE"
+                {
+                    0
+                } else {
+                    -1
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(code)))));
             }
             (
                 "Landroid/content/Context;"
@@ -8763,11 +24483,13 @@ impl<'a> Vm<'a> {
                 "()Landroid/content/pm/ApplicationInfo;",
             ) => {
                 let id = self.alloc_application_info()?;
-                self.record_call(format!("hook Context.getApplicationInfo() -> obj#{id} [sandboxed]"));
+                self.record_call(format!(
+                    "hook Context.getApplicationInfo() -> obj#{id} [sandboxed]"
+                ));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             (
-                "Landroid/app/Application;",
+                "Landroid/app/Application;" | "Landroid/app/Activity;",
                 "registerActivityLifecycleCallbacks" | "unregisterActivityLifecycleCallbacks",
                 "(Landroid/app/Application$ActivityLifecycleCallbacks;)V",
             ) => {
@@ -8784,14 +24506,14 @@ impl<'a> Vm<'a> {
                         cbs.retain(|x| !x.same_ref(cb));
                     }
                 }
-                self.record_call(format!("hook Application.{}() [sandboxed]", sig.name));
+                self.record_call(format!(
+                    "hook {}.{}() [sandboxed]",
+                    class_name_dotted(&sig.class),
+                    sig.name
+                ));
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            (
-                "Landroid/app/Application;",
-                "getProcessName",
-                "()Ljava/lang/String;",
-            ) => {
+            ("Landroid/app/Application;", "getProcessName", "()Ljava/lang/String;") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(
                     self.package.clone(),
                 )))));
@@ -8808,8 +24530,7 @@ impl<'a> Vm<'a> {
                 )))));
             }
             ("Landroid/app/Application;", "<init>", "()V")
-            | ("Landroid/app/Application;", "onCreate", "()V")
-            | ("Landroid/content/ContextWrapper;", "<init>", "()V") => {
+            | ("Landroid/app/Application;", "onCreate", "()V") => {
                 self.record_call(format!(
                     "hook {}.{}()",
                     class_name_dotted(&sig.class),
@@ -8877,6 +24598,87 @@ impl<'a> Vm<'a> {
             ) => {
                 let id = self.ensure_content_resolver()?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            (
+                "Landroid/provider/Settings$Global;"
+                | "Landroid/provider/Settings$Secure;"
+                | "Landroid/provider/Settings$System;",
+                "getUriFor",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+            ) => {
+                let key = args
+                    .first()
+                    .map_or_else(|| "setting".into(), |v| self.value_to_java_string(v));
+                let uid = self.alloc("Landroid/net/Uri;")?;
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields.insert(
+                        ("Landroid/net/Uri;".into(), "uri".into()),
+                        Value::Str(format!("content://settings/{key}")),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Ljava/util/concurrent/ConcurrentHashMap;", "newKeySet", _) => {
+                let sid = self.alloc("Ljava/util/HashSet;")?;
+                self.sets.insert(sid, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            }
+            (
+                "Ljava/util/Map;"
+                | "Ljava/util/HashMap;"
+                | "Ljava/util/LinkedHashMap;"
+                | "Ljava/util/concurrent/ConcurrentHashMap;"
+                | "Landroid/util/ArrayMap;",
+                "computeIfAbsent",
+                "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;",
+            ) => {
+                let Some(&Value::Obj(mid)) = args.first() else {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "computeIfAbsent")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let k = args.get(1).cloned().unwrap_or(Value::Null);
+                let func = args.get(2).cloned().unwrap_or(Value::Null);
+                if func.is_null_ref() {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "function null")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                if let Some(entries) = self.maps.get(&mid)
+                    && let Some((_, v)) =
+                        entries.iter().find(|(ek, _)| self.values_equal(ek, &k, 0))
+                    && !v.is_null_ref()
+                {
+                    return Ok(Some(CallOutcome::Returned(Some(v.clone()))));
+                }
+                let fsig = MethodSig {
+                    class: "Ljava/util/function/Function;".into(),
+                    name: "apply".into(),
+                    proto: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
+                };
+                let computed = match self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    0x72,
+                    &fsig,
+                    &[func, k.clone()],
+                    depth + 1,
+                )? {
+                    CallOutcome::Returned(Some(v)) => v,
+                    CallOutcome::Returned(None) => Value::Null,
+                    other => return Ok(Some(other)),
+                };
+                if !computed.is_null_ref()
+                    && let Some(entries) = self.maps.get_mut(&mid)
+                {
+                    if let Some(pos) = entries.iter().position(|(ek, _)| k.same_ref(ek)) {
+                        entries[pos].1 = computed.clone();
+                    } else if entries.len() < MAX_COLLECTION_ITEMS {
+                        entries.push((k, computed.clone()));
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(computed))));
             }
             (
                 "Landroid/provider/Settings$Global;"
@@ -8958,10 +24760,14 @@ impl<'a> Vm<'a> {
             }
             (
                 "Ljava/util/concurrent/Executors;",
-                "newFixedThreadPool" | "newSingleThreadExecutor" | "newCachedThreadPool",
+                "newFixedThreadPool"
+                | "newSingleThreadExecutor"
+                | "newCachedThreadPool"
+                | "newScheduledThreadPool"
+                | "newSingleThreadScheduledExecutor",
                 _,
             ) => {
-                let id = self.alloc("Ljava/util/concurrent/ExecutorService;")?;
+                let id = self.alloc("Ljava/util/concurrent/ScheduledThreadPoolExecutor;")?;
                 self.executors.insert(id, false);
                 self.record_call(format!(
                     "hook Executors.{}() -> obj#{id} [queued mode]",
@@ -8981,27 +24787,6 @@ impl<'a> Vm<'a> {
             ("Landroid/app/Activity;", "getIntent", "()Landroid/content/Intent;") => {
                 let id = self.ensure_launcher_intent()?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
-            }
-            (
-                "Landroid/content/Context;"
-                | "Landroid/content/ContextWrapper;"
-                | "Landroid/app/Activity;"
-                | "Landroid/app/Application;",
-                "registerReceiver",
-                _,
-            ) => {
-                self.record_call("hook Context.registerReceiver() -> null [sandboxed]".into());
-                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
-            }
-            (
-                "Landroid/content/Context;"
-                | "Landroid/content/ContextWrapper;"
-                | "Landroid/app/Activity;"
-                | "Landroid/app/Application;",
-                "unregisterReceiver",
-                "(Landroid/content/BroadcastReceiver;)V",
-            ) => {
-                return Ok(Some(CallOutcome::Returned(None)));
             }
             (
                 "Landroid/text/TextUtils;",
@@ -9029,24 +24814,21 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/net/Uri;", "parse", "(Ljava/lang/String;)Landroid/net/Uri;") => {
                 let Some(val) = args.first() else {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "Uri.parse(null)",
-                    )?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "Uri.parse(null)")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 if val.is_null_ref() {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "Uri.parse(null)",
-                    )?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "Uri.parse(null)")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 }
                 let raw = self.value_to_java_string(val);
                 let cls = "Landroid/net/Uri;".to_owned();
                 let id = self.alloc(&cls)?;
                 if let Some(obj) = self.heap.get_mut(id) {
-                    obj.fields.insert((cls, "raw".into()), Value::Str(raw.clone()));
+                    obj.fields
+                        .insert((cls, "raw".into()), Value::Str(raw.clone()));
                 }
                 self.record_call(format!("hook Uri.parse({raw:?}) -> obj#{id}"));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
@@ -9056,7 +24838,10 @@ impl<'a> Vm<'a> {
                     Some(Value::Obj(id)) => self
                         .heap
                         .get(*id)
-                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
                         .cloned()
                         .unwrap_or_else(|| Value::Str(String::new())),
                     _ => Value::Str(String::new()),
@@ -9068,7 +24853,10 @@ impl<'a> Vm<'a> {
                     Some(Value::Obj(id)) => self
                         .heap
                         .get(*id)
-                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
                         .map(|v| self.value_to_java_string(v))
                         .and_then(|r| r.split_once(':').map(|(s, _)| s.to_owned()))
                         .map_or(Value::Null, Value::Str),
@@ -9076,29 +24864,150 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(scheme))));
             }
-            ("Landroid/net/Uri;", "getAuthority", "()Ljava/lang/String;") => {
+            ("Landroid/net/Uri;", "getAuthority", "()Ljava/lang/String;")
+            | ("Landroid/net/Uri;", "getHost", "()Ljava/lang/String;") => {
                 let auth = match args.first() {
                     Some(Value::Obj(id)) => self
                         .heap
                         .get(*id)
-                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
                         .map(|v| self.value_to_java_string(v))
-                        .and_then(|r| r.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or("").to_owned()))
+                        .and_then(|r| {
+                            r.split_once("://").map(|(_, rest)| {
+                                let a = rest.split(['/', '?', '#']).next().unwrap_or("");
+                                if sig.name == "getHost" {
+                                    a.rsplit('@')
+                                        .next()
+                                        .unwrap_or(a)
+                                        .split(':')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_owned()
+                                } else {
+                                    a.to_owned()
+                                }
+                            })
+                        })
                         .map_or(Value::Null, Value::Str),
                     _ => Value::Null,
                 };
                 return Ok(Some(CallOutcome::Returned(Some(auth))));
+            }
+            (
+                "Landroid/net/Uri;",
+                "getQuery" | "getEncodedQuery" | "getFragment" | "getEncodedFragment",
+                "()Ljava/lang/String;",
+            ) => {
+                let sep = if sig.name.contains("Fragment") {
+                    '#'
+                } else {
+                    '?'
+                };
+                let part = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
+                        .map(|v| self.value_to_java_string(v))
+                        .and_then(|r| {
+                            r.split_once(sep).map(|(_, rest)| {
+                                if sep == '?' {
+                                    rest.split('#').next().unwrap_or(rest).to_owned()
+                                } else {
+                                    rest.to_owned()
+                                }
+                            })
+                        })
+                        .map_or(Value::Null, Value::Str),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(part))));
+            }
+            ("Landroid/net/Uri;", "normalizeScheme", "()Landroid/net/Uri;") => {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            ("Landroid/net/Uri;", "isHierarchical" | "isAbsolute", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+            }
+            ("Landroid/net/Uri;", "isOpaque" | "isRelative", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
+            }
+            ("Landroid/net/Uri;", "buildUpon", "()Landroid/net/Uri$Builder;") => {
+                let raw = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| Value::Str(String::new())),
+                    _ => Value::Str(String::new()),
+                };
+                let bid = self.alloc("Landroid/net/Uri$Builder;")?;
+                if let Some(obj) = self.heap.get_mut(bid) {
+                    obj.fields
+                        .insert(("Landroid/net/Uri$Builder;".into(), "raw".into()), raw);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
+            }
+            ("Landroid/net/Uri$Builder;", "<init>", "()V") => {
+                if let Some(Value::Obj(bid)) = args.first()
+                    && let Some(obj) = self.heap.get_mut(*bid)
+                {
+                    obj.fields.insert(
+                        ("Landroid/net/Uri$Builder;".into(), "raw".into()),
+                        Value::Str(String::new()),
+                    );
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/net/Uri$Builder;", "build", "()Landroid/net/Uri;") => {
+                let raw = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Obj(id) => self.heap.get(*id),
+                        _ => None,
+                    })
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Landroid/net/Uri$Builder;".into(), "raw".into()))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(String::new()));
+                let uid = self.alloc("Landroid/net/Uri;")?;
+                if let Some(obj) = self.heap.get_mut(uid) {
+                    obj.fields
+                        .insert(("Landroid/net/Uri;".into(), "raw".into()), raw);
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(uid)))));
+            }
+            ("Landroid/net/Uri$Builder;", _, _)
+                if sig.proto.ends_with("Landroid/net/Uri$Builder;") =>
+            {
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
             ("Landroid/net/Uri;", "getPath", "()Ljava/lang/String;") => {
                 let path = match args.first() {
                     Some(Value::Obj(id)) => self
                         .heap
                         .get(*id)
-                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/net/Uri;".to_owned(), "raw".into()))
+                        })
                         .map(|v| self.value_to_java_string(v))
                         .and_then(|r| {
                             r.split_once("://").map(|(_, rest)| {
-                                rest.find('/').map_or(String::new(), |i| rest[i..].to_owned())
+                                rest.find('/')
+                                    .map_or(String::new(), |i| rest[i..].to_owned())
                             })
                         })
                         .map_or(Value::Null, Value::Str),
@@ -9114,7 +25023,8 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/content/IntentFilter;", _, _) => {
                 let Some(Value::Obj(id)) = args.first() else {
-                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "IntentFilter null")?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "IntentFilter null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let id = *id;
@@ -9152,7 +25062,9 @@ impl<'a> Vm<'a> {
                             .lists
                             .get(&id)
                             .is_some_and(|v| v.iter().any(|x| x.same_ref(&target)));
-                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(found))))));
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                            found,
+                        ))))));
                     }
                     ("countActions", "()I") => {
                         let n = self.lists.get(&id).map_or(0, Vec::len) as i32;
@@ -9275,6 +25187,59 @@ impl<'a> Vm<'a> {
             }
             (
                 "Ljava/util/Collections;",
+                "addAll",
+                "(Ljava/util/Collection;[Ljava/lang/Object;)Z",
+            ) => {
+                let (Some(&Value::Obj(cid)), Some(&Value::Arr(aid))) = (args.first(), args.get(1))
+                else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Collections.addAll(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let elems = self.arrays[aid].items.clone();
+                let mut changed = false;
+                if let Some(list) = self.lists.get_mut(&cid) {
+                    if !elems.is_empty() {
+                        if list.len().saturating_add(elems.len()) > MAX_COLLECTION_ITEMS {
+                            return err("ArrayList exceeds item limit");
+                        }
+                        list.extend(elems);
+                        changed = true;
+                    }
+                } else if let Some(set) = self.sets.get_mut(&cid) {
+                    for v in elems {
+                        if !set.iter().any(|x| x.same_ref(&v)) {
+                            if set.len() >= MAX_COLLECTION_ITEMS {
+                                return err("HashSet exceeds item limit");
+                            }
+                            set.push(v);
+                            changed = true;
+                        }
+                    }
+                } else if let Some(deq) = self.deques.get_mut(&cid) {
+                    for v in elems {
+                        if v.is_null_ref() {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "Deque does not allow null elements",
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        if deq.len() >= MAX_COLLECTION_ITEMS {
+                            return err("ArrayDeque exceeds item limit");
+                        }
+                        deq.push_back(v);
+                        changed = true;
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    changed,
+                ))))));
+            }
+            (
+                "Ljava/util/Collections;",
                 "singletonList",
                 "(Ljava/lang/Object;)Ljava/util/List;",
             ) => {
@@ -9305,6 +25270,7 @@ impl<'a> Vm<'a> {
                 "unmodifiableList"
                 | "unmodifiableMap"
                 | "unmodifiableSet"
+                | "unmodifiableCollection"
                 | "synchronizedList"
                 | "synchronizedMap"
                 | "synchronizedSet"
@@ -9313,6 +25279,209 @@ impl<'a> Vm<'a> {
             ) => {
                 let v = args.first().cloned().unwrap_or(Value::Null);
                 return Ok(Some(CallOutcome::Returned(Some(v))));
+            }
+            (
+                "Ljava/util/Collections;",
+                "sort",
+                "(Ljava/util/List;)V" | "(Ljava/util/List;Ljava/util/Comparator;)V",
+            )
+            | ("Ljava/util/List;" | "Ljava/util/ArrayList;", "sort", "(Ljava/util/Comparator;)V") =>
+            {
+                let Some(&Value::Obj(lid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "sort(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cmp_opt = args.get(1);
+                if let Some(items) = self.lists.get(&lid).cloned() {
+                    let mut sorted = items;
+                    if let Some(out) = self.sort_object_values(
+                        &mut sorted,
+                        cmp_opt,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        return Ok(Some(out));
+                    }
+                    self.lists.insert(lid, sorted);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Collections;", "reverse", "(Ljava/util/List;)V") => {
+                let Some(&Value::Obj(lid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "reverse(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if let Some(list) = self.lists.get_mut(&lid) {
+                    list.reverse();
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Collections;", "swap", "(Ljava/util/List;II)V") => {
+                let Some(&Value::Obj(lid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "swap(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let i = args.get(1).map_or(-1, Value::as_i32);
+                let j = args.get(2).map_or(-1, Value::as_i32);
+                if let Some(list) = self.lists.get_mut(&lid) {
+                    if i < 0 || j < 0 || (i as usize) >= list.len() || (j as usize) >= list.len() {
+                        let exc =
+                            self.alloc_exception("Ljava/lang/IndexOutOfBoundsException;", "swap")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    list.swap(i as usize, j as usize);
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Collections;", "fill", "(Ljava/util/List;Ljava/lang/Object;)V") => {
+                let Some(&Value::Obj(lid)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "fill(null)")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let val = args.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(list) = self.lists.get_mut(&lid) {
+                    for slot in list.iter_mut() {
+                        *slot = val.clone();
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Collections;", "shuffle" | "rotate", _) => {
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Ljava/util/Collections;", "nCopies", "(ILjava/lang/Object;)Ljava/util/List;") => {
+                let n = args.first().map_or(0, Value::as_i32);
+                if n < 0 {
+                    let exc = self
+                        .alloc_exception("Ljava/lang/IllegalArgumentException;", "nCopies < 0")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let count = (n as usize).min(MAX_COLLECTION_ITEMS);
+                let val = args.get(1).cloned().unwrap_or(Value::Null);
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, vec![val; count]);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            ("Ljava/util/Collections;", "emptyIterator", "()Ljava/util/Iterator;") => {
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, Vec::new());
+                let iid = self.alloc("Ljava/util/Iterator;")?;
+                self.iterators.insert(
+                    iid,
+                    IterState {
+                        kind: IterKind::List(lid),
+                        next_idx: 0,
+                        last_returned: None,
+                    },
+                );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Ljava/util/Collections;",
+                "enumeration",
+                "(Ljava/util/Collection;)Ljava/util/Enumeration;",
+            ) => {
+                let items = self
+                    .collect_collection_items(args.first())
+                    .unwrap_or_default();
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, items);
+                let iid = self.alloc("Ljava/util/Enumeration;")?;
+                self.iterators.insert(
+                    iid,
+                    IterState {
+                        kind: IterKind::List(lid),
+                        next_idx: 0,
+                        last_returned: None,
+                    },
+                );
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+            }
+            (
+                "Ljava/util/Collections;",
+                "list",
+                "(Ljava/util/Enumeration;)Ljava/util/ArrayList;",
+            ) => {
+                let mut items = Vec::new();
+                if let Some(&Value::Obj(eid)) = args.first()
+                    && let Some(&st) = self.iterators.get(&eid)
+                    && let IterKind::List(src_lid) = st.kind
+                    && let Some(src) = self.lists.get(&src_lid)
+                {
+                    let len = src.len();
+                    items = src[st.next_idx.min(len)..].to_vec();
+                    if let Some(m) = self.iterators.get_mut(&eid) {
+                        m.next_idx = len;
+                    }
+                }
+                let lid = self.alloc("Ljava/util/ArrayList;")?;
+                self.lists.insert(lid, items);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+            }
+            (
+                "Ljava/util/Collections;",
+                "disjoint",
+                "(Ljava/util/Collection;Ljava/util/Collection;)Z",
+            ) => {
+                let a = self
+                    .collect_collection_items(args.first())
+                    .unwrap_or_default();
+                let b = self
+                    .collect_collection_items(args.get(1))
+                    .unwrap_or_default();
+                let disj = !a
+                    .iter()
+                    .any(|x| b.iter().any(|y| self.values_equal(x, y, 0)));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                    disj,
+                ))))));
+            }
+            ("Ljava/util/Collections;", "reverseOrder", _) => {
+                let cid = self.alloc("Ljava/util/Collections$ReverseComparator;")?;
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
+            }
+            ("Ljava/util/Collections;", "min" | "max", _) => {
+                let mut items = self
+                    .collect_collection_items(args.first())
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    let exc =
+                        self.alloc_exception("Ljava/util/NoSuchElementException;", "empty")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                if let Some(out) = self.sort_object_values(
+                    &mut items,
+                    args.get(1),
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    depth,
+                )? {
+                    return Ok(Some(out));
+                }
+                let pick = if sig.name == "min" {
+                    items.first().cloned()
+                } else {
+                    items.last().cloned()
+                }
+                .unwrap_or(Value::Null);
+                return Ok(Some(CallOutcome::Returned(Some(pick))));
+            }
+            ("Ljava/util/Collections;", "binarySearch", _) => {
+                let items = self
+                    .collect_collection_items(args.first())
+                    .unwrap_or_default();
+                let key = args.get(1).unwrap_or(&Value::Null);
+                let pos = items.iter().position(|x| self.values_equal(x, key, 0));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                    pos.map_or(-1, |i| i as i32),
+                )))));
             }
             ("Ljava/lang/ref/WeakReference;", "<init>", "(Ljava/lang/Object;)V")
             | (
@@ -9546,6 +25715,7 @@ impl<'a> Vm<'a> {
                 | "Ljava/lang/StringIndexOutOfBoundsException;"
                 | "Ljava/lang/NoSuchFieldError;"
                 | "Ljava/lang/NoSuchMethodError;"
+                | "Ljava/lang/NoClassDefFoundError;"
                 | "Ljava/lang/LinkageError;"
                 | "Ljava/lang/IncompatibleClassChangeError;"
                 | "Ljava/lang/UnsupportedOperationException;"
@@ -9555,8 +25725,47 @@ impl<'a> Vm<'a> {
                 | "Ljava/lang/NumberFormatException;"
                 | "Ljava/io/IOException;"
                 | "Ljava/io/FileNotFoundException;"
+                | "Ljava/nio/file/FileSystemException;"
+                | "Ljava/nio/file/NoSuchFileException;"
                 | "Ljava/util/NoSuchElementException;"
-                | "Ljava/util/concurrent/RejectedExecutionException;",
+                | "Ljava/util/concurrent/RejectedExecutionException;"
+                | "Ljava/util/concurrent/CancellationException;"
+                | "Ljava/util/concurrent/ExecutionException;"
+                | "Ljava/util/concurrent/TimeoutException;"
+                | "Ljava/lang/Error;"
+                | "Ljava/lang/AssertionError;"
+                | "Ljava/lang/UnsatisfiedLinkError;"
+                | "Ljava/lang/ReflectiveOperationException;"
+                | "Ljava/lang/ClassNotFoundException;"
+                | "Ljava/lang/InstantiationException;"
+                | "Ljava/lang/NoSuchMethodException;"
+                | "Ljava/lang/NoSuchFieldException;"
+                | "Ljava/lang/IllegalAccessException;"
+                | "Ljava/lang/VirtualMachineError;"
+                | "Ljava/util/ServiceConfigurationError;"
+                | "Ljava/lang/InterruptedException;"
+                | "Ljava/net/UnknownHostException;"
+                | "Ljava/lang/OutOfMemoryError;"
+                | "Ljava/lang/StackOverflowError;"
+                | "Ljava/lang/InternalError;"
+                | "Landroid/util/AndroidException;"
+                | "Landroid/util/AndroidRuntimeException;"
+                | "Landroid/content/pm/PackageManager$NameNotFoundException;"
+                | "Landroid/content/res/Resources$NotFoundException;"
+                | "Landroid/database/SQLException;"
+                | "Landroid/database/sqlite/SQLiteException;"
+                | "Ljavax/net/ssl/SSLException;"
+                | "Ljavax/net/ssl/SSLPeerUnverifiedException;"
+                | "Ljavax/net/ssl/SSLHandshakeException;"
+                | "Ljava/security/GeneralSecurityException;"
+                | "Ljava/security/KeyStoreException;"
+                | "Ljava/security/NoSuchAlgorithmException;"
+                | "Ljava/security/KeyManagementException;"
+                | "Ljava/security/cert/CertificateException;"
+                | "Ljava/net/URISyntaxException;"
+                | "Ljava/net/MalformedURLException;"
+                | "Ljava/text/ParseException;"
+                | "Lorg/json/JSONException;",
                 "<init>",
                 "()V"
                 | "(Ljava/lang/String;)V"
@@ -9629,6 +25838,867 @@ impl<'a> Vm<'a> {
         Ok(None)
     }
 
+    fn drain_guest_collection(
+        &mut self,
+        src_val: &Value,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        depth: usize,
+    ) -> Result<Result<Vec<Value>, CallOutcome>, ProbeError> {
+        if src_val.is_null_ref() {
+            let exc =
+                self.alloc_exception("Ljava/lang/NullPointerException;", "collection null")?;
+            return Ok(Err(CallOutcome::Thrown(exc)));
+        }
+        if let Value::Obj(cid) = src_val {
+            if let Some(l) = self.lists.get(cid) {
+                return Ok(Ok(l.clone()));
+            }
+            if let Some(s) = self.sets.get(cid) {
+                return Ok(Ok(s.clone()));
+            }
+            if let Some(d) = self.deques.get(cid) {
+                return Ok(Ok(d.iter().cloned().collect()));
+            }
+            let cls = self
+                .heap
+                .get(*cid)
+                .map_or_else(String::new, |o| o.class.clone());
+            // Fast index loop for guest List subclasses that do not override iterator().
+            if (self.is_assignable_to(&cls, "Ljava/util/List;")
+                || self.is_assignable_to(&cls, "Ljava/util/AbstractList;"))
+                && self
+                    .resolve_virtual(&cls, "iterator", "()Ljava/util/Iterator;")?
+                    .is_none()
+            {
+                let sz_sig = MethodSig {
+                    class: "Ljava/util/List;".into(),
+                    name: "size".into(),
+                    proto: "()I".into(),
+                };
+                let sz = match self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    0x72,
+                    &sz_sig,
+                    std::slice::from_ref(src_val),
+                    depth + 1,
+                )? {
+                    CallOutcome::Returned(Some(v)) => v.as_i32().max(0) as usize,
+                    CallOutcome::Returned(None) => 0,
+                    other => return Ok(Err(other)),
+                };
+                let limit = sz.min(MAX_COLLECTION_ITEMS);
+                let get_sig = MethodSig {
+                    class: "Ljava/util/List;".into(),
+                    name: "get".into(),
+                    proto: "(I)Ljava/lang/Object;".into(),
+                };
+                let mut items = Vec::with_capacity(limit);
+                for idx in 0..limit {
+                    match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &get_sig,
+                        &[src_val.clone(), Value::Int(idx as i32)],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => items.push(v),
+                        CallOutcome::Returned(None) => items.push(Value::Null),
+                        other => return Ok(Err(other)),
+                    }
+                }
+                return Ok(Ok(items));
+            }
+        }
+        let iter_sig = MethodSig {
+            class: "Ljava/util/Iterable;".into(),
+            name: "iterator".into(),
+            proto: "()Ljava/util/Iterator;".into(),
+        };
+        let iter_val = match self.invoke(
+            caller_class,
+            caller_method,
+            caller_pc,
+            0x72,
+            &iter_sig,
+            std::slice::from_ref(src_val),
+            depth + 1,
+        )? {
+            CallOutcome::Returned(Some(v)) => v,
+            CallOutcome::Returned(None) => Value::Null,
+            other => return Ok(Err(other)),
+        };
+        let mut items = Vec::new();
+        if !iter_val.is_null_ref() {
+            let hn_sig = MethodSig {
+                class: "Ljava/util/Iterator;".into(),
+                name: "hasNext".into(),
+                proto: "()Z".into(),
+            };
+            let nx_sig = MethodSig {
+                class: "Ljava/util/Iterator;".into(),
+                name: "next".into(),
+                proto: "()Ljava/lang/Object;".into(),
+            };
+            for _ in 0..MAX_COLLECTION_ITEMS {
+                let has = match self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    0x72,
+                    &hn_sig,
+                    std::slice::from_ref(&iter_val),
+                    depth + 1,
+                )? {
+                    CallOutcome::Returned(Some(v)) => v.as_i32() != 0,
+                    CallOutcome::Returned(None) => false,
+                    other => return Ok(Err(other)),
+                };
+                if !has {
+                    break;
+                }
+                match self.invoke(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    0x72,
+                    &nx_sig,
+                    std::slice::from_ref(&iter_val),
+                    depth + 1,
+                )? {
+                    CallOutcome::Returned(Some(v)) => items.push(v),
+                    CallOutcome::Returned(None) => items.push(Value::Null),
+                    other => return Ok(Err(other)),
+                }
+            }
+        }
+        Ok(Ok(items))
+    }
+
+    #[inline(never)]
+    fn try_abstract_collection_fallback(
+        &mut self,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        sig: &MethodSig,
+        args: &[Value],
+        depth: usize,
+    ) -> Result<Option<CallOutcome>, ProbeError> {
+        let Some(Value::Obj(rid)) = args.first() else {
+            return Ok(None);
+        };
+        let rid = *rid;
+        if self.lists.contains_key(&rid)
+            || self.sets.contains_key(&rid)
+            || self.deques.contains_key(&rid)
+            || self.maps.contains_key(&rid)
+        {
+            return Ok(None);
+        }
+        let Some(recv_cls) = self.heap.get(rid).map(|o| o.class.clone()) else {
+            return Ok(None);
+        };
+        let recv = Value::Obj(rid);
+        let is_list = self.is_assignable_to(&recv_cls, "Ljava/util/AbstractList;")
+            || self.is_assignable_to(&recv_cls, "Ljava/util/List;");
+        let is_coll = is_list
+            || self.is_assignable_to(&recv_cls, "Ljava/util/AbstractCollection;")
+            || self.is_assignable_to(&recv_cls, "Ljava/util/Collection;")
+            || self.is_assignable_to(&recv_cls, "Ljava/lang/Iterable;");
+        let is_map = self.is_assignable_to(&recv_cls, "Ljava/util/AbstractMap;")
+            || self.is_assignable_to(&recv_cls, "Ljava/util/Map;");
+
+        if is_list {
+            match (sig.name.as_str(), sig.proto.as_str()) {
+                ("iterator", "()Ljava/util/Iterator;")
+                | ("listIterator", "()Ljava/util/ListIterator;")
+                | ("listIterator", "(I)Ljava/util/ListIterator;") => {
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let start = if sig.proto == "(I)Ljava/util/ListIterator;" {
+                        let s = args.get(1).map_or(0, Value::as_i32);
+                        if s < 0 || (s as usize) > items.len() {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/IndexOutOfBoundsException;",
+                                &format!("index={s} size={}", items.len()),
+                            )?;
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        s as usize
+                    } else {
+                        0
+                    };
+                    let snap_id = self.alloc("Ljava/util/ArrayList;")?;
+                    self.lists.insert(snap_id, items);
+                    let cls_desc = if sig.name == "listIterator" {
+                        "Ljava/util/ListIterator;"
+                    } else {
+                        "Ljava/util/Iterator;"
+                    };
+                    let iid = self.alloc(cls_desc)?;
+                    self.iterators.insert(
+                        iid,
+                        IterState {
+                            kind: IterKind::List(snap_id),
+                            next_idx: start,
+                            last_returned: None,
+                        },
+                    );
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(iid)))));
+                }
+                ("indexOf" | "lastIndexOf", "(Ljava/lang/Object;)I") => {
+                    let target = args.get(1).unwrap_or(&Value::Null);
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let pos = if sig.name == "indexOf" {
+                        items.iter().position(|x| self.values_equal(x, target, 0))
+                    } else {
+                        items.iter().rposition(|x| self.values_equal(x, target, 0))
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(
+                        pos.map_or(-1, |i| i as i32),
+                    )))));
+                }
+                ("subList", "(II)Ljava/util/List;") => {
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let from = args.get(1).map_or(0, Value::as_i32);
+                    let to = args.get(2).map_or(0, Value::as_i32);
+                    if from < 0 || to < from || (to as usize) > items.len() {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            &format!("from={from} to={to} size={}", items.len()),
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let lid = self.alloc("Ljava/util/ArrayList;")?;
+                    self.lists
+                        .insert(lid, items[from as usize..to as usize].to_vec());
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
+                }
+                ("add", "(Ljava/lang/Object;)Z") => {
+                    let elem = args.get(1).cloned().unwrap_or(Value::Null);
+                    let sz_sig = MethodSig {
+                        class: "Ljava/util/List;".into(),
+                        name: "size".into(),
+                        proto: "()I".into(),
+                    };
+                    let sz = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &sz_sig,
+                        std::slice::from_ref(&recv),
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v.as_i32(),
+                        CallOutcome::Returned(None) => 0,
+                        other => return Ok(Some(other)),
+                    };
+                    let add_idx_sig = MethodSig {
+                        class: "Ljava/util/List;".into(),
+                        name: "add".into(),
+                        proto: "(ILjava/lang/Object;)V".into(),
+                    };
+                    match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &add_idx_sig,
+                        &[recv, Value::Int(sz), elem],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(_) => {
+                            return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                        }
+                        other => return Ok(Some(other)),
+                    }
+                }
+                ("addAll", "(ILjava/util/Collection;)Z") => {
+                    let idx = args.get(1).map_or(0, Value::as_i32);
+                    let src = args.get(2).cloned().unwrap_or(Value::Null);
+                    let items = match self.drain_guest_collection(
+                        &src,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let add_idx_sig = MethodSig {
+                        class: "Ljava/util/List;".into(),
+                        name: "add".into(),
+                        proto: "(ILjava/lang/Object;)V".into(),
+                    };
+                    let changed = !items.is_empty();
+                    for (off, item) in items.into_iter().enumerate() {
+                        match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &add_idx_sig,
+                            &[recv.clone(), Value::Int(idx + off as i32), item],
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        changed,
+                    ))))));
+                }
+                ("clear", "()V") => {
+                    let sz_sig = MethodSig {
+                        class: "Ljava/util/List;".into(),
+                        name: "size".into(),
+                        proto: "()I".into(),
+                    };
+                    let sz = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &sz_sig,
+                        std::slice::from_ref(&recv),
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v.as_i32().max(0) as usize,
+                        CallOutcome::Returned(None) => 0,
+                        other => return Ok(Some(other)),
+                    };
+                    let rem_sig = MethodSig {
+                        class: "Ljava/util/List;".into(),
+                        name: "remove".into(),
+                        proto: "(I)Ljava/lang/Object;".into(),
+                    };
+                    for i in (0..sz.min(MAX_COLLECTION_ITEMS)).rev() {
+                        match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &rem_sig,
+                            &[recv.clone(), Value::Int(i as i32)],
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                _ => {}
+            }
+        }
+
+        if is_coll {
+            match (sig.name.as_str(), sig.proto.as_str()) {
+                ("isEmpty", "()Z") => {
+                    let sz_sig = MethodSig {
+                        class: "Ljava/util/Collection;".into(),
+                        name: "size".into(),
+                        proto: "()I".into(),
+                    };
+                    let sz = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &sz_sig,
+                        std::slice::from_ref(&recv),
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v.as_i32(),
+                        CallOutcome::Returned(None) => 0,
+                        other => return Ok(Some(other)),
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        sz == 0,
+                    ))))));
+                }
+                ("toArray", "()[Ljava/lang/Object;") => {
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let aid = self.alloc_array("[Ljava/lang/Object;", items.len())?;
+                    self.arrays[aid].items = items;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                }
+                ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;") => {
+                    let Some(&Value::Arr(dst_id)) = args.get(1) else {
+                        let exc = self.alloc_exception(
+                            "Ljava/lang/NullPointerException;",
+                            "Collection.toArray(null)",
+                        )?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let dst_desc = self.arrays[dst_id].desc.clone();
+                    if self.arrays[dst_id].items.len() >= items.len() {
+                        for (i, v) in items.iter().cloned().enumerate() {
+                            self.arrays[dst_id].items[i] = v;
+                        }
+                        if self.arrays[dst_id].items.len() > items.len() {
+                            self.arrays[dst_id].items[items.len()] = Value::Null;
+                        }
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Arr(dst_id)))));
+                    }
+                    let aid = self.alloc_array(&dst_desc, items.len())?;
+                    self.arrays[aid].items = items;
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+                }
+                ("contains", "(Ljava/lang/Object;)Z") => {
+                    let target = args.get(1).unwrap_or(&Value::Null);
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let found = items.iter().any(|x| self.values_equal(x, target, 0));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        found,
+                    ))))));
+                }
+                ("containsAll", "(Ljava/util/Collection;)Z") => {
+                    let other_val = args.get(1).cloned().unwrap_or(Value::Null);
+                    let my_items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let their_items = match self.drain_guest_collection(
+                        &other_val,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let ok = their_items
+                        .iter()
+                        .all(|t| my_items.iter().any(|m| self.values_equal(m, t, 0)));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
+                }
+                ("addAll" | "removeAll" | "retainAll", "(Ljava/util/Collection;)Z") => {
+                    let other_val = args.get(1).cloned().unwrap_or(Value::Null);
+                    let src_items = match self.drain_guest_collection(
+                        &other_val,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let mut modified = false;
+                    if sig.name == "addAll" {
+                        let add_sig = MethodSig {
+                            class: "Ljava/util/Collection;".into(),
+                            name: "add".into(),
+                            proto: "(Ljava/lang/Object;)Z".into(),
+                        };
+                        for item in src_items {
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x72,
+                                &add_sig,
+                                &[recv.clone(), item],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(Some(v)) => {
+                                    if v.as_i32() != 0 {
+                                        modified = true;
+                                    }
+                                }
+                                CallOutcome::Returned(None) => {}
+                                other => return Ok(Some(other)),
+                            }
+                        }
+                    } else if sig.name == "removeAll" {
+                        let rem_sig = MethodSig {
+                            class: "Ljava/util/Collection;".into(),
+                            name: "remove".into(),
+                            proto: "(Ljava/lang/Object;)Z".into(),
+                        };
+                        for item in src_items {
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x72,
+                                &rem_sig,
+                                &[recv.clone(), item],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(Some(v)) => {
+                                    if v.as_i32() != 0 {
+                                        modified = true;
+                                    }
+                                }
+                                CallOutcome::Returned(None) => {}
+                                other => return Ok(Some(other)),
+                            }
+                        }
+                    } else {
+                        let my_items = match self.drain_guest_collection(
+                            &recv,
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            depth,
+                        )? {
+                            Ok(v) => v,
+                            Err(other) => return Ok(Some(other)),
+                        };
+                        let rem_sig = MethodSig {
+                            class: "Ljava/util/Collection;".into(),
+                            name: "remove".into(),
+                            proto: "(Ljava/lang/Object;)Z".into(),
+                        };
+                        for item in my_items {
+                            if !src_items.iter().any(|s| self.values_equal(s, &item, 0)) {
+                                match self.invoke(
+                                    caller_class,
+                                    caller_method,
+                                    caller_pc,
+                                    0x72,
+                                    &rem_sig,
+                                    &[recv.clone(), item],
+                                    depth + 1,
+                                )? {
+                                    CallOutcome::Returned(Some(v)) => {
+                                        if v.as_i32() != 0 {
+                                            modified = true;
+                                        }
+                                    }
+                                    CallOutcome::Returned(None) => {}
+                                    other => return Ok(Some(other)),
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        modified,
+                    ))))));
+                }
+                ("clear", "()V") => {
+                    let my_items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let rem_sig = MethodSig {
+                        class: "Ljava/util/Collection;".into(),
+                        name: "remove".into(),
+                        proto: "(Ljava/lang/Object;)Z".into(),
+                    };
+                    for item in my_items {
+                        match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &rem_sig,
+                            &[recv.clone(), item],
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                ("toString", "()Ljava/lang/String;") => {
+                    let items = match self.drain_guest_collection(
+                        &recv,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let parts: Vec<String> = items
+                        .iter()
+                        .map(|v| self.format_collection_value(v, 1))
+                        .collect();
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Str(format!(
+                        "[{}]",
+                        parts.join(", ")
+                    ))))));
+                }
+                _ => {}
+            }
+        }
+
+        if is_map {
+            match (sig.name.as_str(), sig.proto.as_str()) {
+                ("isEmpty", "()Z") => {
+                    let sz_sig = MethodSig {
+                        class: "Ljava/util/Map;".into(),
+                        name: "size".into(),
+                        proto: "()I".into(),
+                    };
+                    let sz = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &sz_sig,
+                        std::slice::from_ref(&recv),
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v.as_i32(),
+                        CallOutcome::Returned(None) => 0,
+                        other => return Ok(Some(other)),
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
+                        sz == 0,
+                    ))))));
+                }
+                ("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
+                    let k = args.get(1).cloned().unwrap_or(Value::Null);
+                    let def = args.get(2).cloned().unwrap_or(Value::Null);
+                    let get_sig = MethodSig {
+                        class: "Ljava/util/Map;".into(),
+                        name: "get".into(),
+                        proto: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
+                    };
+                    let v = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &get_sig,
+                        &[recv.clone(), k.clone()],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(x)) => x,
+                        CallOutcome::Returned(None) => Value::Null,
+                        other => return Ok(Some(other)),
+                    };
+                    if !v.is_null_ref() {
+                        return Ok(Some(CallOutcome::Returned(Some(v))));
+                    }
+                    let ck_sig = MethodSig {
+                        class: "Ljava/util/Map;".into(),
+                        name: "containsKey".into(),
+                        proto: "(Ljava/lang/Object;)Z".into(),
+                    };
+                    let has = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &ck_sig,
+                        &[recv, k],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(x)) => x.as_i32() != 0,
+                        CallOutcome::Returned(None) => false,
+                        other => return Ok(Some(other)),
+                    };
+                    return Ok(Some(CallOutcome::Returned(Some(if has {
+                        Value::Null
+                    } else {
+                        def
+                    }))));
+                }
+                ("putAll", "(Ljava/util/Map;)V") => {
+                    let Some(src_map) = args.get(1).cloned() else {
+                        let exc = self
+                            .alloc_exception("Ljava/lang/NullPointerException;", "putAll(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    };
+                    if src_map.is_null_ref() {
+                        let exc = self
+                            .alloc_exception("Ljava/lang/NullPointerException;", "putAll(null)")?;
+                        return Ok(Some(CallOutcome::Thrown(exc)));
+                    }
+                    let put_sig = MethodSig {
+                        class: "Ljava/util/Map;".into(),
+                        name: "put".into(),
+                        proto: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".into(),
+                    };
+                    if let Value::Obj(mid) = src_map
+                        && let Some(entries) = self.maps.get(&mid).cloned()
+                    {
+                        for (k, v) in entries {
+                            match self.invoke(
+                                caller_class,
+                                caller_method,
+                                caller_pc,
+                                0x72,
+                                &put_sig,
+                                &[recv.clone(), k, v],
+                                depth + 1,
+                            )? {
+                                CallOutcome::Returned(_) => {}
+                                other => return Ok(Some(other)),
+                            }
+                        }
+                        return Ok(Some(CallOutcome::Returned(None)));
+                    }
+                    let es_sig = MethodSig {
+                        class: "Ljava/util/Map;".into(),
+                        name: "entrySet".into(),
+                        proto: "()Ljava/util/Set;".into(),
+                    };
+                    let es_val = match self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &es_sig,
+                        &[src_map],
+                        depth + 1,
+                    )? {
+                        CallOutcome::Returned(Some(v)) => v,
+                        CallOutcome::Returned(None) => Value::Null,
+                        other => return Ok(Some(other)),
+                    };
+                    let entries = match self.drain_guest_collection(
+                        &es_val,
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        depth,
+                    )? {
+                        Ok(v) => v,
+                        Err(other) => return Ok(Some(other)),
+                    };
+                    let gk_sig = MethodSig {
+                        class: "Ljava/util/Map$Entry;".into(),
+                        name: "getKey".into(),
+                        proto: "()Ljava/lang/Object;".into(),
+                    };
+                    let gv_sig = MethodSig {
+                        class: "Ljava/util/Map$Entry;".into(),
+                        name: "getValue".into(),
+                        proto: "()Ljava/lang/Object;".into(),
+                    };
+                    for entry in entries {
+                        let k = match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &gk_sig,
+                            std::slice::from_ref(&entry),
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(Some(v)) => v,
+                            CallOutcome::Returned(None) => Value::Null,
+                            other => return Ok(Some(other)),
+                        };
+                        let v = match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &gv_sig,
+                            &[entry],
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(Some(x)) => x,
+                            CallOutcome::Returned(None) => Value::Null,
+                            other => return Ok(Some(other)),
+                        };
+                        match self.invoke(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            0x72,
+                            &put_sig,
+                            &[recv.clone(), k, v],
+                            depth + 1,
+                        )? {
+                            CallOutcome::Returned(_) => {}
+                            other => return Ok(Some(other)),
+                        }
+                    }
+                    return Ok(Some(CallOutcome::Returned(None)));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(None)
+    }
+
     fn call_decimal_format_symbols(
         &mut self,
         caller_class: &str,
@@ -9643,7 +26713,9 @@ impl<'a> Vm<'a> {
                 if matches!(op, 0x71 | 0x77) && args.is_empty() {
                     let id = self.alloc(DECIMAL_SYMBOLS_CLASS)?;
                     self.decimal_symbols.insert(id, DecimalSymbols::ROOT);
-                    self.record_call("hook DecimalFormatSymbols.getInstance() [modeled ROOT]".into());
+                    self.record_call(
+                        "hook DecimalFormatSymbols.getInstance() [modeled ROOT]".into(),
+                    );
                     return Ok(CallOutcome::Returned(Some(Value::Obj(id))));
                 }
                 "invalid DecimalFormatSymbols factory invocation".to_owned()
@@ -9652,18 +26724,25 @@ impl<'a> Vm<'a> {
                 if !matches!(op, 0x6e | 0x74) || args.len() != 1 {
                     "invalid DecimalFormatSymbols getter invocation".to_owned()
                 } else if args[0].is_null_ref() {
-                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", &sig.name)?;
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", &sig.name)?;
                     return Ok(CallOutcome::Thrown(exc));
                 } else if let Value::Obj(id) = &args[0]
                     && let Some(symbols) = self.decimal_symbols.get(id).copied()
-                    && self.heap.get(*id).is_some_and(|o| o.class == DECIMAL_SYMBOLS_CLASS)
+                    && self
+                        .heap
+                        .get(*id)
+                        .is_some_and(|o| o.class == DECIMAL_SYMBOLS_CLASS)
                 {
                     let symbol = if sig.name == "getDecimalSeparator" {
                         symbols.decimal
                     } else {
                         symbols.grouping
                     };
-                    self.record_call(format!("hook DecimalFormatSymbols.{}() -> U+{symbol:04X}", sig.name));
+                    self.record_call(format!(
+                        "hook DecimalFormatSymbols.{}() -> U+{symbol:04X}",
+                        sig.name
+                    ));
                     return Ok(CallOutcome::Returned(Some(Value::Int(i32::from(symbol)))));
                 } else {
                     "invalid DecimalFormatSymbols receiver".to_owned()
@@ -9690,7 +26769,14 @@ impl<'a> Vm<'a> {
             return Ok(CallOutcome::Stopped);
         }
         if sig.class == DECIMAL_SYMBOLS_CLASS {
-            return self.call_decimal_format_symbols(caller_class, caller_method, caller_pc, op, sig, args);
+            return self.call_decimal_format_symbols(
+                caller_class,
+                caller_method,
+                caller_pc,
+                op,
+                sig,
+                args,
+            );
         }
         if let Some(outcome) =
             self.try_framework_hook(caller_class, caller_method, caller_pc, sig, args, depth)?
@@ -9701,7 +26787,6 @@ impl<'a> Vm<'a> {
         if let Some(Value::Arr(arr_id)) = args.first()
             && sig.name == "clone"
             && sig.proto == "()Ljava/lang/Object;"
-            && sig.class.starts_with('[')
         {
             if self.arrays.len() >= MAX_ARRAYS {
                 return err("probe array heap limit reached");
@@ -9720,14 +26805,18 @@ impl<'a> Vm<'a> {
             self.arrays.push(cloned);
             return Ok(CallOutcome::Returned(Some(Value::Arr(new_id))));
         }
-        // Check modeled ExecutorService / Executor instances.
+        // Check modeled ExecutorService / ThreadPoolExecutor / ScheduledExecutorService instances.
         if let Some(Value::Obj(id)) = args.first()
-            && self.executors.contains_key(id)
+            && (self.executors.contains_key(id)
+                || self.heap.get(*id).is_some_and(|o| {
+                    self.is_assignable_to(&o.class, "Ljava/util/concurrent/ThreadPoolExecutor;")
+                }))
         {
             let id = *id;
+            let is_shut = self.executors.get(&id).copied().unwrap_or(false);
             match (sig.name.as_str(), sig.proto.as_str()) {
                 ("execute", "(Ljava/lang/Runnable;)V") => {
-                    if self.executors[&id] {
+                    if is_shut {
                         let exc = self.alloc_exception(
                             "Ljava/util/concurrent/RejectedExecutionException;",
                             "executor shut down",
@@ -9753,7 +26842,7 @@ impl<'a> Vm<'a> {
                     | "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;"
                     | "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
                 ) => {
-                    if self.executors[&id] {
+                    if is_shut {
                         let exc = self.alloc_exception(
                             "Ljava/util/concurrent/RejectedExecutionException;",
                             "executor shut down",
@@ -9773,6 +26862,17 @@ impl<'a> Vm<'a> {
                     ));
                     return Ok(CallOutcome::Returned(Some(Value::Obj(fid))));
                 }
+                ("schedule" | "scheduleAtFixedRate" | "scheduleWithFixedDelay", _) => {
+                    if is_shut {
+                        let exc = self.alloc_exception(
+                            "Ljava/util/concurrent/RejectedExecutionException;",
+                            "executor shut down",
+                        )?;
+                        return Ok(CallOutcome::Thrown(exc));
+                    }
+                    let sfid = self.alloc("Ljava/util/concurrent/ScheduledFuture;")?;
+                    return Ok(CallOutcome::Returned(Some(Value::Obj(sfid))));
+                }
                 ("shutdown", "()V") => {
                     self.executors.insert(id, true);
                     return Ok(CallOutcome::Returned(None));
@@ -9783,19 +26883,47 @@ impl<'a> Vm<'a> {
                     self.lists.insert(lid, Vec::new());
                     return Ok(CallOutcome::Returned(Some(Value::Obj(lid))));
                 }
-                ("isShutdown" | "isTerminated", "()Z") => {
-                    let s = i32::from(self.executors[&id]);
+                ("isShutdown" | "isTerminated" | "isTerminating", "()Z") => {
+                    let s = i32::from(sig.name != "isTerminating" && is_shut);
                     return Ok(CallOutcome::Returned(Some(Value::Int(s))));
                 }
                 ("awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z") => {
-                    let s = i32::from(self.executors[&id]);
-                    return Ok(CallOutcome::Returned(Some(Value::Int(s))));
+                    return Ok(CallOutcome::Returned(Some(Value::Int(i32::from(is_shut)))));
                 }
-                ("allowCoreThreadTimeOut", "(Z)V") => {
+                (
+                    "allowCoreThreadTimeOut"
+                    | "setCorePoolSize"
+                    | "setMaximumPoolSize"
+                    | "setKeepAliveTime"
+                    | "setRejectedExecutionHandler"
+                    | "setThreadFactory"
+                    | "purge",
+                    _,
+                ) => {
                     return Ok(CallOutcome::Returned(None));
                 }
-                ("prestartAllCoreThreads", "()I") => {
+                ("allowsCoreThreadTimeOut" | "prestartCoreThread" | "remove", _) => {
                     return Ok(CallOutcome::Returned(Some(Value::Int(0))));
+                }
+                (
+                    "prestartAllCoreThreads"
+                    | "getPoolSize"
+                    | "getActiveCount"
+                    | "getCorePoolSize"
+                    | "getMaximumPoolSize",
+                    "()I",
+                ) => {
+                    let v = i32::from(matches!(
+                        sig.name.as_str(),
+                        "getCorePoolSize" | "getMaximumPoolSize"
+                    ));
+                    return Ok(CallOutcome::Returned(Some(Value::Int(v))));
+                }
+                ("getQueue", "()Ljava/util/concurrent/BlockingQueue;") => {
+                    let qid = self.alloc("Ljava/util/concurrent/LinkedBlockingQueue;")?;
+                    self.deques.insert(qid, VecDeque::new());
+                    self.blocking_queue_caps.insert(qid, MAX_COLLECTION_ITEMS);
+                    return Ok(CallOutcome::Returned(Some(Value::Obj(qid))));
                 }
                 _ => {}
             }
@@ -9814,7 +26942,8 @@ impl<'a> Vm<'a> {
             let tid = self.alloc(&cls)?;
             let name = format!("pool-1-thread-{tid}");
             if let Some(obj) = self.heap.get_mut(tid) {
-                obj.fields.insert((cls.clone(), "name".into()), Value::Str(name.clone()));
+                obj.fields
+                    .insert((cls.clone(), "name".into()), Value::Str(name.clone()));
                 obj.fields.insert((cls.clone(), "target".into()), target);
                 obj.fields.insert((cls, "daemon".into()), Value::Int(0));
             }
@@ -9839,6 +26968,103 @@ impl<'a> Vm<'a> {
         let is_static = matches!(op, 0x71 | 0x77);
         let is_super = matches!(op, 0x6f | 0x75);
         let is_direct = matches!(op, 0x70 | 0x76);
+        if !is_static && args.first().is_none_or(Value::is_null_ref) {
+            let exc = self.alloc_exception(
+                "Ljava/lang/NullPointerException;",
+                &format!(
+                    "Attempt to invoke method {}.{} on a null object reference",
+                    sig.class, sig.name
+                ),
+            )?;
+            return Ok(CallOutcome::Thrown(exc));
+        }
+        if !is_static
+            && !is_direct
+            && let Some(Value::Obj(pid)) = args.first()
+            && let Some((hid, _)) = self.proxy_handlers.get(pid).cloned()
+        {
+            match (sig.name.as_str(), sig.proto.as_str()) {
+                ("hashCode", "()I") => {
+                    return Ok(CallOutcome::Returned(Some(Value::Int(*pid as i32))));
+                }
+                ("equals", "(Ljava/lang/Object;)Z") => {
+                    let eq = matches!(args.get(1), Some(Value::Obj(other)) if other == pid);
+                    return Ok(CallOutcome::Returned(Some(Value::Int(i32::from(eq)))));
+                }
+                ("toString", "()Ljava/lang/String;") => {
+                    return Ok(CallOutcome::Returned(Some(Value::Str(format!(
+                        "$Proxy#{pid}"
+                    )))));
+                }
+                ("getClass", "()Ljava/lang/Class;") => {
+                    return self.handle_get_class(caller_class, caller_method, caller_pc, args);
+                }
+                _ => {
+                    let mid = self.alloc("Ljava/lang/reflect/Method;")?;
+                    if let Some(mobj) = self.heap.get_mut(mid) {
+                        let mc = "Ljava/lang/reflect/Method;".to_owned();
+                        mobj.fields
+                            .insert((mc.clone(), "cls".into()), Value::Str(sig.class.clone()));
+                        mobj.fields
+                            .insert((mc.clone(), "name".into()), Value::Str(sig.name.clone()));
+                        mobj.fields
+                            .insert((mc, "proto".into()), Value::Str(sig.proto.clone()));
+                    }
+                    let arg_arr =
+                        self.alloc_array("[Ljava/lang/Object;", args.len().saturating_sub(1))?;
+                    self.arrays[arg_arr].items = args[1..].to_vec();
+                    let ih_sig = MethodSig {
+                        class: "Ljava/lang/reflect/InvocationHandler;".into(),
+                        name: "invoke".into(),
+                        proto: "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;".into(),
+                    };
+                    let res = self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &ih_sig,
+                        &[
+                            Value::Obj(hid),
+                            Value::Obj(*pid),
+                            Value::Obj(mid),
+                            Value::Arr(arg_arr),
+                        ],
+                        depth + 1,
+                    )?;
+                    return Ok(match res {
+                        CallOutcome::Returned(Some(v)) => {
+                            let ret = sig.proto.rsplit_once(')').map_or("V", |(_, r)| r);
+                            if ret == "V" {
+                                CallOutcome::Returned(None)
+                            } else if matches!(ret, "J" | "D") {
+                                let mut unboxed = Vec::new();
+                                self.unbox_reflection_args(
+                                    &format!("({ret})V"),
+                                    &[v],
+                                    &mut unboxed,
+                                );
+                                let w = arg_wide(&unboxed, 0);
+                                CallOutcome::Returned(Some(Value::Wide(w)))
+                            } else if matches!(ret, "Z" | "B" | "C" | "S" | "I" | "F") {
+                                let mut unboxed = Vec::new();
+                                self.unbox_reflection_args(
+                                    &format!("({ret})V"),
+                                    &[v],
+                                    &mut unboxed,
+                                );
+                                CallOutcome::Returned(Some(
+                                    unboxed.into_iter().next().unwrap_or(Value::Int(0)),
+                                ))
+                            } else {
+                                CallOutcome::Returned(Some(v))
+                            }
+                        }
+                        other => other,
+                    });
+                }
+            }
+        }
         let search_class = if is_super {
             match self.superclass_of(caller_class) {
                 Some(sup) => sup.to_owned(),
@@ -9873,6 +27099,18 @@ impl<'a> Vm<'a> {
             }
         }
         let Some((owner, target_class, access, code_opt)) = resolved else {
+            if !is_static
+                && let Some(outcome) = self.try_abstract_collection_fallback(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    sig,
+                    args,
+                    depth,
+                )?
+            {
+                return Ok(outcome);
+            }
             // Inherited framework calls emitted against a guest subclass descriptor.
             match (sig.name.as_str(), sig.proto.as_str(), args.first()) {
                 ("name" | "toString", "()Ljava/lang/String;", Some(Value::Obj(id)))
@@ -10110,7 +27348,8 @@ impl<'a> Vm<'a> {
                         );
                         return Ok(CallOutcome::Stopped);
                     };
-                    match arsc_label::resolve_string(table, id) {
+                    let _ = table;
+                    match self.resolve_arsc_string(id).unwrap() {
                         Ok(text) => {
                             self.record_call(format!("hook getString({id:#010x}) -> {text:?}"));
                             return Ok(CallOutcome::Returned(Some(Value::Str(text))));
@@ -10144,6 +27383,7 @@ impl<'a> Vm<'a> {
                         caller_method,
                         caller_pc,
                         args,
+                        depth,
                     );
                 }
                 ("findViewById", "(I)Landroid/view/View;", Some(Value::Obj(id)))
@@ -10181,7 +27421,60 @@ impl<'a> Vm<'a> {
                     self.record_call("ui setOnClickListener".into());
                     return Ok(CallOutcome::Returned(None));
                 }
+                ("clone", "()Ljava/lang/Object;", Some(&Value::Obj(src_id))) => {
+                    if self.heap.len() >= MAX_HEAP {
+                        return err("probe object heap limit reached");
+                    }
+                    let Some(cloned_obj) = self.heap.get(src_id).cloned() else {
+                        let exc =
+                            self.alloc_exception("Ljava/lang/NullPointerException;", "clone null")?;
+                        return Ok(CallOutcome::Thrown(exc));
+                    };
+                    let new_id = self.heap.len();
+                    self.heap.push(cloned_obj);
+                    if let Some(l) = self.lists.get(&src_id).cloned() {
+                        self.lists.insert(new_id, l);
+                    }
+                    if let Some(s) = self.sets.get(&src_id).cloned() {
+                        self.sets.insert(new_id, s);
+                    }
+                    if let Some(m) = self.maps.get(&src_id).cloned() {
+                        self.maps.insert(new_id, m);
+                    }
+                    if let Some(d) = self.deques.get(&src_id).cloned() {
+                        self.deques.insert(new_id, d);
+                    }
+                    return Ok(CallOutcome::Returned(Some(Value::Obj(new_id))));
+                }
                 _ => {}
+            }
+            if !is_static && (!is_direct || sig.name != "<init>") {
+                let mut cur = search_class;
+                for _ in 0..32 {
+                    let next = self
+                        .superclass_of(&cur)
+                        .or_else(|| Self::framework_superclass(&cur))
+                        .map(str::to_owned);
+                    let Some(sup) = next else { break };
+                    if !self.class_owner.contains_key(&sup) {
+                        let fw_sig = MethodSig {
+                            class: sup.clone(),
+                            name: sig.name.clone(),
+                            proto: sig.proto.clone(),
+                        };
+                        if let Some(outcome) = self.try_framework_hook(
+                            caller_class,
+                            caller_method,
+                            caller_pc,
+                            &fw_sig,
+                            args,
+                            depth,
+                        )? {
+                            return Ok(outcome);
+                        }
+                    }
+                    cur = sup;
+                }
             }
             self.stop_at(
                 caller_class,
@@ -10194,8 +27487,16 @@ impl<'a> Vm<'a> {
         if access & ACC_NATIVE != 0 {
             #[cfg(test)]
             if let Some(result) = owned_garden_jlong::try_call(
-                self, caller_class, caller_method, caller_pc, op, &target_class,
-                access, code_opt.is_none(), sig, args,
+                self,
+                caller_class,
+                caller_method,
+                caller_pc,
+                op,
+                &target_class,
+                access,
+                code_opt.is_none(),
+                sig,
+                args,
             )? {
                 return Ok(result);
             }
@@ -10357,6 +27658,9 @@ impl<'a> Vm<'a> {
             u16_at(img, base + idx * 2)
         };
         while pc < len {
+            if self.yield_coop_worker {
+                return Ok(CallOutcome::Returned(None));
+            }
             if self.steps >= self.fuel {
                 self.stop_at(class, &label, pc, "instruction budget exhausted");
                 return Ok(CallOutcome::Stopped);
@@ -11300,15 +28604,28 @@ impl<'a> Vm<'a> {
                     let Some(obj_val) = self.read_reg(&regs, obj_reg, class, &label, pc) else {
                         return Ok(CallOutcome::Stopped);
                     };
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
                     let wide = match &obj_val {
                         Value::Obj(id) => self
                             .heap
                             .get(*id)
-                            .and_then(|o| o.fields.get(&(sig.class, sig.name)))
+                            .and_then(|o| o.fields.get(&(fowner, sig.name)))
                             .map_or(0u64, |v| match v {
                                 Value::Wide(w) => *w,
                                 _ => v.as_i32() as u32 as u64,
                             }),
+                        Value::Null => {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "iget-wide on null",
+                            )?;
+                            if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
+                                self.pending_exception = Some(exc);
+                                pc = hp;
+                                continue;
+                            }
+                            return Ok(CallOutcome::Thrown(exc));
+                        }
                         _ => {
                             self.stop_at(class, &label, pc, "iget-wide on non-object");
                             return Ok(CallOutcome::Stopped);
@@ -11327,13 +28644,32 @@ impl<'a> Vm<'a> {
                     let Some(obj_val) = self.read_reg(&regs, obj_reg, class, &label, pc) else {
                         return Ok(CallOutcome::Stopped);
                     };
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
                     let val = match &obj_val {
                         Value::Obj(id) => self
                             .heap
                             .get(*id)
-                            .and_then(|o| o.fields.get(&(sig.class, sig.name)))
+                            .and_then(|o| o.fields.get(&(fowner, sig.name)))
                             .cloned()
-                            .unwrap_or(Value::Null),
+                            .unwrap_or_else(|| {
+                                if op == 0x54 {
+                                    Value::Null
+                                } else {
+                                    Value::Int(0)
+                                }
+                            }),
+                        Value::Null => {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "iget on null",
+                            )?;
+                            if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
+                                self.pending_exception = Some(exc);
+                                pc = hp;
+                                continue;
+                            }
+                            return Ok(CallOutcome::Thrown(exc));
+                        }
                         _ => {
                             self.stop_at(class, &label, pc, "iget on non-object");
                             return Ok(CallOutcome::Stopped);
@@ -11356,11 +28692,24 @@ impl<'a> Vm<'a> {
                     ) else {
                         return Ok(CallOutcome::Stopped);
                     };
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
                     match &obj_val {
                         Value::Obj(id) => {
                             if let Some(obj) = self.heap.get_mut(*id) {
-                                obj.fields.insert((sig.class, sig.name), Value::Wide(w));
+                                obj.fields.insert((fowner, sig.name), Value::Wide(w));
                             }
+                        }
+                        Value::Null => {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "iput-wide on null",
+                            )?;
+                            if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
+                                self.pending_exception = Some(exc);
+                                pc = hp;
+                                continue;
+                            }
+                            return Ok(CallOutcome::Thrown(exc));
                         }
                         _ => {
                             self.stop_at(class, &label, pc, "iput-wide on non-object");
@@ -11380,11 +28729,24 @@ impl<'a> Vm<'a> {
                     ) else {
                         return Ok(CallOutcome::Stopped);
                     };
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
                     match &obj_val {
                         Value::Obj(id) => {
                             if let Some(obj) = self.heap.get_mut(*id) {
-                                obj.fields.insert((sig.class, sig.name), val);
+                                obj.fields.insert((fowner, sig.name), val);
                             }
+                        }
+                        Value::Null => {
+                            let exc = self.alloc_exception(
+                                "Ljava/lang/NullPointerException;",
+                                "iput on null",
+                            )?;
+                            if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
+                                self.pending_exception = Some(exc);
+                                pc = hp;
+                                continue;
+                            }
+                            return Ok(CallOutcome::Thrown(exc));
                         }
                         _ => {
                             self.stop_at(class, &label, pc, "iput on non-object");
@@ -11398,7 +28760,8 @@ impl<'a> Vm<'a> {
                     let dst = ((w0 >> 8) & 0xff) as usize;
                     let fid = read_u16(pc + 1)? as usize;
                     let sig = self.images[owner].field_sig(fid)?;
-                    match self.ensure_clinit(&sig.class, class, &label, pc, depth)? {
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
+                    match self.ensure_clinit(&fowner, class, &label, pc, depth)? {
                         CallOutcome::Returned(_) => {}
                         CallOutcome::Thrown(exc) => {
                             if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
@@ -11412,7 +28775,7 @@ impl<'a> Vm<'a> {
                     }
                     let wide = self
                         .statics
-                        .get(&(sig.class, sig.name))
+                        .get(&(fowner, sig.name))
                         .map_or(0u64, |v| match v {
                             Value::Wide(w) => *w,
                             _ => v.as_i32() as u32 as u64,
@@ -11426,7 +28789,8 @@ impl<'a> Vm<'a> {
                     let dst = ((w0 >> 8) & 0xff) as usize;
                     let fid = read_u16(pc + 1)? as usize;
                     let sig = self.images[owner].field_sig(fid)?;
-                    match self.ensure_clinit(&sig.class, class, &label, pc, depth)? {
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
+                    match self.ensure_clinit(&fowner, class, &label, pc, depth)? {
                         CallOutcome::Returned(_) => {}
                         CallOutcome::Thrown(exc) => {
                             if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
@@ -11443,11 +28807,139 @@ impl<'a> Vm<'a> {
                     } else {
                         Value::Int(0)
                     };
-                    let val = self
+                    let mut val = self
                         .statics
-                        .get(&(sig.class, sig.name))
+                        .get(&(fowner.clone(), sig.name.clone()))
                         .cloned()
                         .unwrap_or(default);
+                    if val.is_null_ref() && !self.class_owner.contains_key(&fowner) {
+                        val = match (fowner.as_str(), sig.name.as_str()) {
+                            ("Ljava/util/Locale;", name) => {
+                                let (lang, country) = match name {
+                                    "US" => ("en", "US"),
+                                    "UK" => ("en", "GB"),
+                                    "CANADA" => ("en", "CA"),
+                                    "ENGLISH" => ("en", ""),
+                                    "KOREAN" => ("ko", ""),
+                                    _ => ("", ""),
+                                };
+                                let lid = self.alloc("Ljava/util/Locale;")?;
+                                if let Some(obj) = self.heap.get_mut(lid) {
+                                    let c = "Ljava/util/Locale;".to_owned();
+                                    obj.fields.insert(
+                                        (c.clone(), "language".into()),
+                                        Value::Str(lang.into()),
+                                    );
+                                    obj.fields.insert(
+                                        (c.clone(), "country".into()),
+                                        Value::Str(country.into()),
+                                    );
+                                    obj.fields
+                                        .insert((c, "variant".into()), Value::Str(String::new()));
+                                }
+                                Value::Obj(lid)
+                            }
+                            ("Ljava/util/Collections;", "EMPTY_LIST") => {
+                                let id = self.alloc("Ljava/util/ArrayList;")?;
+                                self.lists.insert(id, Vec::new());
+                                Value::Obj(id)
+                            }
+                            ("Ljava/util/Collections;", "EMPTY_SET") => {
+                                let id = self.alloc("Ljava/util/HashSet;")?;
+                                self.sets.insert(id, Vec::new());
+                                Value::Obj(id)
+                            }
+                            ("Ljava/util/Collections;", "EMPTY_MAP") => {
+                                let id = self.alloc("Ljava/util/HashMap;")?;
+                                self.maps.insert(id, Vec::new());
+                                Value::Obj(id)
+                            }
+                            ("Landroid/os/Bundle;", "EMPTY") => {
+                                let id = self.alloc("Landroid/os/Bundle;")?;
+                                self.maps.insert(id, Vec::new());
+                                Value::Obj(id)
+                            }
+                            ("Ljava/io/File;", "separator") => Value::Str("/".into()),
+                            ("Ljava/io/File;", "pathSeparator") => Value::Str(":".into()),
+                            ("Ljava/lang/Boolean;", "TYPE") => Value::Class("Z".into()),
+                            ("Ljava/lang/Byte;", "TYPE") => Value::Class("B".into()),
+                            ("Ljava/lang/Character;", "TYPE") => Value::Class("C".into()),
+                            ("Ljava/lang/Short;", "TYPE") => Value::Class("S".into()),
+                            ("Ljava/lang/Integer;", "TYPE") => Value::Class("I".into()),
+                            ("Ljava/lang/Long;", "TYPE") => Value::Class("J".into()),
+                            ("Ljava/lang/Float;", "TYPE") => Value::Class("F".into()),
+                            ("Ljava/lang/Double;", "TYPE") => Value::Class("D".into()),
+                            ("Ljava/lang/Void;", "TYPE") => Value::Class("V".into()),
+                            ("Ljava/nio/charset/StandardCharsets;", name) => {
+                                let cid = self.alloc("Ljava/nio/charset/Charset;")?;
+                                if let Some(obj) = self.heap.get_mut(cid) {
+                                    obj.fields.insert(
+                                        ("Ljava/nio/charset/Charset;".into(), "name".into()),
+                                        Value::Str(name.replace('_', "-")),
+                                    );
+                                }
+                                Value::Obj(cid)
+                            }
+                            ("Landroid/os/Environment;", name)
+                                if name.starts_with("DIRECTORY_") =>
+                            {
+                                Value::Str(
+                                    name.trim_start_matches("DIRECTORY_").to_ascii_lowercase(),
+                                )
+                            }
+                            ("Landroid/util/StateSet;", "WILD_CARD" | "NOTHING") => {
+                                let aid = self.alloc_array("[I", 0)?;
+                                Value::Arr(aid)
+                            }
+                            ("Ljava/lang/System;", "out" | "err") => {
+                                let pid = self.alloc("Ljava/io/PrintStream;")?;
+                                Value::Obj(pid)
+                            }
+                            (_, _) if sig.ty == "Landroid/net/Uri;" => {
+                                let uid = self.alloc("Landroid/net/Uri;")?;
+                                if let Some(obj) = self.heap.get_mut(uid) {
+                                    obj.fields.insert(
+                                        ("Landroid/net/Uri;".into(), "uri".into()),
+                                        Value::Str(format!("content://sandbox/{}", sig.name)),
+                                    );
+                                }
+                                Value::Obj(uid)
+                            }
+                            (_, name)
+                                if sig.ty.starts_with('L')
+                                    && !name.is_empty()
+                                    && name.chars().all(|c| {
+                                        c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'
+                                    }) =>
+                            {
+                                let sid = self.alloc(&sig.ty)?;
+                                if let Some(obj) = self.heap.get_mut(sid) {
+                                    if sig.ty == fowner {
+                                        obj.fields.insert(
+                                            ("Ljava/lang/Enum;".into(), "name".into()),
+                                            Value::Str(name.into()),
+                                        );
+                                    }
+                                    if sig.ty == "Ljava/math/BigInteger;" {
+                                        let n = match name {
+                                            "ONE" => 1u64,
+                                            "TEN" => 10u64,
+                                            _ => 0u64,
+                                        };
+                                        obj.fields.insert(
+                                            ("Ljava/math/BigInteger;".into(), "value".into()),
+                                            Value::Wide(n),
+                                        );
+                                    }
+                                }
+                                Value::Obj(sid)
+                            }
+                            _ => Value::Null,
+                        };
+                        if !val.is_null_ref() {
+                            self.statics.insert((fowner, sig.name), val.clone());
+                        }
+                    }
                     if !self.write_reg(&mut regs, dst, val, class, &label, pc) {
                         return Ok(CallOutcome::Stopped);
                     }
@@ -11458,7 +28950,8 @@ impl<'a> Vm<'a> {
                     let src = ((w0 >> 8) & 0xff) as usize;
                     let fid = read_u16(pc + 1)? as usize;
                     let sig = self.images[owner].field_sig(fid)?;
-                    match self.ensure_clinit(&sig.class, class, &label, pc, depth)? {
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
+                    match self.ensure_clinit(&fowner, class, &label, pc, depth)? {
                         CallOutcome::Returned(_) => {}
                         CallOutcome::Thrown(exc) => {
                             if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
@@ -11473,14 +28966,15 @@ impl<'a> Vm<'a> {
                     let Some(w) = self.read_wide(&regs, src, class, &label, pc) else {
                         return Ok(CallOutcome::Stopped);
                     };
-                    self.statics.insert((sig.class, sig.name), Value::Wide(w));
+                    self.statics.insert((fowner, sig.name), Value::Wide(w));
                     pc += 2;
                 }
                 0x67 | 0x69..=0x6d => {
                     let src = ((w0 >> 8) & 0xff) as usize;
                     let fid = read_u16(pc + 1)? as usize;
                     let sig = self.images[owner].field_sig(fid)?;
-                    match self.ensure_clinit(&sig.class, class, &label, pc, depth)? {
+                    let fowner = self.resolve_field_owner(&sig.class, &sig.name);
+                    match self.ensure_clinit(&fowner, class, &label, pc, depth)? {
                         CallOutcome::Returned(_) => {}
                         CallOutcome::Thrown(exc) => {
                             if let Some(hp) = self.find_catch_handler(&code.tries, pc, &exc) {
@@ -11495,7 +28989,7 @@ impl<'a> Vm<'a> {
                     let Some(val) = self.read_reg(&regs, src, class, &label, pc) else {
                         return Ok(CallOutcome::Stopped);
                     };
-                    self.statics.insert((sig.class, sig.name), val);
+                    self.statics.insert((fowner, sig.name), val);
                     pc += 2;
                 }
                 0x6e..=0x72 => {
@@ -11909,7 +29403,70 @@ impl<'a> Vm<'a> {
 }
 
 pub fn run_apk_probe(archive: &[u8], fuel: u64) -> Result<ProbeReport, ProbeError> {
-    run_apk_probe_inner(archive, fuel, ProbeConfig::default())
+    std::thread::scope(|s| {
+        let handle = std::thread::Builder::new()
+            .name("a64-apk-probe".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(s, move || {
+                run_apk_probe_inner(archive, fuel, ProbeConfig::default())
+            })
+            .map_err(|e| ProbeError(format!("probe worker spawn: {e}")))?;
+        handle
+            .join()
+            .map_err(|_| ProbeError("probe worker thread panicked".into()))?
+    })
+}
+
+fn archive_has_entry(archive: &[u8], target: &[u8]) -> bool {
+    let Some(last) = archive.len().checked_sub(22) else {
+        return false;
+    };
+    let mut eocd = None;
+    for i in (last.saturating_sub(65_535)..=last).rev() {
+        if &archive[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([archive[i + 20], archive[i + 21]]) as usize;
+            if i + 22 + comment_len == archive.len() {
+                eocd = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(eocd) = eocd else {
+        return false;
+    };
+    let cd_size = u32::from_le_bytes(archive[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(archive[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let Some(cd_end) = cd_off.checked_add(cd_size) else {
+        return false;
+    };
+    if cd_end > eocd {
+        return false;
+    }
+    let mut p = cd_off;
+    for _ in 0..32_768 {
+        if p + 46 > cd_end || &archive[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let name_len = u16::from_le_bytes([archive[p + 28], archive[p + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[p + 30], archive[p + 31]]) as usize;
+        let comm_len = u16::from_le_bytes([archive[p + 32], archive[p + 33]]) as usize;
+        let Some(rec_end) = p
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comm_len))
+        else {
+            break;
+        };
+        if rec_end > cd_end {
+            break;
+        }
+        if &archive[p + 46..p + 46 + name_len] == target {
+            return true;
+        }
+        p = rec_end;
+    }
+    false
 }
 
 fn run_apk_probe_inner(
@@ -11918,7 +29475,7 @@ fn run_apk_probe_inner(
     config: ProbeConfig,
 ) -> Result<ProbeReport, ProbeError> {
     if fuel == 0 || fuel > MAX_FUEL {
-        return err("fuel must be between 1 and 100000");
+        return err("fuel must be between 1 and 500000");
     }
     let xml = apk::read_manifest(archive).map_err(|e| ProbeError(format!("manifest ZIP: {e}")))?;
     let info =
@@ -11936,7 +29493,9 @@ fn run_apk_probe_inner(
         .map_err(|e| ProbeError(format!("resources.arsc: {e}")))?;
     let mut vm = Vm::new(info.package.clone(), archive, &images, resources, fuel)?;
     #[cfg(test)]
-    { vm.owned_garden_jlong = config; }
+    {
+        vm.owned_garden_jlong = config;
+    }
     #[cfg(not(test))]
     let _ = config;
     let Some(&owner) = vm.class_owner.get(&launcher_desc) else {
@@ -12083,29 +29642,86 @@ fn run_apk_probe_inner(
         };
         match start_outcome {
             CallOutcome::Returned(_) => {
-                let on_create_sig = MethodSig {
-                    class: launcher_desc.clone(),
-                    name: "onCreate".into(),
-                    proto: "(Landroid/os/Bundle;)V".into(),
+                let base_ctx_id = if let Some(app_id) = vm.application_obj {
+                    app_id
+                } else {
+                    vm.alloc("Landroid/content/Context;")?
                 };
-                if let CallOutcome::Thrown(exc) = vm.invoke(
-                    &launcher_desc,
-                    "<entry>",
-                    0,
-                    0x6e,
-                    &on_create_sig,
-                    &[Value::Obj(act_obj), Value::Null],
-                    0,
-                )? {
-                    let desc = vm
-                        .value_class_desc(&exc)
-                        .unwrap_or_else(|| "exception".into());
-                    vm.stop_at(
-                        &launcher_desc,
-                        "onCreate(Landroid/os/Bundle;)V",
-                        0,
-                        format!("unhandled exception {desc}"),
+                if let Some(obj) = vm.heap.get_mut(act_obj) {
+                    obj.fields.insert(
+                        (
+                            "Landroid/content/ContextWrapper;".to_owned(),
+                            "mBase".into(),
+                        ),
+                        Value::Obj(base_ctx_id),
                     );
+                }
+                let mut attach_ok = true;
+                if vm
+                    .resolve_virtual(
+                        &launcher_desc,
+                        "attachBaseContext",
+                        "(Landroid/content/Context;)V",
+                    )?
+                    .is_some()
+                {
+                    let attach_sig = MethodSig {
+                        class: launcher_desc.clone(),
+                        name: "attachBaseContext".into(),
+                        proto: "(Landroid/content/Context;)V".into(),
+                    };
+                    match vm.invoke(
+                        &launcher_desc,
+                        "<entry>",
+                        0,
+                        0x6e,
+                        &attach_sig,
+                        &[Value::Obj(act_obj), Value::Obj(base_ctx_id)],
+                        0,
+                    )? {
+                        CallOutcome::Returned(_) => {}
+                        CallOutcome::Thrown(exc) => {
+                            let desc = vm
+                                .value_class_desc(&exc)
+                                .unwrap_or_else(|| "exception".into());
+                            vm.stop_at(
+                                &launcher_desc,
+                                "attachBaseContext(Landroid/content/Context;)V",
+                                0,
+                                format!("unhandled exception {desc}"),
+                            );
+                            attach_ok = false;
+                        }
+                        CallOutcome::Stopped => {
+                            attach_ok = false;
+                        }
+                    }
+                }
+                if attach_ok {
+                    let on_create_sig = MethodSig {
+                        class: launcher_desc.clone(),
+                        name: "onCreate".into(),
+                        proto: "(Landroid/os/Bundle;)V".into(),
+                    };
+                    if let CallOutcome::Thrown(exc) = vm.invoke(
+                        &launcher_desc,
+                        "<entry>",
+                        0,
+                        0x6e,
+                        &on_create_sig,
+                        &[Value::Obj(act_obj), Value::Null],
+                        0,
+                    )? {
+                        let desc = vm
+                            .value_class_desc(&exc)
+                            .unwrap_or_else(|| "exception".into());
+                        vm.stop_at(
+                            &launcher_desc,
+                            "onCreate(Landroid/os/Bundle;)V",
+                            0,
+                            format!("unhandled exception {desc}"),
+                        );
+                    }
                 }
             }
             CallOutcome::Thrown(exc) => {
@@ -12887,7 +30503,11 @@ mod tests {
 
     fn decimal_symbols_factory(vm: &mut Vm<'_>, op: u8) -> Value {
         match invoke_decimal_symbols(
-            vm, op, "getInstance", "()Ljava/text/DecimalFormatSymbols;", &[],
+            vm,
+            op,
+            "getInstance",
+            "()Ljava/text/DecimalFormatSymbols;",
+            &[],
         ) {
             CallOutcome::Returned(Some(v @ Value::Obj(_))) => v,
             _ => panic!("factory did not return a new symbols object: {:?}", vm.stop),
@@ -12900,10 +30520,14 @@ mod tests {
         let mut vm = new_vm();
         let a = decimal_symbols_factory(&mut vm, 0x71);
         let b = decimal_symbols_factory(&mut vm, 0x77);
-        assert!(!a.same_ref(&b), "each factory call returns a fresh instance");
+        assert!(
+            !a.same_ref(&b),
+            "each factory call returns a fresh instance"
+        );
         for value in [&a, &b] {
             assert_eq!(
-                vm.value_class_desc(value).as_deref(), Some("Ljava/text/DecimalFormatSymbols;"),
+                vm.value_class_desc(value).as_deref(),
+                Some("Ljava/text/DecimalFormatSymbols;"),
             );
             for (name, op, expected) in [
                 ("getDecimalSeparator", 0x6e, 46),
@@ -12919,9 +30543,15 @@ mod tests {
 
         for null in [Value::Null, Value::Int(0)] {
             let mut vm = new_vm();
-            let outcome = invoke_decimal_symbols(&mut vm, 0x6e, "getDecimalSeparator", "()C", &[null]);
-            let CallOutcome::Thrown(exc) = outcome else { panic!("expected null receiver NPE"); };
-            assert_eq!(vm.value_class_desc(&exc).as_deref(), Some("Ljava/lang/NullPointerException;"));
+            let outcome =
+                invoke_decimal_symbols(&mut vm, 0x6e, "getDecimalSeparator", "()C", &[null]);
+            let CallOutcome::Thrown(exc) = outcome else {
+                panic!("expected null receiver NPE");
+            };
+            assert_eq!(
+                vm.value_class_desc(&exc).as_deref(),
+                Some("Ljava/lang/NullPointerException;")
+            );
             assert!(vm.stop.is_none());
         }
 
@@ -12932,12 +30562,21 @@ mod tests {
                 invoke_decimal_symbols(&mut vm, 0x6e, "getGroupingSeparator", "()C", &[receiver]),
                 CallOutcome::Stopped
             ));
-            assert!(vm.stop.is_some(), "uninitialized or wrong receiver must not supply symbols");
+            assert!(
+                vm.stop.is_some(),
+                "uninitialized or wrong receiver must not supply symbols"
+            );
         }
 
         let mut vm = new_vm();
         assert!(matches!(
-            invoke_decimal_symbols(&mut vm, 0x6e, "getInstance", "()Ljava/text/DecimalFormatSymbols;", &[]),
+            invoke_decimal_symbols(
+                &mut vm,
+                0x6e,
+                "getInstance",
+                "()Ljava/text/DecimalFormatSymbols;",
+                &[]
+            ),
             CallOutcome::Stopped
         ));
         assert!(vm.stop.is_some(), "factory is static only");
@@ -12951,14 +30590,26 @@ mod tests {
 
         let mut vm = new_vm();
         assert!(matches!(
-            invoke_decimal_symbols(&mut vm, 0x71, "getInstance", "(Ljava/util/Locale;)Ljava/text/DecimalFormatSymbols;", &[Value::Null]),
+            invoke_decimal_symbols(
+                &mut vm,
+                0x71,
+                "getInstance",
+                "(Ljava/util/Locale;)Ljava/text/DecimalFormatSymbols;",
+                &[Value::Null]
+            ),
             CallOutcome::Stopped
         ));
         assert!(vm.stop.is_some(), "locale overload is unsupported");
         let mut vm = new_vm();
         let value = decimal_symbols_factory(&mut vm, 0x71);
         assert!(matches!(
-            invoke_decimal_symbols(&mut vm, 0x6e, "setDecimalSeparator", "(C)V", &[value, Value::Int(59)]),
+            invoke_decimal_symbols(
+                &mut vm,
+                0x6e,
+                "setDecimalSeparator",
+                "(C)V",
+                &[value, Value::Int(59)]
+            ),
             CallOutcome::Stopped
         ));
         assert!(vm.stop.is_some(), "mutations are unsupported");
@@ -12997,15 +30648,29 @@ mod tests {
         let dex = b.build(&[DexClassSpec {
             desc: "LTestSymbols;",
             super_desc: "Ljava/lang/Object;",
-            direct_methods: vec![DexMethodSpec { mid: run, registers: 4, ins: 0, insns: &code }],
+            direct_methods: vec![DexMethodSpec {
+                mid: run,
+                registers: 4,
+                ins: 0,
+                insns: &code,
+            }],
             virtual_methods: vec![],
         }]);
         let images = [DexImage::parse(1, &dex).unwrap()];
         let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
-        let sig = MethodSig { class: "LTestSymbols;".into(), name: "run".into(), proto: "()I".into() };
-        let outcome = vm.invoke("LTestSymbols;", "<entry>", 0, 0x71, &sig, &[], 0).unwrap();
+        let sig = MethodSig {
+            class: "LTestSymbols;".into(),
+            name: "run".into(),
+            proto: "()I".into(),
+        };
+        let outcome = vm
+            .invoke("LTestSymbols;", "<entry>", 0, 0x71, &sig, &[], 0)
+            .unwrap();
         assert!(vm.stop.is_none(), "unexpected DEX stop: {:?}", vm.stop);
-        assert!(matches!(outcome, CallOutcome::Returned(Some(Value::Int(11_820)))));
+        assert!(matches!(
+            outcome,
+            CallOutcome::Returned(Some(Value::Int(11_820)))
+        ));
         assert!(vm.steps > 0);
     }
 
@@ -13542,5 +31207,307 @@ mod tests {
         let r2 = run_apk_probe(&apk_bad_xml, 4096).unwrap();
         let stop = r2.stop.expect("expected stop on malformed layout XML");
         assert!(stop.reason.starts_with("layout inflation failed:"));
+    }
+
+    #[test]
+    fn org_json_array_clone_long_sparse_array_and_r8_outline_stub_skipping() {
+        let mut b = DexBuilder::new();
+        let ncdfe_ty = b.type_id("Ljava/lang/NoClassDefFoundError;");
+        let ncdfe_init = b.method_id("Ljava/lang/NoClassDefFoundError;", "<init>", "V", &[]);
+        let r8_stub_init = b.method_id(
+            "Landroid/view/WindowInsetsAnimation$Callback;",
+            "<init>",
+            "V",
+            &["I"],
+        );
+        let anim_sub_init = b.method_id("Lcom/example/AnimCb;", "<init>", "V", &[]);
+        let act_super_init = b.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let act_super_on_create = b.method_id(
+            "Landroid/app/Activity;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let act_init = b.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let act_attach = b.method_id(
+            "Lcom/example/Main;",
+            "attachBaseContext",
+            "V",
+            &["Landroid/content/Context;"],
+        );
+        let act_on_create = b.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let json_init = b.method_id(
+            "Lorg/json/JSONObject;",
+            "<init>",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        let json_get_str = b.method_id(
+            "Lorg/json/JSONObject;",
+            "getString",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let json_get_arr = b.method_id(
+            "Lorg/json/JSONObject;",
+            "getJSONArray",
+            "Lorg/json/JSONArray;",
+            &["Ljava/lang/String;"],
+        );
+        let jarr_get_str = b.method_id(
+            "Lorg/json/JSONArray;",
+            "getString",
+            "Ljava/lang/String;",
+            &["I"],
+        );
+        let str_concat = b.method_id(
+            "Ljava/lang/String;",
+            "concat",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let obj_clone = b.method_id("Ljava/lang/Object;", "clone", "Ljava/lang/Object;", &[]);
+        let lsa_init = b.method_id("Landroid/util/LongSparseArray;", "<init>", "V", &[]);
+        let lsa_put = b.method_id(
+            "Landroid/util/LongSparseArray;",
+            "put",
+            "V",
+            &["J", "Ljava/lang/Object;"],
+        );
+        let lsa_get = b.method_id(
+            "Landroid/util/LongSparseArray;",
+            "get",
+            "Ljava/lang/Object;",
+            &["J"],
+        );
+        let tv_init = b.method_id(
+            "Landroid/widget/TextView;",
+            "<init>",
+            "V",
+            &["Landroid/content/Context;"],
+        );
+        let tv_set_text = b.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let set_cv = b.method_id(
+            "Landroid/app/Activity;",
+            "setContentView",
+            "V",
+            &["Landroid/view/View;"],
+        );
+
+        let json_ty = b.type_id("Lorg/json/JSONObject;");
+        let anim_sub_ty = b.type_id("Lcom/example/AnimCb;");
+        let str_arr_ty = b.type_id("[Ljava/lang/String;");
+        let lsa_ty = b.type_id("Landroid/util/LongSparseArray;");
+        let tv_ty = b.type_id("Landroid/widget/TextView;");
+
+        let s_json = b.str_id("{\"title\":\"JSON-\",\"items\":[\"OK\"]}") as u16;
+        let s_title = b.str_id("title") as u16;
+        let s_items = b.str_id("items") as u16;
+
+        let dex = b.build(&[
+            // R8 6-word synthetic outline stub: new-instance v0, NCDFE; invoke-direct {v0}, <init>; throw v0
+            DexClassSpec {
+                desc: "Landroid/view/WindowInsetsAnimation$Callback;",
+                super_desc: "Ljava/lang/Object;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: r8_stub_init,
+                    registers: 3,
+                    ins: 2,
+                    insns: &[0x0022, ncdfe_ty, 0x1070, ncdfe_init, 0x0000, 0x0027],
+                }],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/AnimCb;",
+                super_desc: "Landroid/view/WindowInsetsAnimation$Callback;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: anim_sub_init,
+                    registers: 2,
+                    ins: 1,
+                    insns: &[0x0112, 0x2070, r8_stub_init, 0x0001, 0x000e],
+                }],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Main;",
+                super_desc: "Landroid/app/Activity;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: act_init,
+                    registers: 1,
+                    ins: 1,
+                    insns: &[0x1070, act_super_init, 0x0000, 0x000e],
+                }],
+                virtual_methods: vec![
+                    DexMethodSpec {
+                        mid: act_attach,
+                        registers: 2,
+                        ins: 2,
+                        insns: &[0x000e],
+                    },
+                    DexMethodSpec {
+                        mid: act_on_create,
+                        registers: 9,
+                        ins: 2,
+                        // v7 = this, v8 = bundle
+                        insns: &[
+                            0x206f,
+                            act_super_on_create,
+                            0x0087, // invoke-super {v7, v8}, Activity.onCreate
+                            // Instantiate AnimCb (would throw NCDFE if R8 outline stub shadowed API 34)
+                            0x0022,
+                            anim_sub_ty, // new-instance v0, AnimCb
+                            0x1070,
+                            anim_sub_init,
+                            0x0000, // invoke-direct {v0}, AnimCb.<init>
+                            // v0 = new JSONObject(s_json)
+                            0x0022,
+                            json_ty,
+                            0x011a,
+                            s_json,
+                            0x2070,
+                            json_init,
+                            0x0010,
+                            // v1 = v0.getString("title")
+                            0x021a,
+                            s_title,
+                            0x206e,
+                            json_get_str,
+                            0x0020,
+                            0x010c,
+                            // v2 = v0.getJSONArray("items").getString(0)
+                            0x021a,
+                            s_items,
+                            0x206e,
+                            json_get_arr,
+                            0x0020,
+                            0x020c,
+                            0x0312, // const/4 v3, 0
+                            0x206e,
+                            jarr_get_str,
+                            0x0032,
+                            0x020c,
+                            // v1 = v1.concat(v2) => "JSON-OK"
+                            0x206e,
+                            str_concat,
+                            0x0021,
+                            0x010c,
+                            // v2 = new String[1]; v2[0] = v1; v3 = (String[]) ((Object)v2).clone()
+                            0x1312, // const/4 v3, 1
+                            0x3223,
+                            str_arr_ty, // new-array v2, v3, [Ljava/lang/String;
+                            0x0312,     // const/4 v3, 0
+                            0x014d,
+                            0x0302, // aput-object v1, v2, v3
+                            0x106e,
+                            obj_clone,
+                            0x0002, // invoke-virtual {v2}, Object.clone()
+                            0x040c, // move-result-object v4
+                            0x041f,
+                            str_arr_ty, // check-cast v4, [Ljava/lang/String;
+                            // Store v4 in LongSparseArray at key 42L and fetch it back
+                            0x0022,
+                            lsa_ty,
+                            0x1070,
+                            lsa_init,
+                            0x0000,
+                            0x0216,
+                            0x002a, // const-wide/16 v2, 42 (v2,v3)
+                            0x406e,
+                            lsa_put,
+                            0x4320, // invoke-virtual {v0, v2, v3, v4}, LongSparseArray.put
+                            0x306e,
+                            lsa_get,
+                            0x0320, // invoke-virtual {v0, v2, v3}, LongSparseArray.get
+                            0x040c,
+                            0x041f,
+                            str_arr_ty,
+                            0x0312, // const/4 v3, 0
+                            0x0546,
+                            0x0304, // aget-object v5, v4, v3
+                            // v6 = new TextView(v7); v6.setText(v5); v7.setContentView(v6)
+                            0x0622,
+                            tv_ty,
+                            0x2070,
+                            tv_init,
+                            0x0076,
+                            0x206e,
+                            tv_set_text,
+                            0x0056,
+                            0x206e,
+                            set_cv,
+                            0x0067,
+                            0x000e,
+                        ],
+                    },
+                ],
+            },
+        ]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk_ok = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("classes.dex", &dex),
+        ]);
+        let report = run_apk_probe(&apk_ok, 4096).unwrap();
+        assert!(report.stop.is_none(), "unexpected stop: {:?}", report.stop);
+        assert_eq!(report.ui_text.as_deref(), Some("JSON-OK"));
+
+        // Malformed JSON input throws JSONException cleanly instead of panicking.
+        let mut b_bad = DexBuilder::new();
+        let s_init = b_bad.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let m_init = b_bad.method_id("Lcom/example/BadJson;", "<init>", "V", &[]);
+        let m_oc = b_bad.method_id(
+            "Lcom/example/BadJson;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let j_init = b_bad.method_id(
+            "Lorg/json/JSONObject;",
+            "<init>",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        let j_ty = b_bad.type_id("Lorg/json/JSONObject;");
+        let bad_str = b_bad.str_id("{unterminated") as u16;
+        let dex_bad = b_bad.build(&[DexClassSpec {
+            desc: "Lcom/example/BadJson;",
+            super_desc: "Landroid/app/Activity;",
+            direct_methods: vec![DexMethodSpec {
+                mid: m_init,
+                registers: 1,
+                ins: 1,
+                insns: &[0x1070, s_init, 0x0000, 0x000e],
+            }],
+            virtual_methods: vec![DexMethodSpec {
+                mid: m_oc,
+                registers: 4,
+                ins: 2,
+                insns: &[
+                    0x0022, j_ty, 0x011a, bad_str, 0x2070, j_init, 0x0010, 0x000e,
+                ],
+            }],
+        }]);
+        let bad_manifest = build_manifest_xml("com.example", "com.example.BadJson");
+        let apk_bad = build_zip(&[
+            ("AndroidManifest.xml", &bad_manifest),
+            ("classes.dex", &dex_bad),
+        ]);
+        let bad_report = run_apk_probe(&apk_bad, 4096).unwrap();
+        let stop = bad_report.stop.expect("expected unhandled JSONException");
+        assert!(
+            stop.reason.contains("Lorg/json/JSONException;"),
+            "unexpected stop reason: {}",
+            stop.reason
+        );
     }
 }

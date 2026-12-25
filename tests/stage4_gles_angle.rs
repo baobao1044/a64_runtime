@@ -5696,3 +5696,35 @@ fn wave18_spinner_ring_and_apk_run_ui_parity() {
         gpu.present_rgba8_frame(&phase0, w, h).unwrap();
     }
 }
+
+#[test]
+fn wave19_window_resize_clamps_narrow_and_oversized_dimensions() {
+    let _angle_guard = lock_angle_test();
+    if probe_angle().is_err() {
+        return;
+    }
+    let mut gpu = GuestGlesContext::new();
+    gpu.try_enable_angle().unwrap();
+    gpu.create_hidden_window_surface(64, 48).unwrap();
+    let mut q = InputEventQueue::new(16).unwrap();
+    let _ = gpu.pump_window_events(&mut q).unwrap();
+    let _ = gpu.handle_window_resize().unwrap();
+
+    // Narrow WM_SIZE (width=16, height=40) must not error even if Windows clamps
+    // WS_OVERLAPPEDWINDOW client width above minimum titlebar track size.
+    let narrow_lp = ((40usize) << 16 | 16usize) as isize;
+    gpu.post_window_message(0x0005, 0, narrow_lp).unwrap();
+    let _ = gpu.pump_window_events(&mut q).unwrap();
+    let (nw, nh) = gpu.handle_window_resize().unwrap().expect("narrow resize");
+    assert!((16..=512).contains(&nw));
+    assert_eq!(nh, 40);
+    assert_eq!(gpu.surface_dimensions(), Some((nw, nh)));
+
+    // Oversized WM_SIZE (900x700) must clamp cleanly to MAX_SURFACE_DIM (512x512).
+    let huge_lp = ((700usize) << 16 | 900usize) as isize;
+    gpu.post_window_message(0x0005, 0, huge_lp).unwrap();
+    let _ = gpu.pump_window_events(&mut q).unwrap();
+    let (hw, hh) = gpu.handle_window_resize().unwrap().expect("oversized resize");
+    assert_eq!((hw, hh), (512, 512));
+    assert_eq!(gpu.surface_dimensions(), Some((512, 512)));
+}

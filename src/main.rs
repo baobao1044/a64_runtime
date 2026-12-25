@@ -346,8 +346,22 @@ fn push_inflated_ui_boxes(
     if inner_w < 8 || inner_h < 12 {
         return;
     }
+    let is_stub = |c: &a64_runtime::axml_layout::InflatedNode| {
+        let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+        c.children.is_empty() && (st.ends_with("ViewStub") || st.ends_with("ViewStubCompat"))
+    };
+    let has_non_stub = node.children.iter().any(|c| !is_stub(c));
+    let visible_children: Vec<&a64_runtime::axml_layout::InflatedNode> = node
+        .children
+        .iter()
+        .filter(|c| !has_non_stub || !is_stub(c))
+        .take(6)
+        .collect();
+    if visible_children.is_empty() {
+        return;
+    }
     if is_frame {
-        for (idx, child) in node.children.iter().take(6).enumerate() {
+        for (idx, child) in visible_children.iter().enumerate() {
             let inset = (idx as i32 * 4).min(12);
             push_inflated_ui_boxes(
                 child,
@@ -367,11 +381,11 @@ fn push_inflated_ui_boxes(
             .orientation
             .as_deref()
             .is_some_and(|o| o.eq_ignore_ascii_case("horizontal"));
-    let child_count = node.children.len().min(6) as i32;
+    let child_count = visible_children.len() as i32;
     if horizontal {
         let slot_w = (inner_w / child_count.max(1)).max(12);
         let mut cur_x = inner_x;
-        for child in node.children.iter().take(6) {
+        for child in visible_children {
             let cw = (slot_w - 4).min(inner_x + inner_w - cur_x);
             if cw < 8 {
                 break;
@@ -391,7 +405,7 @@ fn push_inflated_ui_boxes(
     } else {
         let slot_h = (inner_h / child_count.max(1)).max(16);
         let mut cur_y = inner_y;
-        for child in node.children.iter().take(6) {
+        for child in visible_children {
             let ch = (slot_h - 4).min(inner_y + inner_h - cur_y);
             if ch < 12 {
                 break;
@@ -472,17 +486,19 @@ fn build_probe_ui_boxes(
             [78, 120, 172, 255],
             format!("ACTIVITY: {}", report.launcher),
         );
-        let status_line = match &report.stop {
-            Some(s) => format!("STOP: {} @ PC {}", s.method, s.pc),
-            None => "STATUS: COMPLETED".to_owned(),
+        let (status_bg, status_border, status_line) = match &report.stop {
+            Some(s) => (
+                [62, 36, 36, 255],
+                [220, 110, 96, 255],
+                format!("STOP: {} @ PC {}", s.method, s.pc),
+            ),
+            None => (
+                [22, 58, 42, 255],
+                [86, 210, 148, 255],
+                "STATUS: COMPLETED".to_owned(),
+            ),
         };
-        add_row(
-            &mut boxes,
-            &mut y,
-            [62, 36, 36, 255],
-            [220, 110, 96, 255],
-            status_line,
-        );
+        add_row(&mut boxes, &mut y, status_bg, status_border, status_line);
         if let Some(s) = &report.stop {
             add_row(
                 &mut boxes,
@@ -491,6 +507,17 @@ fn build_probe_ui_boxes(
                 [168, 92, 96, 255],
                 s.reason.clone(),
             );
+        }
+        if let Some(text) = &report.ui_text {
+            for line in text.lines().take(6) {
+                add_row(
+                    &mut boxes,
+                    &mut y,
+                    [32, 54, 88, 255],
+                    [110, 195, 255, 255],
+                    format!("UI: {line}"),
+                );
+            }
         }
         let logs: Vec<&String> = report
             .calls
@@ -523,8 +550,8 @@ fn build_probe_ui_boxes(
 
 fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
     use a64_runtime::guest_gles_bridge::{
-        GuestGlesContext, InputEventQueue, MAX_SURFACE_DIM, draw_spinner_rgba8,
-        render_ui_boxes_rgba8,
+        GuestGlesContext, InputEvent, InputEventQueue, KeyAction, MAX_SURFACE_DIM, TouchAction,
+        draw_spinner_rgba8, render_ui_boxes_rgba8,
     };
     const MAX_APK: u64 = 512 * 1024 * 1024;
     const DEFAULT_FUEL: u64 = 100_000;
@@ -637,9 +664,60 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     gl.present_rgba8_frame(&canvas, w, h)?;
 
     let mut queue = InputEventQueue::new(64)?;
+    let mut selected_idx: Option<usize> = None;
     let mut frame_idx: u64 = 1;
+    let rebuild_scene = |boxes: &[a64_runtime::guest_gles_bridge::UiBox],
+                         sel: Option<usize>,
+                         w: u32,
+                         h: u32,
+                         out: &mut [u8]| {
+        if let Some(idx) = sel.filter(|&i| i > 0 && i + 1 < boxes.len()) {
+            let mut active = boxes.to_vec();
+            let picked = active[idx].label.clone();
+            active[idx].border_rgba = [255, 214, 74, 255];
+            let max_cols = ((w as i32 - 44).max(12) / 6) as usize;
+            if let Some(footer) = active.last_mut() {
+                footer.label = truncate_ascii(&format!("SELECTED: {picked}"), max_cols);
+                footer.text_rgba = [255, 224, 120, 255];
+            }
+            render_ui_boxes_rgba8(out, w, h, clear, &active);
+        } else {
+            render_ui_boxes_rgba8(out, w, h, clear, boxes);
+        }
+    };
     loop {
         let _ = gl.pump_window_events(&mut queue)?;
+        let mut scene_dirty = false;
+        while let Some(ev) = queue.poll() {
+            match ev {
+                InputEvent::Key {
+                    action: KeyAction::Down,
+                    key_code: 0x1B,
+                    ..
+                } => return Ok(()),
+                InputEvent::Touch {
+                    action: TouchAction::Down,
+                    x,
+                    y,
+                    ..
+                } => {
+                    let (px, py) = (x as i32, y as i32);
+                    let hit = boxes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .take(boxes.len().saturating_sub(2))
+                        .rev()
+                        .find(|(_, b)| px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h)
+                        .map(|(i, _)| i);
+                    if hit != selected_idx {
+                        selected_idx = hit;
+                        scene_dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         if gl.close_requested() {
             break;
         }
@@ -650,8 +728,12 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
             boxes = nb;
             spinner = ns;
             base_canvas = vec![0u8; (w * h * 4) as usize];
-            render_ui_boxes_rgba8(&mut base_canvas, w, h, clear, &boxes);
+            rebuild_scene(&boxes, selected_idx, w, h, &mut base_canvas);
             canvas.resize(base_canvas.len(), 0);
+            scene_dirty = false;
+        }
+        if scene_dirty {
+            rebuild_scene(&boxes, selected_idx, w, h, &mut base_canvas);
         }
         canvas.copy_from_slice(&base_canvas);
         let phase = (frame_idx as f32) * 0.14;
