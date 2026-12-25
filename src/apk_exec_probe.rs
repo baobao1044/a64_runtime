@@ -6832,6 +6832,23 @@ impl<'a> Vm<'a> {
                     s.to_uppercase(),
                 )))));
             }
+            ("Ljava/lang/String;", "getBytes", "()[B")
+            | ("Ljava/lang/String;", "getBytes", "(Ljava/nio/charset/Charset;)[B") => {
+                let Some(Value::Str(s)) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "String.getBytes null",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let bytes = s.as_bytes();
+                let aid = self.alloc_array("[B", bytes.len())?;
+                self.arrays[aid].items = bytes
+                    .iter()
+                    .map(|&b| Value::Int(i32::from(b as i8)))
+                    .collect();
+                return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
+            }
             ("Ljava/lang/String;", "toCharArray", "()[C") => {
                 let Some(Value::Str(s)) = args.first() else {
                     let exc = self.alloc_exception(
@@ -8569,6 +8586,24 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(obj_id)))));
             }
             (
+                "Landroid/content/ContentResolver;",
+                "query",
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"
+                | "(Landroid/net/Uri;[Ljava/lang/String;Landroid/os/Bundle;Landroid/os/CancellationSignal;)Landroid/database/Cursor;",
+            ) => {
+                let uri = args
+                    .get(1)
+                    .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
+                self.record_call(format!(
+                    "hook ContentResolver.query({uri:?}) -> null [sandboxed]"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
+            }
+            ("Landroid/app/ActivityManager;", "setProcessStateSummary", "([B)V") => {
+                self.record_call("hook ActivityManager.setProcessStateSummary() [sandboxed]".into());
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            (
                 "Landroid/content/Context;"
                 | "Landroid/content/ContextWrapper;"
                 | "Landroid/app/Activity;"
@@ -8579,6 +8614,13 @@ impl<'a> Vm<'a> {
                 let name = args
                     .get(1)
                     .map_or_else(|| "<null>".into(), |v| self.value_to_java_string(v));
+                if matches!(args.get(1), Some(Value::Class(c)) if c == "Landroid/app/ActivityManager;") {
+                    let id = self.alloc("Landroid/app/ActivityManager;")?;
+                    self.record_call(format!(
+                        "hook Context.getSystemService({name}) -> obj#{id} [sandboxed]"
+                    ));
+                    return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+                }
                 self.record_call(format!(
                     "hook Context.getSystemService({name}) -> null [sandboxed]"
                 ));
@@ -8919,6 +8961,85 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
                     empty,
                 ))))));
+            }
+            ("Landroid/net/Uri;", "parse", "(Ljava/lang/String;)Landroid/net/Uri;") => {
+                let Some(val) = args.first() else {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Uri.parse(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                if val.is_null_ref() {
+                    let exc = self.alloc_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "Uri.parse(null)",
+                    )?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let raw = self.value_to_java_string(val);
+                let cls = "Landroid/net/Uri;".to_owned();
+                let id = self.alloc(&cls)?;
+                if let Some(obj) = self.heap.get_mut(id) {
+                    obj.fields.insert((cls, "raw".into()), Value::Str(raw.clone()));
+                }
+                self.record_call(format!("hook Uri.parse({raw:?}) -> obj#{id}"));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Landroid/net/Uri;", "toString", "()Ljava/lang/String;") => {
+                let raw = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .cloned()
+                        .unwrap_or_else(|| Value::Str(String::new())),
+                    _ => Value::Str(String::new()),
+                };
+                return Ok(Some(CallOutcome::Returned(Some(raw))));
+            }
+            ("Landroid/net/Uri;", "getScheme", "()Ljava/lang/String;") => {
+                let scheme = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .map(|v| self.value_to_java_string(v))
+                        .and_then(|r| r.split_once(':').map(|(s, _)| s.to_owned()))
+                        .map_or(Value::Null, Value::Str),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(scheme))));
+            }
+            ("Landroid/net/Uri;", "getAuthority", "()Ljava/lang/String;") => {
+                let auth = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .map(|v| self.value_to_java_string(v))
+                        .and_then(|r| r.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or("").to_owned()))
+                        .map_or(Value::Null, Value::Str),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(auth))));
+            }
+            ("Landroid/net/Uri;", "getPath", "()Ljava/lang/String;") => {
+                let path = match args.first() {
+                    Some(Value::Obj(id)) => self
+                        .heap
+                        .get(*id)
+                        .and_then(|o| o.fields.get(&("Landroid/net/Uri;".to_owned(), "raw".into())))
+                        .map(|v| self.value_to_java_string(v))
+                        .and_then(|r| {
+                            r.split_once("://").map(|(_, rest)| {
+                                rest.find('/').map_or(String::new(), |i| rest[i..].to_owned())
+                            })
+                        })
+                        .map_or(Value::Null, Value::Str),
+                    _ => Value::Null,
+                };
+                return Ok(Some(CallOutcome::Returned(Some(path))));
             }
             ("Ljava/lang/ref/ReferenceQueue;", "<init>", "()V") => {
                 return Ok(Some(CallOutcome::Returned(None)));
