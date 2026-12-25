@@ -1,6 +1,9 @@
 //! Deterministic virtual time for bounded, headless tests. No wall clock, threads,
 //! I/O, or guest execution: the caller receives one opaque event at a time.
 //! Event IDs are scoped to their originating timeline.
+//! Distinct timelines can issue equal ID values; cloning copies the pending
+//! events and ID counter. Cancellation compares only the ID value within the
+//! selected timeline, so keep IDs associated with the timeline you intend to use.
 use std::{collections::BTreeMap, fmt};
 
 pub const MAX_PENDING: usize = 1024;
