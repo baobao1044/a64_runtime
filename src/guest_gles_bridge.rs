@@ -9811,8 +9811,7 @@ mod angle_host {
             }
             if (0xDC00..=0xDFFF).contains(&unit) {
                 let hi = self.pending_high_surrogate.take()?;
-                let cp = 0x1_0000
-                    + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+                let cp = 0x1_0000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
                 return char::from_u32(cp).map(|c| c as u32);
             }
             self.pending_high_surrogate = None;
@@ -15027,5 +15026,6 @@ mod tests {
 }
 
 #[cfg(test)]
+#[rustfmt::skip]
 #[path = "../fixtures/arm_egl_tex_redefine/texture_test_view.rs"]
 mod texture_test_view;

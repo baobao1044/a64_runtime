@@ -343,7 +343,8 @@ fn attrs<'a>(
         if matches!(attr_id, ANDROID_NAME | 0x0101000e | ANDROID_EXPORTED) && guarded != attr_id {
             return bad("attribute identity disagrees with resource ID");
         }
-        if mode == AttrMode::NavigationRoot && name == "package" && (uri.is_some() || attr_id != 0) {
+        if mode == AttrMode::NavigationRoot && name == "package" && (uri.is_some() || attr_id != 0)
+        {
             return bad("navigation package identity must be unqualified");
         }
         if mode == AttrMode::NavigationComponent {
@@ -358,7 +359,9 @@ fn attrs<'a>(
                 a.navigation_restricted = true;
             }
             if name == "enabled" || attr_id == 0x0101000e {
-                if uri != Some(ANDROID) || name != "enabled" || attr_id != 0x0101000e
+                if uri != Some(ANDROID)
+                    || name != "enabled"
+                    || attr_id != 0x0101000e
                     || ty != 0x12
                     || !matches!(data, 0 | 1 | u32::MAX)
                 {
@@ -607,7 +610,10 @@ struct Document {
 
 fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
     let navigation = inspect == Inspect::Navigation;
-    let find_launcher = matches!(inspect, Inspect::Launcher | Inspect::Activities | Inspect::Navigation);
+    let find_launcher = matches!(
+        inspect,
+        Inspect::Launcher | Inspect::Activities | Inspect::Navigation
+    );
     if bytes.len() > MAX_INPUT {
         return bad("manifest exceeds limit");
     }
@@ -742,8 +748,16 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                         || (matches!(tag, Some("activity" | "activity-alias"))
                             && matches!(
                                 stack.as_slice(),
-                                [Frame { kind: Kind::Manifest, .. },
-                                 Frame { kind: Kind::Application(_), .. }]
+                                [
+                                    Frame {
+                                        kind: Kind::Manifest,
+                                        ..
+                                    },
+                                    Frame {
+                                        kind: Kind::Application(_),
+                                        ..
+                                    }
+                                ]
                             )));
                 let mode = if navigation && stack.is_empty() {
                     AttrMode::NavigationRoot
@@ -909,12 +923,16 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                             if activity_names.len() >= MAX_ACTIVITY_DESTINATIONS
                                 || !activity_names.insert(class_name.clone())
                             {
-                                return bad("duplicate or excessive navigation activity declarations");
+                                return bad(
+                                    "duplicate or excessive navigation activity declarations",
+                                );
                             }
                             if eff_enabled
                                 && !application_navigation_restricted
                                 && !a.navigation_restricted
-                                && class_name.strip_prefix(p).is_some_and(|suffix| suffix.starts_with('.'))
+                                && class_name
+                                    .strip_prefix(p)
+                                    .is_some_and(|suffix| suffix.starts_with('.'))
                             {
                                 destinations.push(format!("L{};", class_name.replace('.', "/")));
                             }
@@ -1170,9 +1188,20 @@ mod tests {
     fn portable_forward_navigation_registry_only_lists_enabled_direct_local_activities() {
         let (mut pool, mut chunks) = parts(launcher());
         for value in [
-            "activity-alias", "targetActivity", ".Alias", ".MainActivity", ".Direct",
-            ".Disabled", ".Permission", ".Process", "com.example.launcher.External",
-            "com.example.other.External", "enabled", "permission", "process", ":isolated",
+            "activity-alias",
+            "targetActivity",
+            ".Alias",
+            ".MainActivity",
+            ".Direct",
+            ".Disabled",
+            ".Permission",
+            ".Process",
+            "com.example.launcher.External",
+            "com.example.other.External",
+            "enabled",
+            "permission",
+            "process",
+            ":isolated",
             "example.DESTINATION_PERMISSION",
         ] {
             if !pool.iter().any(|old| old == value) {
@@ -1180,7 +1209,10 @@ mod tests {
             }
         }
         let word = |x: &str| pool.iter().position(|v| v == x).unwrap() as u32;
-        let map = chunks.iter_mut().find(|v| read16(v, 0) == Ok(0x180)).unwrap();
+        let map = chunks
+            .iter_mut()
+            .find(|v| read16(v, 0) == Ok(0x180))
+            .unwrap();
         let size = 8 + 4 * pool.len();
         map.resize(size, 0);
         swap_u32(map, 4, size as u32);
@@ -1207,18 +1239,44 @@ mod tests {
             [start, end]
         };
         let nested = [
-            make_component("activity", ".Direct", Some(attr(android, word("exported"), NO, 0x12, 0))),
-            make_component("activity", ".Disabled", Some(attr(android, word("enabled"), NO, 0x12, 0))),
             make_component(
-                "activity", ".Permission",
-                Some(attr(android, word("permission"), NO, 3, word("example.DESTINATION_PERMISSION"))),
+                "activity",
+                ".Direct",
+                Some(attr(android, word("exported"), NO, 0x12, 0)),
             ),
-            make_component("activity", ".Process", Some(attr(android, word("process"), NO, 3, word(":isolated")))),
+            make_component(
+                "activity",
+                ".Disabled",
+                Some(attr(android, word("enabled"), NO, 0x12, 0)),
+            ),
+            make_component(
+                "activity",
+                ".Permission",
+                Some(attr(
+                    android,
+                    word("permission"),
+                    NO,
+                    3,
+                    word("example.DESTINATION_PERMISSION"),
+                )),
+            ),
+            make_component(
+                "activity",
+                ".Process",
+                Some(attr(android, word("process"), NO, 3, word(":isolated"))),
+            ),
             make_component("activity", "com.example.launcher.External", None),
             make_component("activity", "com.example.other.External", None),
             make_component(
-                "activity-alias", ".Alias",
-                Some(attr(android, word("targetActivity"), NO, 3, word(".MainActivity"))),
+                "activity-alias",
+                ".Alias",
+                Some(attr(
+                    android,
+                    word("targetActivity"),
+                    NO,
+                    3,
+                    word(".MainActivity"),
+                )),
             ),
         ];
         let duplicate = make_component("activity", ".Direct", None);
@@ -1227,14 +1285,23 @@ mod tests {
         let xml = doc(&chunks);
         assert_eq!(
             direct_activity_destinations(&xml).unwrap(),
-            ["Lcom/example/launch/MainActivity;", "Lcom/example/launch/Direct;"],
+            [
+                "Lcom/example/launch/MainActivity;",
+                "Lcom/example/launch/Direct;"
+            ],
         );
-        assert!(inspect_activities(&xml).unwrap().iter().any(
-            |entry| entry.class_name == "com.example.launch.Alias"
-        ));
+        assert!(
+            inspect_activities(&xml)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.class_name == "com.example.launch.Alias")
+        );
 
         let mut unmapped = chunks.clone();
-        let map = unmapped.iter_mut().find(|v| read16(v, 0) == Ok(0x180)).unwrap();
+        let map = unmapped
+            .iter_mut()
+            .find(|v| read16(v, 0) == Ok(0x180))
+            .unwrap();
         swap_u32(map, 8 + 4 * word("name") as usize, 0);
         assert!(direct_activity_destinations(&doc(&unmapped)).is_err());
         assert_eq!(inspect_manifest(&doc(&unmapped)), inspect_manifest(&xml));
@@ -1243,17 +1310,37 @@ mod tests {
         let index = find(&pool, &duplicate_doc, 0x103, "application");
         duplicate_doc.splice(index..index, duplicate);
         assert!(direct_activity_destinations(&doc(&duplicate_doc)).is_err());
-        assert_eq!(inspect_manifest(&doc(&duplicate_doc)), inspect_manifest(&xml));
+        assert_eq!(
+            inspect_manifest(&doc(&duplicate_doc)),
+            inspect_manifest(&xml)
+        );
 
         let app = find(&pool, &chunks, 0x102, "application");
         let mut app_disabled = chunks.clone();
-        push_attr(&mut app_disabled[app], &attr(android, word("enabled"), NO, 0x12, 0));
-        assert!(direct_activity_destinations(&doc(&app_disabled)).unwrap().is_empty());
+        push_attr(
+            &mut app_disabled[app],
+            &attr(android, word("enabled"), NO, 0x12, 0),
+        );
+        assert!(
+            direct_activity_destinations(&doc(&app_disabled))
+                .unwrap()
+                .is_empty()
+        );
         push_attr(
             &mut chunks[app],
-            &attr(android, word("permission"), NO, 3, word("example.DESTINATION_PERMISSION")),
+            &attr(
+                android,
+                word("permission"),
+                NO,
+                3,
+                word("example.DESTINATION_PERMISSION"),
+            ),
         );
-        assert!(direct_activity_destinations(&doc(&chunks)).unwrap().is_empty());
+        assert!(
+            direct_activity_destinations(&doc(&chunks))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(inspect_manifest(&doc(&chunks)), inspect_manifest(&xml));
     }
 

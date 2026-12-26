@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 #[cfg(test)]
+#[rustfmt::skip]
 #[path = "../fixtures/owned_jni_long/linked_test.rs"]
 mod owned_garden_jlong;
 
@@ -80,7 +81,10 @@ fn decode_zstd_raw_or_rle_frame(src: &[u8]) -> Result<(Vec<u8>, usize), ()> {
         }
         match block_type {
             0 => {
-                let end = pos.checked_add(block_size).filter(|&e| e <= src.len()).ok_or(())?;
+                let end = pos
+                    .checked_add(block_size)
+                    .filter(|&e| e <= src.len())
+                    .ok_or(())?;
                 out.extend_from_slice(&src[pos..end]);
                 pos = end;
             }
@@ -454,6 +458,41 @@ impl<'a> DexImage<'a> {
         Ok(FieldSig { class, name, ty })
     }
 
+    fn find_field_typed(
+        &self,
+        class: &str,
+        name: &str,
+        ty: &str,
+        is_static: bool,
+    ) -> Result<bool, ProbeError> {
+        let Some(meta) = self.classes.get(class) else {
+            return Ok(false);
+        };
+        if meta.class_data_off == 0 {
+            return Ok(false);
+        }
+        let mut p = meta.class_data_off;
+        let sf = uleb128(self.b, &mut p)? as usize;
+        let inf = uleb128(self.b, &mut p)? as usize;
+        let _dm = uleb128(self.b, &mut p)?;
+        let _vm = uleb128(self.b, &mut p)?;
+        for (group_static, count) in [(true, sf), (false, inf)] {
+            let mut fid = 0u32;
+            for _ in 0..count {
+                fid = fid
+                    .checked_add(uleb128(self.b, &mut p)?)
+                    .ok_or_else(|| ProbeError("field_idx overflow".into()))?;
+                let access = uleb128(self.b, &mut p)?;
+                let fsig = self.field_sig(fid as usize)?;
+                let acc_static = (access & ACC_STATIC) != 0 || group_static;
+                if fsig.name == name && fsig.ty == ty && acc_static == is_static {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn find_field(&self, class: &str, name: &str) -> Result<Option<(String, u32)>, ProbeError> {
         let Some(meta) = self.classes.get(class) else {
             return Ok(None);
@@ -710,6 +749,7 @@ impl Value {
     }
 }
 
+#[derive(Clone)]
 struct HeapArr {
     desc: String,
     is_wide: bool,
@@ -1600,6 +1640,10 @@ struct Vm<'a> {
     application_obj: Option<usize>,
     loaded_jni_libs: std::collections::HashSet<String>,
     jni_bridges: Vec<crate::bionic_jni_bridge::BionicJniBridge>,
+    jni_synced_prim_arrays: Vec<(usize, usize, String, u64)>,
+    jni_synced_obj_arrays: Vec<(usize, usize, u64)>,
+    jni_reentry_depth: usize,
+    last_jni_thrown: Option<(String, String, Value)>,
     pending_exception: Option<Value>,
     stop: Option<ProbeStop>,
 }
@@ -1858,6 +1902,10 @@ impl<'a> Vm<'a> {
             application_obj: None,
             loaded_jni_libs: std::collections::HashSet::new(),
             jni_bridges: Vec::new(),
+            jni_synced_prim_arrays: Vec::new(),
+            jni_synced_obj_arrays: Vec::new(),
+            jni_reentry_depth: 0,
+            last_jni_thrown: None,
             pending_exception: None,
             stop: None,
         })
@@ -2103,7 +2151,10 @@ impl<'a> Vm<'a> {
             || self
                 .heap
                 .get(pid)
-                .and_then(|o| o.fields.get(&("Landroid/view/View;".to_owned(), "id".into())))
+                .and_then(|o| {
+                    o.fields
+                        .get(&("Landroid/view/View;".to_owned(), "id".into()))
+                })
                 .map(Value::as_i32)
                 == Some(0x0102_0002)
     }
@@ -2289,14 +2340,10 @@ impl<'a> Vm<'a> {
             | "Ljava/lang/Enum;" => Some("Ljava/lang/Object;"),
             "Ljava/io/ByteArrayInputStream;"
             | "Ljava/io/FilterInputStream;"
-            | "Ljava/io/DataInputStream;" => {
-                Some("Ljava/io/InputStream;")
-            }
+            | "Ljava/io/DataInputStream;" => Some("Ljava/io/InputStream;"),
             "Ljava/io/ByteArrayOutputStream;"
             | "Ljava/io/FilterOutputStream;"
-            | "Ljava/io/DataOutputStream;" => {
-                Some("Ljava/io/OutputStream;")
-            }
+            | "Ljava/io/DataOutputStream;" => Some("Ljava/io/OutputStream;"),
             "Ljava/nio/ByteBuffer;" => Some("Ljava/nio/Buffer;"),
             "Ljavax/net/ssl/X509TrustManager;" => Some("Ljavax/net/ssl/TrustManager;"),
             "Ljavax/net/ssl/SSLException;" => Some("Ljava/io/IOException;"),
@@ -13867,9 +13914,7 @@ impl<'a> Vm<'a> {
                         }
                         self.value_to_java_string(src)
                     }
-                    "([B)V"
-                    | "([BLjava/nio/charset/Charset;)V"
-                    | "([BLjava/lang/String;)V" => {
+                    "([B)V" | "([BLjava/nio/charset/Charset;)V" | "([BLjava/lang/String;)V" => {
                         let Some(Value::Arr(aid)) = args.get(1) else {
                             let exc = self.alloc_exception(
                                 "Ljava/lang/NullPointerException;",
@@ -14021,11 +14066,7 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
             }
-            (
-                "Ljava/nio/charset/Charset;",
-                "defaultCharset",
-                "()Ljava/nio/charset/Charset;",
-            ) => {
+            ("Ljava/nio/charset/Charset;", "defaultCharset", "()Ljava/nio/charset/Charset;") => {
                 let cid = self.alloc("Ljava/nio/charset/Charset;")?;
                 if let Some(obj) = self.heap.get_mut(cid) {
                     obj.text = Some("UTF-8".into());
@@ -14040,18 +14081,15 @@ impl<'a> Vm<'a> {
                 let ok = matches!(args.first(), Some(Value::Str(s)) if !s.is_empty());
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(ok))))));
             }
-            (
-                "Ljava/nio/charset/Charset;",
-                "name" | "displayName",
-                "()Ljava/lang/String;",
-            ) => {
+            ("Ljava/nio/charset/Charset;", "name" | "displayName", "()Ljava/lang/String;") => {
                 let name = args
                     .first()
                     .and_then(|v| match v {
-                        Value::Obj(id) => self.heap.get(*id)?.fields.get(&(
-                            "Ljava/nio/charset/Charset;".into(),
-                            "name".into(),
-                        )),
+                        Value::Obj(id) => self
+                            .heap
+                            .get(*id)?
+                            .fields
+                            .get(&("Ljava/nio/charset/Charset;".into(), "name".into())),
                         _ => None,
                     })
                     .and_then(|v| match v {
@@ -14106,10 +14144,8 @@ impl<'a> Vm<'a> {
                 | "(Ljava/lang/String;I)Ljava/lang/String;",
             ) => {
                 let Some(Value::Str(s)) = args.first().cloned() else {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "IDN(null)",
-                    )?;
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "IDN(null)")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(s)))));
@@ -18090,8 +18126,7 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
             (
-                "Ljava/util/concurrent/locks/ReentrantLock;"
-                | "Ljava/util/concurrent/locks/Lock;",
+                "Ljava/util/concurrent/locks/ReentrantLock;" | "Ljava/util/concurrent/locks/Lock;",
                 "newCondition",
                 "()Ljava/util/concurrent/locks/Condition;",
             ) => {
@@ -18112,11 +18147,7 @@ impl<'a> Vm<'a> {
             ) => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
-            (
-                "Ljava/util/concurrent/locks/Condition;",
-                "awaitNanos",
-                "(J)J",
-            ) => {
+            ("Ljava/util/concurrent/locks/Condition;", "awaitNanos", "(J)J") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
             }
             (
@@ -18141,7 +18172,10 @@ impl<'a> Vm<'a> {
             ) => {
                 let v = arg_wide(args, 0) as i64;
                 let (secs, nanos): (i64, i32) = match (sig.name.as_str(), sig.proto.as_str()) {
-                    ("ofNanos", _) => (v.div_euclid(1_000_000_000), v.rem_euclid(1_000_000_000) as i32),
+                    ("ofNanos", _) => (
+                        v.div_euclid(1_000_000_000),
+                        v.rem_euclid(1_000_000_000) as i32,
+                    ),
                     ("ofMillis", _) => (
                         v.div_euclid(1_000),
                         (v.rem_euclid(1_000) as i32) * 1_000_000,
@@ -18164,8 +18198,7 @@ impl<'a> Vm<'a> {
                     let c = "Ljava/time/Duration;".to_owned();
                     o.fields
                         .insert((c.clone(), "seconds".into()), Value::Wide(secs as u64));
-                    o.fields
-                        .insert((c, "nanos".into()), Value::Int(nanos));
+                    o.fields.insert((c, "nanos".into()), Value::Int(nanos));
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(did)))));
             }
@@ -18176,10 +18209,8 @@ impl<'a> Vm<'a> {
                 _,
             ) => {
                 let Some(&Value::Obj(did)) = args.first() else {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "Duration null",
-                    )?;
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Duration null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let c = "Ljava/time/Duration;".to_owned();
@@ -18252,11 +18283,7 @@ impl<'a> Vm<'a> {
                     _ => {}
                 }
             }
-            (
-                "Ljava/time/Instant;",
-                "now" | "ofEpochMilli" | "ofEpochSecond",
-                _,
-            ) => {
+            ("Ljava/time/Instant;", "now" | "ofEpochMilli" | "ofEpochSecond", _) => {
                 let ms: i64 = match (sig.name.as_str(), sig.proto.as_str()) {
                     ("now", _) => (1_000u64.saturating_add(self.steps)) as i64,
                     ("ofEpochMilli", _) => arg_wide(args, 0) as i64,
@@ -18283,10 +18310,8 @@ impl<'a> Vm<'a> {
                 _,
             ) => {
                 let Some(&Value::Obj(iid)) = args.first() else {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "Instant null",
-                    )?;
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "Instant null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let ms = self.heap[iid]
@@ -19017,18 +19042,12 @@ impl<'a> Vm<'a> {
             | ("Landroid/net/NetworkRequest$Builder;", "<init>", _) => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            (
-                "Landroid/net/NetworkRequest$Builder;",
-                "build",
-                "()Landroid/net/NetworkRequest;",
-            ) => {
+            ("Landroid/net/NetworkRequest$Builder;", "build", "()Landroid/net/NetworkRequest;") => {
                 let nid = self.alloc("Landroid/net/NetworkRequest;")?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(nid)))));
             }
             ("Landroid/net/NetworkRequest$Builder;", _, _)
-                if sig
-                    .proto
-                    .ends_with("Landroid/net/NetworkRequest$Builder;") =>
+                if sig.proto.ends_with("Landroid/net/NetworkRequest$Builder;") =>
             {
                 return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
@@ -23872,11 +23891,7 @@ impl<'a> Vm<'a> {
             | ("Ljava/io/OutputStream;", "flush", "()V") => {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            (
-                "Ljava/io/DataOutputStream;",
-                "<init>",
-                "(Ljava/io/OutputStream;)V",
-            ) => {
+            ("Ljava/io/DataOutputStream;", "<init>", "(Ljava/io/OutputStream;)V") => {
                 if let Some(&Value::Obj(oid)) = args.first()
                     && let Some(o) = self.heap.get_mut(oid)
                 {
@@ -23889,18 +23904,8 @@ impl<'a> Vm<'a> {
             }
             (
                 "Ljava/io/DataOutputStream;",
-                "write"
-                | "writeBoolean"
-                | "writeByte"
-                | "writeShort"
-                | "writeChar"
-                | "writeInt"
-                | "writeLong"
-                | "writeFloat"
-                | "writeDouble"
-                | "writeUTF"
-                | "flush"
-                | "close"
+                "write" | "writeBoolean" | "writeByte" | "writeShort" | "writeChar" | "writeInt"
+                | "writeLong" | "writeFloat" | "writeDouble" | "writeUTF" | "flush" | "close"
                 | "size",
                 _,
             ) => {
@@ -24021,11 +24026,7 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            (
-                "Ljava/io/DataInputStream;",
-                "<init>",
-                "(Ljava/io/InputStream;)V",
-            ) => {
+            ("Ljava/io/DataInputStream;", "<init>", "(Ljava/io/InputStream;)V") => {
                 if let Some(&Value::Obj(oid)) = args.first()
                     && let Some(o) = self.heap.get_mut(oid)
                 {
@@ -24037,17 +24038,8 @@ impl<'a> Vm<'a> {
             }
             (
                 "Ljava/io/DataInputStream;",
-                "readBoolean"
-                | "readByte"
-                | "readUnsignedByte"
-                | "readShort"
-                | "readUnsignedShort"
-                | "readInt"
-                | "readLong"
-                | "readFloat"
-                | "readDouble"
-                | "readUTF"
-                | "close",
+                "readBoolean" | "readByte" | "readUnsignedByte" | "readShort" | "readUnsignedShort"
+                | "readInt" | "readLong" | "readFloat" | "readDouble" | "readUTF" | "close",
                 _,
             ) => {
                 if sig.name == "close" {
@@ -24060,17 +24052,14 @@ impl<'a> Vm<'a> {
                     )?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
-                let inner_oid = match self
-                    .heap
-                    .get(oid)
-                    .and_then(|o| o.fields.get(&("Ljava/io/DataInputStream;".into(), "in".into())))
-                {
+                let inner_oid = match self.heap.get(oid).and_then(|o| {
+                    o.fields
+                        .get(&("Ljava/io/DataInputStream;".into(), "in".into()))
+                }) {
                     Some(Value::Obj(id)) => *id,
                     _ => {
-                        let exc = self.alloc_exception(
-                            "Ljava/io/IOException;",
-                            "DataInputStream closed",
-                        )?;
+                        let exc = self
+                            .alloc_exception("Ljava/io/IOException;", "DataInputStream closed")?;
                         return Ok(Some(CallOutcome::Thrown(exc)));
                     }
                 };
@@ -24121,9 +24110,9 @@ impl<'a> Vm<'a> {
                     "readUnsignedShort" => {
                         Value::Int(i32::from(u16::from_be_bytes([head[0], head[1]])))
                     }
-                    "readInt" | "readFloat" => Value::Int(i32::from_be_bytes([
-                        head[0], head[1], head[2], head[3],
-                    ])),
+                    "readInt" | "readFloat" => {
+                        Value::Int(i32::from_be_bytes([head[0], head[1], head[2], head[3]]))
+                    }
                     "readLong" | "readDouble" => Value::Wide(u64::from_be_bytes([
                         head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
                     ])),
@@ -24140,27 +24129,17 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(val))));
             }
-            (
-                "Ljava/io/FilterInputStream;",
-                "<init>",
-                "(Ljava/io/InputStream;)V",
-            ) => {
+            ("Ljava/io/FilterInputStream;", "<init>", "(Ljava/io/InputStream;)V") => {
                 if let Some(&Value::Obj(oid)) = args.first() {
                     let inner = args.get(1).cloned().unwrap_or(Value::Null);
                     if let Some(obj) = self.heap.get_mut(oid) {
-                        obj.fields.insert(
-                            ("Ljava/io/FilterInputStream;".into(), "in".into()),
-                            inner,
-                        );
+                        obj.fields
+                            .insert(("Ljava/io/FilterInputStream;".into(), "in".into()), inner);
                     }
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            (
-                "Ljava/io/ByteArrayInputStream;",
-                "<init>",
-                "([B)V" | "([BII)V",
-            ) => {
+            ("Ljava/io/ByteArrayInputStream;", "<init>", "([B)V" | "([BII)V") => {
                 let Some(&Value::Obj(oid)) = args.first() else {
                     return Ok(Some(CallOutcome::Returned(None)));
                 };
@@ -24187,9 +24166,12 @@ impl<'a> Vm<'a> {
                 };
                 if let Some(obj) = self.heap.get_mut(oid) {
                     let c = "Ljava/io/ByteArrayInputStream;".to_owned();
-                    obj.fields.insert((c.clone(), "buf".into()), Value::Arr(aid));
-                    obj.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
-                    obj.fields.insert((c.clone(), "end".into()), Value::Int(end));
+                    obj.fields
+                        .insert((c.clone(), "buf".into()), Value::Arr(aid));
+                    obj.fields
+                        .insert((c.clone(), "pos".into()), Value::Int(pos));
+                    obj.fields
+                        .insert((c.clone(), "end".into()), Value::Int(end));
                     obj.fields.insert((c, "mark".into()), Value::Int(pos));
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
@@ -24323,9 +24305,8 @@ impl<'a> Vm<'a> {
                                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
                             }
                             let n = len.min(end - pos) as usize;
-                            let slice: Vec<Value> = self.arrays[src_aid].items
-                                [pos as usize..pos as usize + n]
-                                .to_vec();
+                            let slice: Vec<Value> =
+                                self.arrays[src_aid].items[pos as usize..pos as usize + n].to_vec();
                             self.arrays[dst_aid].items[off as usize..off as usize + n]
                                 .clone_from_slice(&slice);
                             pos += n as i32;
@@ -24342,8 +24323,12 @@ impl<'a> Vm<'a> {
                         return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
                     }
                     ("mark", "(I)V") => return Ok(Some(CallOutcome::Returned(None))),
-                    ("skip", "(J)J") => return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0))))),
-                    ("read", "()I") => return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1))))),
+                    ("skip", "(J)J") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Wide(0)))));
+                    }
+                    ("read", "()I") => {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(-1)))));
+                    }
                     ("read", "([B)I" | "([BII)I") => {
                         let len = if sig.proto == "([BII)I" {
                             args.get(3).map_or(0, Value::as_i32)
@@ -24438,7 +24423,10 @@ impl<'a> Vm<'a> {
                         self.arrays[aid].items = items;
                         return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
                     }
-                    ("toString", "()Ljava/lang/String;" | "(Ljava/lang/String;)Ljava/lang/String;") => {
+                    (
+                        "toString",
+                        "()Ljava/lang/String;" | "(Ljava/lang/String;)Ljava/lang/String;",
+                    ) => {
                         let raw: Vec<u8> = self
                             .lists
                             .get(&oid)
@@ -24477,7 +24465,8 @@ impl<'a> Vm<'a> {
                 if let Some(o) = self.heap.get_mut(bid) {
                     o.fields.insert((c.clone(), "arr".into()), Value::Arr(aid));
                     o.fields.insert((c.clone(), "pos".into()), Value::Int(0));
-                    o.fields.insert((c.clone(), "limit".into()), Value::Int(cap));
+                    o.fields
+                        .insert((c.clone(), "limit".into()), Value::Int(cap));
                     o.fields.insert((c.clone(), "cap".into()), Value::Int(cap));
                     o.fields
                         .insert((c.clone(), "direct".into()), Value::Int(direct));
@@ -24517,7 +24506,8 @@ impl<'a> Vm<'a> {
                 if let Some(o) = self.heap.get_mut(bid) {
                     o.fields.insert((c.clone(), "arr".into()), Value::Arr(aid));
                     o.fields.insert((c.clone(), "pos".into()), Value::Int(pos));
-                    o.fields.insert((c.clone(), "limit".into()), Value::Int(lim));
+                    o.fields
+                        .insert((c.clone(), "limit".into()), Value::Int(lim));
                     o.fields.insert((c.clone(), "cap".into()), Value::Int(cap));
                     o.fields.insert((c.clone(), "direct".into()), Value::Int(0));
                     o.fields.insert((c, "le".into()), Value::Int(0));
@@ -24527,16 +24517,14 @@ impl<'a> Vm<'a> {
             (
                 "Ljava/nio/ByteBuffer;" | "Ljava/nio/Buffer;",
                 "hasArray" | "array" | "arrayOffset" | "isDirect" | "capacity" | "position"
-                | "limit" | "remaining" | "hasRemaining" | "clear" | "flip" | "rewind"
-                | "order" | "get" | "put" | "getInt" | "putInt" | "getLong" | "putLong"
-                | "getShort" | "putShort" | "duplicate" | "slice" | "asReadOnlyBuffer",
+                | "limit" | "remaining" | "hasRemaining" | "clear" | "flip" | "rewind" | "order"
+                | "get" | "put" | "getInt" | "putInt" | "getLong" | "putLong" | "getShort"
+                | "putShort" | "duplicate" | "slice" | "asReadOnlyBuffer",
                 _,
             ) => {
                 let Some(&Value::Obj(bid)) = args.first() else {
-                    let exc = self.alloc_exception(
-                        "Ljava/lang/NullPointerException;",
-                        "ByteBuffer null",
-                    )?;
+                    let exc = self
+                        .alloc_exception("Ljava/lang/NullPointerException;", "ByteBuffer null")?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
                 let c = "Ljava/nio/ByteBuffer;".to_owned();
@@ -24687,10 +24675,7 @@ impl<'a> Vm<'a> {
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bo)))));
                     }
-                    (
-                        "duplicate" | "slice" | "asReadOnlyBuffer",
-                        "()Ljava/nio/ByteBuffer;",
-                    ) => {
+                    ("duplicate" | "slice" | "asReadOnlyBuffer", "()Ljava/nio/ByteBuffer;") => {
                         let nb = self.alloc("Ljava/nio/ByteBuffer;")?;
                         if let Some(o) = self.heap.get_mut(nb) {
                             if let Some(aid) = aid_opt {
@@ -24719,8 +24704,7 @@ impl<'a> Vm<'a> {
                         }
                         let v = self.arrays[aid].items[pos as usize].as_i32() as i8;
                         if let Some(o) = self.heap.get_mut(bid) {
-                            o.fields
-                                .insert((c, "pos".into()), Value::Int(pos + 1));
+                            o.fields.insert((c, "pos".into()), Value::Int(pos + 1));
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(v))))));
                     }
@@ -24771,8 +24755,7 @@ impl<'a> Vm<'a> {
                                 .clone_from_slice(&slice);
                         }
                         if let Some(o) = self.heap.get_mut(bid) {
-                            o.fields
-                                .insert((c, "pos".into()), Value::Int(pos + len));
+                            o.fields.insert((c, "pos".into()), Value::Int(pos + len));
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
                     }
@@ -24789,8 +24772,7 @@ impl<'a> Vm<'a> {
                             self.arrays[aid].items[pos as usize] = Value::Int(i32::from(v));
                         }
                         if let Some(o) = self.heap.get_mut(bid) {
-                            o.fields
-                                .insert((c, "pos".into()), Value::Int(pos + 1));
+                            o.fields.insert((c, "pos".into()), Value::Int(pos + 1));
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
                     }
@@ -24841,8 +24823,7 @@ impl<'a> Vm<'a> {
                                 .clone_from_slice(&slice);
                         }
                         if let Some(o) = self.heap.get_mut(bid) {
-                            o.fields
-                                .insert((c, "pos".into()), Value::Int(pos + len));
+                            o.fields.insert((c, "pos".into()), Value::Int(pos + len));
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(bid)))));
                     }
@@ -24856,11 +24837,9 @@ impl<'a> Vm<'a> {
             ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(4096)))));
             }
-            (
-                "Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;",
-                "createDStream",
-                "()J",
-            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+            ("Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;", "createDStream", "()J")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(1)))));
             }
             (
@@ -24906,10 +24885,10 @@ impl<'a> Vm<'a> {
                         Value::Wide(w) => *w as usize,
                         _ => v.as_i32().max(0) as usize,
                     });
-                let src_end = (src_sz_v.as_i32().max(0) as usize)
-                    .min(self.arrays[src_aid].items.len());
-                let dst_end = (dst_sz_v.as_i32().max(0) as usize)
-                    .min(self.arrays[dst_aid].items.len());
+                let src_end =
+                    (src_sz_v.as_i32().max(0) as usize).min(self.arrays[src_aid].items.len());
+                let dst_end =
+                    (dst_sz_v.as_i32().max(0) as usize).min(self.arrays[dst_aid].items.len());
                 if src_pos > src_end || dst_pos > dst_end {
                     return Ok(Some(CallOutcome::Returned(Some(Value::Int(-20)))));
                 }
@@ -24935,8 +24914,7 @@ impl<'a> Vm<'a> {
                         (zc.clone(), "dstPos".into()),
                         Value::Wide((dst_pos + decoded.len()) as u64),
                     );
-                    o.fields
-                        .insert((zc, "frameFinished".into()), Value::Int(1));
+                    o.fields.insert((zc, "frameFinished".into()), Value::Int(1));
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
@@ -24953,10 +24931,7 @@ impl<'a> Vm<'a> {
             }
             ("Lcom/github/luben/zstd/Zstd;", name, "()J")
                 if name.starts_with("err")
-                    && archive_has_entry(
-                        self.archive,
-                        b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so",
-                    ) =>
+                    && archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
             {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(
                     (-20i64) as u64,
@@ -24969,11 +24944,9 @@ impl<'a> Vm<'a> {
                     args, 0,
                 ))))));
             }
-            (
-                "Lcom/github/luben/zstd/Zstd;",
-                "getErrorName",
-                "(J)Ljava/lang/String;",
-            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+            ("Lcom/github/luben/zstd/Zstd;", "getErrorName", "(J)Ljava/lang/String;")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Str(
                     "zstd error".into(),
                 )))));
@@ -24988,11 +24961,9 @@ impl<'a> Vm<'a> {
                 let code = if dict_sz <= 0 { 0 } else { -20 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(code)))));
             }
-            (
-                "Lcom/github/luben/zstd/Zstd;",
-                "setRefMultipleDDicts",
-                "(JZ)I",
-            ) if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") => {
+            ("Lcom/github/luben/zstd/Zstd;", "setRefMultipleDDicts", "(JZ)I")
+                if archive_has_entry(self.archive, b"lib/arm64-v8a/libzstd-jni-1.5.7-6.so") =>
+            {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
             ("Ljava/util/concurrent/CompletableFuture;", "<init>", "()V") => {
@@ -25171,7 +25142,8 @@ impl<'a> Vm<'a> {
                         }
                         let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
                         if let Some(o) = self.heap.get_mut(next_id) {
-                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields
+                                .insert((c.clone(), "done".into()), Value::Int(done));
                             o.fields.insert((c, "val".into()), Value::Null);
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
@@ -25201,7 +25173,8 @@ impl<'a> Vm<'a> {
                         }
                         let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
                         if let Some(o) = self.heap.get_mut(next_id) {
-                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields
+                                .insert((c.clone(), "done".into()), Value::Int(done));
                             o.fields.insert((c, "val".into()), Value::Null);
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
@@ -25209,7 +25182,8 @@ impl<'a> Vm<'a> {
                     _ => {
                         let next_id = self.alloc("Ljava/util/concurrent/CompletableFuture;")?;
                         if let Some(o) = self.heap.get_mut(next_id) {
-                            o.fields.insert((c.clone(), "done".into()), Value::Int(done));
+                            o.fields
+                                .insert((c.clone(), "done".into()), Value::Int(done));
                             o.fields.insert((c, "val".into()), val);
                         }
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(next_id)))));
@@ -27421,11 +27395,7 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
-            (
-                "Ljava/util/UUID;",
-                "fromString",
-                "(Ljava/lang/String;)Ljava/util/UUID;",
-            ) => {
+            ("Ljava/util/UUID;", "fromString", "(Ljava/lang/String;)Ljava/util/UUID;") => {
                 let Some(Value::Str(s)) = args.first() else {
                     let exc = self.alloc_exception(
                         "Ljava/lang/NullPointerException;",
@@ -30091,8 +30061,8 @@ impl<'a> Vm<'a> {
                     if let Some(r) = args.get(1).cloned()
                         && !r.is_null_ref()
                     {
-                        let is_callable =
-                            sig.proto == "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;";
+                        let is_callable = sig.proto
+                            == "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;";
                         let res_val = if sig.proto
                             == "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;"
                         {
@@ -30102,9 +30072,11 @@ impl<'a> Vm<'a> {
                         };
                         if let Some(fobj) = self.heap.get_mut(fid) {
                             if is_callable {
-                                fobj.fields.insert((ft_cls.to_owned(), "callable".into()), r);
+                                fobj.fields
+                                    .insert((ft_cls.to_owned(), "callable".into()), r);
                             } else {
-                                fobj.fields.insert((ft_cls.to_owned(), "runnable".into()), r);
+                                fobj.fields
+                                    .insert((ft_cls.to_owned(), "runnable".into()), r);
                                 fobj.fields
                                     .insert((ft_cls.to_owned(), "result".into()), res_val);
                             }
@@ -30754,9 +30726,7 @@ impl<'a> Vm<'a> {
                     }
                     cur = sup;
                 }
-                if search_class == "Ljava/lang/Runnable;"
-                    && sig.name == "run"
-                    && sig.proto == "()V"
+                if search_class == "Ljava/lang/Runnable;" && sig.name == "run" && sig.proto == "()V"
                 {
                     return Ok(CallOutcome::Returned(None));
                 }
@@ -32288,7 +32258,8 @@ impl<'a> Vm<'a> {
                                 let did = self.alloc("Ljava/time/Duration;")?;
                                 if let Some(o) = self.heap.get_mut(did) {
                                     let c = "Ljava/time/Duration;".to_owned();
-                                    o.fields.insert((c.clone(), "seconds".into()), Value::Wide(0));
+                                    o.fields
+                                        .insert((c.clone(), "seconds".into()), Value::Wide(0));
                                     o.fields.insert((c, "nanos".into()), Value::Int(0));
                                 }
                                 Value::Obj(did)
@@ -33151,12 +33122,7 @@ impl<'a> Vm<'a> {
                     let desc = self
                         .value_class_desc(&exc)
                         .unwrap_or_else(|| "exception".into());
-                    self.stop_at(
-                        &cls,
-                        mname,
-                        0,
-                        format!("unhandled exception {desc}"),
-                    );
+                    self.stop_at(&cls, mname, 0, format!("unhandled exception {desc}"));
                     break;
                 }
             }
@@ -33284,8 +33250,8 @@ impl ProbeSession {
                     if fuel == 0 || fuel > MAX_FUEL {
                         return err("fuel must be between 1 and 1000000");
                     }
-                    let set = DexSet::load(&archive)
-                        .map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
+                    let set =
+                        DexSet::load(&archive).map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
                     let mut images = Vec::with_capacity(set.units().len());
                     for unit in set.units() {
                         images.push(DexImage::parse(unit.ordinal, unit.bytes.as_ref())?);
@@ -33582,20 +33548,14 @@ fn push_inflated_ui_boxes(
     spinner_anchor: &mut Option<(i32, i32, f32)>,
 ) {
     use crate::guest_gles_bridge::UiBox;
-    if !is_node_scene_visible(node)
-        || boxes.len() >= 64
-        || depth > 14
-        || w < 8
-        || h < 10
-    {
+    if !is_node_scene_visible(node) || boxes.len() >= 64 || depth > 14 || w < 8 || h < 10 {
         return;
     }
     let short_tag = node.tag.rsplit('.').next().unwrap_or(&node.tag);
     let is_button = short_tag.contains("Button");
     let is_input = short_tag.contains("EditText") || short_tag.contains("UrlBar");
     let is_text = short_tag.contains("TextView") || is_input;
-    let is_progress =
-        short_tag.contains("ProgressBar") || short_tag.contains("AnimatingView");
+    let is_progress = short_tag.contains("ProgressBar") || short_tag.contains("AnimatingView");
     let is_image = short_tag.contains("ImageView");
     let is_surface = short_tag == "CompositorViewHolder"
         || short_tag == "SurfaceView"
@@ -33703,14 +33663,12 @@ fn push_inflated_ui_boxes(
     } else {
         truncate_ui_ascii(short_tag, max_label_chars)
     };
-    let text_rgba = if is_input
-        && node.text.as_deref().is_none_or(str::is_empty)
-        && node.hint.is_some()
-    {
-        [170, 206, 240, 255]
-    } else {
-        [240, 246, 255, 255]
-    };
+    let text_rgba =
+        if is_input && node.text.as_deref().is_none_or(str::is_empty) && node.hint.is_some() {
+            [170, 206, 240, 255]
+        } else {
+            [240, 246, 255, 255]
+        };
     boxes.push(UiBox {
         x,
         y,
@@ -33748,7 +33706,8 @@ fn push_inflated_ui_boxes(
                 || st.contains("UrlBar")
                 || st.contains("EditText")
                 || c.layout_width.as_deref() == Some("match_parent")
-                || (c.layout_width.as_deref() == Some("0dp") && (st.contains("Text") || !c.children.is_empty()))
+                || (c.layout_width.as_deref() == Some("0dp")
+                    && (st.contains("Text") || !c.children.is_empty()))
         };
         let flex_count = visible_children.iter().filter(|c| is_flex(c)).count() as i32;
         let fixed_slots: i32 = visible_children
@@ -33759,10 +33718,8 @@ fn push_inflated_ui_boxes(
         let gap = 4;
         let total_gaps = gap * (child_count - 1).max(0);
         let avail_w = (inner_w - total_gaps).max(8);
-        let unit_compact_w =
-            (avail_w / (fixed_slots + flex_count * 3).max(1)).clamp(24, 68);
-        let use_flex = flex_count > 0
-            && avail_w > fixed_slots * unit_compact_w + flex_count * 32;
+        let unit_compact_w = (avail_w / (fixed_slots + flex_count * 3).max(1)).clamp(24, 68);
+        let use_flex = flex_count > 0 && avail_w > fixed_slots * unit_compact_w + flex_count * 32;
         let flex_w = if use_flex {
             (avail_w - fixed_slots * unit_compact_w) / flex_count
         } else {
@@ -34167,8 +34124,7 @@ impl ApkUiController {
                 })
             })
             .or_else(|| self.find_focused_box());
-        self.base_canvas
-            .resize((width * height * 4) as usize, 0);
+        self.base_canvas.resize((width * height * 4) as usize, 0);
         self.redraw_base_canvas();
     }
 
@@ -34201,14 +34157,9 @@ impl ApkUiController {
     }
 
     fn redraw_base_canvas(&mut self) {
-        use crate::guest_gles_bridge::{
-            fill_rect_rgba8, render_ui_boxes_rgba8, stroke_rect_rgba8,
-        };
+        use crate::guest_gles_bridge::{fill_rect_rgba8, render_ui_boxes_rgba8, stroke_rect_rgba8};
         let mut active = self.scene.boxes.clone();
-        if let Some(idx) = self
-            .selected_box
-            .filter(|&i| i > 0 && i + 1 < active.len())
-        {
+        if let Some(idx) = self.selected_box.filter(|&i| i > 0 && i + 1 < active.len()) {
             active[idx].border_rgba = [255, 214, 74, 255];
         }
         let focused_idx = self.find_focused_box();
@@ -34338,7 +34289,9 @@ impl ApkUiController {
                             .skip(1)
                             .take(widget_count)
                             .rev()
-                            .find(|(_, b)| px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h)
+                            .find(|(_, b)| {
+                                px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h
+                            })
                     })
                     .map(|(i, _)| i);
                 let Some(hit_idx) = hit else {
@@ -34771,9 +34724,21 @@ impl<'a> Vm<'a> {
                 return Ok(JniDsoLoadResult::FallbackStub);
             }
         }
-        let onload_ver = match bridge.call_jni_onload(INLINE_JNI_CALL_BUDGET) {
+        let b_idx = self.jni_bridges.len();
+        self.jni_bridges.push(bridge);
+        self.jni_reentry_depth += 1;
+        let onload_res =
+            BionicJniBridge::call_jni_onload_with_host(self, b_idx, INLINE_JNI_CALL_BUDGET);
+        self.jni_reentry_depth -= 1;
+        self.sync_jni_arrays_from_bridge(b_idx);
+        if self.jni_reentry_depth == 0 {
+            self.jni_synced_prim_arrays.clear();
+            self.jni_synced_obj_arrays.clear();
+        }
+        let onload_ver = match onload_res {
             Ok(opt) => opt.map(|(v, _)| v),
             Err(BridgeError::InvalidJniOnLoadVersion(bad)) => {
+                self.jni_bridges.pop();
                 let exc = self.alloc_exception(
                     "Ljava/lang/UnsatisfiedLinkError;",
                     &format!("JNI_OnLoad returned unsupported version {bad:#x} in {dso_soname}"),
@@ -34781,6 +34746,7 @@ impl<'a> Vm<'a> {
                 return Ok(JniDsoLoadResult::Thrown(exc));
             }
             Err(e) => {
+                self.jni_bridges.pop();
                 let exc = self.alloc_exception(
                     "Ljava/lang/UnsatisfiedLinkError;",
                     &format!("JNI_OnLoad failed in {dso_soname}: {e}"),
@@ -34788,24 +34754,426 @@ impl<'a> Vm<'a> {
                 return Ok(JniDsoLoadResult::Thrown(exc));
             }
         };
-        if let Some((exc_cls, exc_msg)) = bridge
+        if let Some((exc_cls, exc_msg)) = self.jni_bridges[b_idx]
             .pending_exception()
             .map(|(c, m)| (c.to_owned(), m.to_owned()))
         {
-            bridge.clear_pending_exception();
+            self.jni_bridges[b_idx].clear_pending_exception();
+            self.jni_bridges.pop();
             let exc = self.alloc_exception(
                 "Ljava/lang/UnsatisfiedLinkError;",
                 &format!("JNI_OnLoad left pending {exc_cls}: {exc_msg}"),
             )?;
             return Ok(JniDsoLoadResult::Thrown(exc));
         }
-        let reg_cnt = bridge.registered_native_count();
+        let reg_cnt = self.jni_bridges[b_idx].registered_native_count();
         self.record_call(format!(
             "hook System.loadLibrary({lib_name:?}) -> linked {entry_path} (init_array={}, jni_onload={onload_ver:?}, registered_natives={reg_cnt})",
             init_entries.len()
         ));
-        self.jni_bridges.push(bridge);
         Ok(JniDsoLoadResult::Linked)
+    }
+
+    fn jni_name_to_desc(name: &str) -> String {
+        if name.starts_with('[') || (name.starts_with('L') && name.ends_with(';')) {
+            name.replace('.', "/")
+        } else {
+            format!("L{};", name.replace('.', "/"))
+        }
+    }
+
+    fn desc_to_jni_name(desc: &str) -> String {
+        desc.strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(desc)
+            .to_owned()
+    }
+
+    fn serialize_prim_array_bytes(harr: &HeapArr) -> Option<(usize, usize, Vec<u8>)> {
+        let elem = harr.desc.strip_prefix('[')?;
+        match elem {
+            "Z" => Some((
+                harr.items.len(),
+                1,
+                harr.items
+                    .iter()
+                    .map(|v| u8::from(v.as_i32() != 0))
+                    .collect(),
+            )),
+            "B" => Some((
+                harr.items.len(),
+                1,
+                harr.items.iter().map(|v| v.as_i32() as i8 as u8).collect(),
+            )),
+            "S" => Some((
+                harr.items.len(),
+                2,
+                harr.items
+                    .iter()
+                    .flat_map(|v| (v.as_i32() as i16).to_le_bytes())
+                    .collect(),
+            )),
+            "C" => Some((
+                harr.items.len(),
+                2,
+                harr.items
+                    .iter()
+                    .flat_map(|v| (v.as_i32() as u16).to_le_bytes())
+                    .collect(),
+            )),
+            "I" | "F" => Some((
+                harr.items.len(),
+                4,
+                harr.items
+                    .iter()
+                    .flat_map(|v| v.as_i32().to_le_bytes())
+                    .collect(),
+            )),
+            "J" | "D" => {
+                let len = if harr.is_wide {
+                    harr.wide_items.len()
+                } else {
+                    harr.items.len()
+                };
+                let bytes = if harr.is_wide {
+                    harr.wide_items
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect()
+                } else {
+                    harr.items
+                        .iter()
+                        .flat_map(|v| (v.as_i32() as i64).to_le_bytes())
+                        .collect()
+                };
+                Some((len, 8, bytes))
+            }
+            _ => None,
+        }
+    }
+
+    fn sync_jni_arrays_from_bridge(&mut self, b_idx: usize) {
+        let prim_list: Vec<(usize, String, u64)> = self
+            .jni_synced_prim_arrays
+            .iter()
+            .filter(|&&(bi, _, _, _)| bi == b_idx)
+            .map(|(_, aid, desc, h)| (*aid, desc.clone(), *h))
+            .collect();
+        for (aid, desc, jarr_h) in prim_list {
+            if let Some((len, elem_size, raw_ref)) = self
+                .jni_bridges
+                .get(b_idx)
+                .and_then(|b| b.read_prim_jarray_bytes(jarr_h))
+            {
+                let raw = raw_ref.to_vec();
+                if let Some(harr) = self.arrays.get_mut(aid) {
+                    let elem = desc.strip_prefix('[').unwrap_or("I");
+                    match (elem, elem_size) {
+                        ("Z", 1) if raw.len() == len => {
+                            for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                                *dst = Value::Int(i32::from(b != 0));
+                            }
+                        }
+                        ("B", 1) if raw.len() == len => {
+                            for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                                *dst = Value::Int(i32::from(b as i8));
+                            }
+                        }
+                        ("S", 2) if raw.len() == len * 2 => {
+                            for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                                *dst = Value::Int(i32::from(i16::from_le_bytes([ch[0], ch[1]])));
+                            }
+                        }
+                        ("C", 2) if raw.len() == len * 2 => {
+                            for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                                *dst = Value::Int(i32::from(u16::from_le_bytes([ch[0], ch[1]])));
+                            }
+                        }
+                        ("I" | "F", 4) if raw.len() == len * 4 => {
+                            for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(4)) {
+                                *dst = Value::Int(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                            }
+                        }
+                        ("J" | "D", 8) if raw.len() == len * 8 && harr.is_wide => {
+                            for (dst, ch) in harr.wide_items.iter_mut().zip(raw.chunks_exact(8)) {
+                                *dst = u64::from_le_bytes(ch.try_into().unwrap());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let obj_list: Vec<(usize, u64)> = self
+            .jni_synced_obj_arrays
+            .iter()
+            .filter(|&&(bi, _, _)| bi == b_idx)
+            .map(|&(_, aid, h)| (aid, h))
+            .collect();
+        for (aid, jarr_h) in obj_list {
+            if let Some(raw_elems) = self
+                .jni_bridges
+                .get(b_idx)
+                .and_then(|b| b.read_object_jarray(jarr_h))
+                .map(<[u64]>::to_vec)
+            {
+                let elem_desc = self
+                    .arrays
+                    .get(aid)
+                    .and_then(|a| a.desc.strip_prefix('['))
+                    .unwrap_or("Ljava/lang/Object;")
+                    .to_owned();
+                let mut mapped = Vec::with_capacity(raw_elems.len());
+                for eh in raw_elems {
+                    let mv = self
+                        .jni_raw_to_dalvik_val(b_idx, eh, &elem_desc)
+                        .unwrap_or(Value::Null);
+                    mapped.push(mv);
+                }
+                if let Some(harr) = self.arrays.get_mut(aid)
+                    && harr.items.len() == mapped.len()
+                {
+                    harr.items = mapped;
+                }
+            }
+        }
+    }
+
+    fn expose_dalvik_array_to_jni(
+        &mut self,
+        b_idx: usize,
+        aid: usize,
+    ) -> Result<u64, (String, String)> {
+        let Some(harr) = self.arrays.get(aid).cloned() else {
+            return Ok(0);
+        };
+        if let Some((len, elem_size, bytes)) = Self::serialize_prim_array_bytes(&harr) {
+            if let Some(&(_, _, _, existing_h)) = self
+                .jni_synced_prim_arrays
+                .iter()
+                .find(|&&(bi, a, _, _)| bi == b_idx && a == aid)
+            {
+                self.jni_bridges[b_idx].update_prim_jarray_bytes(existing_h, &bytes);
+                return Ok(existing_h);
+            }
+            let h = self.jni_bridges[b_idx]
+                .alloc_prim_jarray_with_bytes(len, elem_size, bytes)
+                .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), format!("{e}")))?;
+            self.jni_synced_prim_arrays.push((b_idx, aid, harr.desc, h));
+            Ok(h)
+        } else {
+            let elem_desc = harr
+                .desc
+                .strip_prefix('[')
+                .unwrap_or("Ljava/lang/Object;")
+                .to_owned();
+            let mut handles = Vec::with_capacity(harr.items.len());
+            for ev in &harr.items {
+                handles.push(self.dalvik_val_to_jni_raw(b_idx, ev, &elem_desc)?);
+            }
+            if let Some(&(_, _, existing_h)) = self
+                .jni_synced_obj_arrays
+                .iter()
+                .find(|&&(bi, a, _)| bi == b_idx && a == aid)
+            {
+                self.jni_bridges[b_idx].update_object_jarray_elems(existing_h, &handles);
+                return Ok(existing_h);
+            }
+            let h = self.jni_bridges[b_idx]
+                .alloc_object_jarray(handles)
+                .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), format!("{e}")))?;
+            self.jni_synced_obj_arrays.push((b_idx, aid, h));
+            Ok(h)
+        }
+    }
+
+    fn dalvik_val_to_jni_raw(
+        &mut self,
+        b_idx: usize,
+        val: &Value,
+        desc: &str,
+    ) -> Result<u64, (String, String)> {
+        match desc {
+            "V" => Ok(0),
+            "Z" => Ok(u64::from(val.as_i32() != 0)),
+            "B" => Ok((val.as_i32() as i8 as i64) as u64),
+            "C" => Ok(u64::from(val.as_i32() as u16)),
+            "S" => Ok((val.as_i32() as i16 as i64) as u64),
+            "I" => Ok((val.as_i32() as i64) as u64),
+            "F" => Ok(u64::from(val.as_i32() as u32)),
+            "J" | "D" => Ok(match val {
+                Value::Wide(w) => *w,
+                other => (other.as_i32() as i64) as u64,
+            }),
+            _ => {
+                if val.is_null_ref() {
+                    return Ok(0);
+                }
+                match val {
+                    Value::Str(s) => self.jni_bridges[b_idx]
+                        .alloc_jstring(s)
+                        .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), format!("{e}"))),
+                    Value::Class(cd) => {
+                        let cname = Self::desc_to_jni_name(cd);
+                        Ok(self.jni_bridges[b_idx].register_class(&cname))
+                    }
+                    Value::Arr(aid) => self.expose_dalvik_array_to_jni(b_idx, *aid),
+                    Value::Obj(oid) => {
+                        if self
+                            .heap
+                            .get(*oid)
+                            .is_some_and(|o| o.class == "Ljava/lang/String;")
+                        {
+                            let s = self.value_to_java_string(val);
+                            self.jni_bridges[b_idx].alloc_jstring(&s).map_err(|e| {
+                                ("java/lang/OutOfMemoryError".to_owned(), format!("{e}"))
+                            })
+                        } else {
+                            Ok(0x5000_0000u64 + (*oid as u64))
+                        }
+                    }
+                    other => Ok((other.as_i32() as i64) as u64),
+                }
+            }
+        }
+    }
+
+    fn jni_raw_to_dalvik_val(
+        &mut self,
+        b_idx: usize,
+        raw: u64,
+        desc: &str,
+    ) -> Result<Value, (String, String)> {
+        match desc {
+            "Z" => Ok(Value::Int(i32::from((raw & 0xff) != 0))),
+            "B" => Ok(Value::Int(i32::from(raw as i8))),
+            "C" => Ok(Value::Int(i32::from(raw as u16))),
+            "S" => Ok(Value::Int(i32::from(raw as i16))),
+            "I" => Ok(Value::Int(raw as i32)),
+            "F" => Ok(Value::Int(raw as u32 as i32)),
+            "J" | "D" => Ok(Value::Wide(raw)),
+            _ => {
+                if raw == 0 {
+                    return Ok(Value::Null);
+                }
+                if (0x5000_0000..0x5800_0000).contains(&raw) {
+                    let oid = (raw - 0x5000_0000) as usize;
+                    if oid < self.heap.len() {
+                        return Ok(Value::Obj(oid));
+                    }
+                }
+                if let Some(s) = self.jni_bridges[b_idx].read_jstring(raw).map(str::to_owned) {
+                    return Ok(Value::Str(s));
+                }
+                if let Some(cname) = self.jni_bridges[b_idx]
+                    .class_name_of(raw)
+                    .map(str::to_owned)
+                {
+                    return Ok(Value::Class(Self::jni_name_to_desc(&cname)));
+                }
+                if let Some(&(_, aid, _, _)) = self
+                    .jni_synced_prim_arrays
+                    .iter()
+                    .find(|&&(bi, _, _, h)| bi == b_idx && h == raw)
+                {
+                    self.sync_jni_arrays_from_bridge(b_idx);
+                    return Ok(Value::Arr(aid));
+                }
+                if let Some(&(_, aid, _)) = self
+                    .jni_synced_obj_arrays
+                    .iter()
+                    .find(|&&(bi, _, h)| bi == b_idx && h == raw)
+                {
+                    self.sync_jni_arrays_from_bridge(b_idx);
+                    return Ok(Value::Arr(aid));
+                }
+                if let Some((len, elem_size, _)) =
+                    self.jni_bridges[b_idx].read_prim_jarray_bytes(raw)
+                {
+                    let arr_desc = if desc.starts_with('[') {
+                        desc.to_owned()
+                    } else {
+                        match elem_size {
+                            1 => "[B".to_owned(),
+                            2 => "[S".to_owned(),
+                            8 => "[J".to_owned(),
+                            _ => "[I".to_owned(),
+                        }
+                    };
+                    let aid = self
+                        .alloc_array(&arr_desc, len)
+                        .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), e.0))?;
+                    self.jni_synced_prim_arrays
+                        .push((b_idx, aid, arr_desc, raw));
+                    self.sync_jni_arrays_from_bridge(b_idx);
+                    return Ok(Value::Arr(aid));
+                }
+                if let Some(elems_ref) = self.jni_bridges[b_idx].read_object_jarray(raw) {
+                    let raw_elems = elems_ref.to_vec();
+                    let arr_desc = if desc.starts_with('[') {
+                        desc.to_owned()
+                    } else {
+                        "[Ljava/lang/Object;".to_owned()
+                    };
+                    let elem_desc = arr_desc
+                        .strip_prefix('[')
+                        .unwrap_or("Ljava/lang/Object;")
+                        .to_owned();
+                    let aid = self
+                        .alloc_array(&arr_desc, raw_elems.len())
+                        .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), e.0))?;
+                    for (idx, eh) in raw_elems.into_iter().enumerate() {
+                        let v = self.jni_raw_to_dalvik_val(b_idx, eh, &elem_desc)?;
+                        if let Some(harr) = self.arrays.get_mut(aid)
+                            && idx < harr.items.len()
+                        {
+                            harr.items[idx] = v;
+                        }
+                    }
+                    self.jni_synced_obj_arrays.push((b_idx, aid, raw));
+                    return Ok(Value::Arr(aid));
+                }
+                if desc.starts_with('L') {
+                    let oid = self
+                        .alloc(desc)
+                        .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), e.0))?;
+                    return Ok(Value::Obj(oid));
+                }
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn extract_thrown_jni_pair(&mut self, exc: Value) -> (String, String) {
+        let (cls_jni, msg) = match &exc {
+            Value::Obj(oid) => {
+                let cdesc = self
+                    .heap
+                    .get(*oid)
+                    .map_or("Ljava/lang/RuntimeException;", |o| o.class.as_str());
+                let cjni = Self::desc_to_jni_name(cdesc);
+                let detail = self
+                    .heap
+                    .get(*oid)
+                    .and_then(|o| {
+                        o.fields
+                            .get(&("Ljava/lang/Throwable;".to_owned(), "detailMessage".into()))
+                            .or_else(|| {
+                                o.fields
+                                    .iter()
+                                    .find(|((_, fnm), _)| fnm == "detailMessage")
+                                    .map(|(_, v)| v)
+                            })
+                    })
+                    .map(|v| self.value_to_java_string(v))
+                    .unwrap_or_default();
+                (cjni, detail)
+            }
+            _ => ("java/lang/RuntimeException".to_owned(), String::new()),
+        };
+        self.last_jni_thrown = Some((cls_jni.clone(), msg.clone(), exc));
+        (cls_jni, msg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -34820,9 +35188,18 @@ impl<'a> Vm<'a> {
         is_static: bool,
         args: &[Value],
     ) -> Result<Option<CallOutcome>, ProbeError> {
-        use crate::bionic_jni_bridge::JNI_ENV_ADDR;
+        use crate::bionic_jni_bridge::{BionicJniBridge, JNI_ENV_ADDR};
         if self.jni_bridges.is_empty() {
             return Ok(None);
+        }
+        if self.jni_reentry_depth >= 16 {
+            self.stop_at(
+                caller_class,
+                caller_method,
+                caller_pc,
+                "JNI re-entrancy depth limit (16) exceeded",
+            );
+            return Ok(Some(CallOutcome::Stopped));
         }
         let jni_cls = target_class
             .strip_prefix('L')
@@ -34856,155 +35233,9 @@ impl<'a> Vm<'a> {
             return Ok(None);
         }
 
-        // Pre-extract string and array values before taking a mutable borrow on `self.jni_bridges[b_idx]`.
-        enum PreparedJniArg {
-            None,
-            Str(String),
-            PrimArr {
-                aid: usize,
-                desc: String,
-                len: usize,
-                elem_size: usize,
-                bytes: Vec<u8>,
-            },
-            ObjArr {
-                aid: usize,
-                elems: Vec<Option<Result<String, usize>>>,
-            },
-        }
-        let mut prepared: Vec<PreparedJniArg> = Vec::with_capacity(param_descs.len());
-        let mut reg_cursor = usize::from(!is_static);
-        for &pdesc in &param_descs {
-            let item = match args.get(reg_cursor) {
-                None => PreparedJniArg::None,
-                Some(v) if v.is_null_ref() => PreparedJniArg::None,
-                Some(Value::Arr(aid)) if pdesc.starts_with('[') => {
-                    if let Some(harr) = self.arrays.get(*aid) {
-                        let elem = harr.desc.strip_prefix('[').unwrap_or("I");
-                        match elem {
-                            "Z" => PreparedJniArg::PrimArr {
-                                aid: *aid,
-                                desc: harr.desc.clone(),
-                                len: harr.items.len(),
-                                elem_size: 1,
-                                bytes: harr
-                                    .items
-                                    .iter()
-                                    .map(|v| u8::from(v.as_i32() != 0))
-                                    .collect(),
-                            },
-                            "B" => PreparedJniArg::PrimArr {
-                                aid: *aid,
-                                desc: harr.desc.clone(),
-                                len: harr.items.len(),
-                                elem_size: 1,
-                                bytes: harr
-                                    .items
-                                    .iter()
-                                    .map(|v| v.as_i32() as i8 as u8)
-                                    .collect(),
-                            },
-                            "S" => PreparedJniArg::PrimArr {
-                                aid: *aid,
-                                desc: harr.desc.clone(),
-                                len: harr.items.len(),
-                                elem_size: 2,
-                                bytes: harr
-                                    .items
-                                    .iter()
-                                    .flat_map(|v| (v.as_i32() as i16).to_le_bytes())
-                                    .collect(),
-                            },
-                            "C" => PreparedJniArg::PrimArr {
-                                aid: *aid,
-                                desc: harr.desc.clone(),
-                                len: harr.items.len(),
-                                elem_size: 2,
-                                bytes: harr
-                                    .items
-                                    .iter()
-                                    .flat_map(|v| (v.as_i32() as u16).to_le_bytes())
-                                    .collect(),
-                            },
-                            "I" | "F" => PreparedJniArg::PrimArr {
-                                aid: *aid,
-                                desc: harr.desc.clone(),
-                                len: harr.items.len(),
-                                elem_size: 4,
-                                bytes: harr
-                                    .items
-                                    .iter()
-                                    .flat_map(|v| v.as_i32().to_le_bytes())
-                                    .collect(),
-                            },
-                            "J" | "D" => {
-                                let len = if harr.is_wide {
-                                    harr.wide_items.len()
-                                } else {
-                                    harr.items.len()
-                                };
-                                let bytes: Vec<u8> = if harr.is_wide {
-                                    harr.wide_items
-                                        .iter()
-                                        .flat_map(|w| w.to_le_bytes())
-                                        .collect()
-                                } else {
-                                    harr.items
-                                        .iter()
-                                        .flat_map(|v| (v.as_i32() as i64).to_le_bytes())
-                                        .collect()
-                                };
-                                PreparedJniArg::PrimArr {
-                                    aid: *aid,
-                                    desc: harr.desc.clone(),
-                                    len,
-                                    elem_size: 8,
-                                    bytes,
-                                }
-                            }
-                            _ => {
-                                let mut elems = Vec::with_capacity(harr.items.len());
-                                for ev in &harr.items {
-                                    if ev.is_null_ref() {
-                                        elems.push(None);
-                                    } else if let Value::Str(s) = ev {
-                                        elems.push(Some(Ok(s.clone())));
-                                    } else if let Value::Obj(oid) = ev {
-                                        if self
-                                            .heap
-                                            .get(*oid)
-                                            .is_some_and(|o| o.class == "Ljava/lang/String;")
-                                        {
-                                            elems.push(Some(Ok(self.value_to_java_string(ev))));
-                                        } else {
-                                            elems.push(Some(Err(*oid)));
-                                        }
-                                    } else {
-                                        elems.push(None);
-                                    }
-                                }
-                                PreparedJniArg::ObjArr { aid: *aid, elems }
-                            }
-                        }
-                    } else {
-                        PreparedJniArg::None
-                    }
-                }
-                Some(v) if pdesc == "Ljava/lang/String;" || pdesc == "Ljava/lang/CharSequence;" => {
-                    PreparedJniArg::Str(self.value_to_java_string(v))
-                }
-                Some(Value::Str(s)) => PreparedJniArg::Str(s.clone()),
-                _ => PreparedJniArg::None,
-            };
-            prepared.push(item);
-            reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
-        }
-
         let mut gpr_args = Vec::with_capacity(8);
         let mut fp_args = Vec::with_capacity(8);
         let mut stack_args = Vec::new();
-        let mut synced_prim_arrays: Vec<(usize, String, u64)> = Vec::new();
-        let mut synced_obj_arrays: Vec<(usize, u64)> = Vec::new();
 
         gpr_args.push(JNI_ENV_ADDR);
         let recv_or_cls = if is_static {
@@ -35033,7 +35264,7 @@ impl<'a> Vm<'a> {
         };
 
         let mut reg_cursor = usize::from(!is_static);
-        for (i, &pdesc) in param_descs.iter().enumerate() {
+        for &pdesc in &param_descs {
             match pdesc {
                 "F" => {
                     let bits = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u32);
@@ -35042,99 +35273,50 @@ impl<'a> Vm<'a> {
                 "D" => {
                     let bits = match args.get(reg_cursor) {
                         Some(Value::Wide(w)) => *w,
-                        Some(v) => u64::from(v.as_i32() as u32),
-                        None => 0,
+                        _ => arg_wide(args, reg_cursor),
                     };
                     push_fp_or_stack(&mut fp_args, &mut stack_args, bits);
-                }
-                "Z" => {
-                    let raw = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) != 0);
-                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
-                }
-                "B" => {
-                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i8 as i64) as u64;
-                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
-                }
-                "S" => {
-                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i16 as i64) as u64;
-                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
-                }
-                "C" => {
-                    let raw = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u16);
-                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
-                }
-                "I" => {
-                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i64) as u64;
-                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
                 }
                 "J" => {
                     let raw = match args.get(reg_cursor) {
                         Some(Value::Wide(w)) => *w,
-                        Some(v) => (v.as_i32() as i64) as u64,
-                        None => 0,
+                        _ => arg_wide(args, reg_cursor),
                     };
                     push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
                 }
                 _ => {
-                    let raw = match &prepared[i] {
-                        PreparedJniArg::Str(s) => self.jni_bridges[b_idx]
-                            .alloc_jstring(s)
-                            .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?,
-                        PreparedJniArg::PrimArr {
-                            aid,
-                            desc,
-                            len,
-                            elem_size,
-                            bytes,
-                        } => {
-                            let h = self.jni_bridges[b_idx]
-                                .alloc_prim_jarray_with_bytes(*len, *elem_size, bytes.clone())
-                                .map_err(|e| ProbeError(format!("JNI prim array alloc: {e}")))?;
-                            synced_prim_arrays.push((*aid, desc.clone(), h));
-                            h
-                        }
-                        PreparedJniArg::ObjArr { aid, elems } => {
-                            let mut handles = Vec::with_capacity(elems.len());
-                            for item in elems {
-                                match item {
-                                    None => handles.push(0),
-                                    Some(Ok(s)) => handles.push(
-                                        self.jni_bridges[b_idx].alloc_jstring(s).map_err(|e| {
-                                            ProbeError(format!("JNI array string alloc: {e}"))
-                                        })?,
-                                    ),
-                                    Some(Err(oid)) => handles.push(0x5000_0000u64 + (*oid as u64)),
-                                }
-                            }
-                            let h = self.jni_bridges[b_idx]
-                                .alloc_object_jarray(handles)
-                                .map_err(|e| ProbeError(format!("JNI object array alloc: {e}")))?;
-                            synced_obj_arrays.push((*aid, h));
-                            h
-                        }
-                        PreparedJniArg::None => match args.get(reg_cursor) {
-                            None => 0,
-                            Some(v) if v.is_null_ref() => 0,
-                            Some(Value::Obj(oid)) => 0x5000_0000u64 + (*oid as u64),
-                            Some(v) => (v.as_i32() as i64) as u64,
-                        },
-                    };
+                    let v = args.get(reg_cursor).cloned().unwrap_or(Value::Null);
+                    let raw = self
+                        .dalvik_val_to_jni_raw(b_idx, &v, pdesc)
+                        .map_err(|(_, msg)| ProbeError(format!("JNI arg marshal: {msg}")))?;
                     push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
                 }
             }
             reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
         }
 
-        let call_res = self.jni_bridges[b_idx].call_aapcs64(
+        self.jni_reentry_depth += 1;
+        let call_res = BionicJniBridge::call_aapcs64_with_host(
+            self,
+            b_idx,
             fn_va,
             &gpr_args,
             &fp_args,
             &stack_args,
             INLINE_JNI_CALL_BUDGET,
         );
+        self.jni_reentry_depth -= 1;
+
+        self.sync_jni_arrays_from_bridge(b_idx);
+
         let (out, d0_out) = match call_res {
             Ok(pair) => pair,
             Err(e) => {
+                if self.jni_reentry_depth == 0 {
+                    self.jni_synced_prim_arrays.clear();
+                    self.jni_synced_obj_arrays.clear();
+                    self.last_jni_thrown = None;
+                }
                 self.stop_at(
                     caller_class,
                     caller_method,
@@ -35147,77 +35329,6 @@ impl<'a> Vm<'a> {
             }
         };
 
-        // Sync any in-place native mutations on passed primitive or object arrays back into Dalvik heap.
-        for (aid, desc, jarr_h) in synced_prim_arrays {
-            if let Some((len, elem_size, raw)) =
-                self.jni_bridges[b_idx].read_prim_jarray_bytes(jarr_h)
-                && let Some(harr) = self.arrays.get_mut(aid)
-            {
-                let elem = desc.strip_prefix('[').unwrap_or("I");
-                match (elem, elem_size) {
-                    ("Z", 1) if raw.len() == len => {
-                        for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
-                            *dst = Value::Int(i32::from(b != 0));
-                        }
-                    }
-                    ("B", 1) if raw.len() == len => {
-                        for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
-                            *dst = Value::Int(i32::from(b as i8));
-                        }
-                    }
-                    ("S", 2) if raw.len() == len * 2 => {
-                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
-                            *dst = Value::Int(i32::from(i16::from_le_bytes([ch[0], ch[1]])));
-                        }
-                    }
-                    ("C", 2) if raw.len() == len * 2 => {
-                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
-                            *dst = Value::Int(i32::from(u16::from_le_bytes([ch[0], ch[1]])));
-                        }
-                    }
-                    ("I" | "F", 4) if raw.len() == len * 4 => {
-                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(4)) {
-                            *dst = Value::Int(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
-                        }
-                    }
-                    ("J" | "D", 8) if raw.len() == len * 8 && harr.is_wide => {
-                        for (dst, ch) in harr.wide_items.iter_mut().zip(raw.chunks_exact(8)) {
-                            *dst = u64::from_le_bytes(ch.try_into().unwrap());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (aid, jarr_h) in synced_obj_arrays {
-            if let Some(raw_elems) = self
-                .jni_bridges
-                .get(b_idx)
-                .and_then(|b| b.read_object_jarray(jarr_h))
-                .map(<[u64]>::to_vec)
-            {
-                let mut mapped = Vec::with_capacity(raw_elems.len());
-                for eh in raw_elems {
-                    if eh == 0 {
-                        mapped.push(Value::Null);
-                    } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(eh) {
-                        mapped.push(Value::Str(s.to_owned()));
-                    } else if (0x5000_0000..0x5800_0000).contains(&eh)
-                        && ((eh - 0x5000_0000) as usize) < self.heap.len()
-                    {
-                        mapped.push(Value::Obj((eh - 0x5000_0000) as usize));
-                    } else {
-                        mapped.push(Value::Null);
-                    }
-                }
-                if let Some(harr) = self.arrays.get_mut(aid)
-                    && harr.items.len() == mapped.len()
-                {
-                    harr.items = mapped;
-                }
-            }
-        }
-
         self.record_call(format!(
             "jni {bind_kind} {jni_cls}.{method_name}{proto} -> x0={:#x} ({} insns, {} traps)",
             out.x0, out.instructions, out.trap_calls
@@ -35227,128 +35338,533 @@ impl<'a> Vm<'a> {
             .map(|(c, m)| (c.to_owned(), m.to_owned()))
         {
             self.jni_bridges[b_idx].clear_pending_exception();
-            let desc = if exc_cls.starts_with('L') && exc_cls.ends_with(';') {
-                exc_cls
+            let exc = if let Some((lc, lm, lval)) = self.last_jni_thrown.take()
+                && lc == exc_cls
+                && lm == exc_msg
+            {
+                lval
             } else {
-                format!("L{};", exc_cls.replace('.', "/"))
+                let desc = Self::jni_name_to_desc(&exc_cls);
+                self.alloc_exception(&desc, &exc_msg)?
             };
-            let exc = self.alloc_exception(&desc, &exc_msg)?;
+            if self.jni_reentry_depth == 0 {
+                self.jni_synced_prim_arrays.clear();
+                self.jni_synced_obj_arrays.clear();
+                self.last_jni_thrown = None;
+            }
             return Ok(Some(CallOutcome::Thrown(exc)));
         }
 
         let ret_val = match ret_desc {
             "V" => None,
-            "Z" => Some(Value::Int(i32::from((out.x0 & 0xff) != 0))),
-            "B" => Some(Value::Int(i32::from(out.x0 as i8))),
-            "S" => Some(Value::Int(i32::from(out.x0 as i16))),
-            "C" => Some(Value::Int(i32::from(out.x0 as u16))),
-            "I" => Some(Value::Int(out.x0 as i32)),
-            "J" => Some(Value::Wide(out.x0)),
             "F" => Some(Value::Int(d0_out as u32 as i32)),
             "D" => Some(Value::Wide(d0_out)),
-            "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
-                if out.x0 == 0 {
-                    Some(Value::Null)
-                } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(out.x0) {
-                    Some(Value::Str(s.to_owned()))
-                } else {
-                    Some(Value::Null)
-                }
-            }
-            r if r.starts_with('[') => {
-                if out.x0 == 0 {
-                    Some(Value::Null)
-                } else if let Some((len, elem_size, bytes_ref)) =
-                    self.jni_bridges[b_idx].read_prim_jarray_bytes(out.x0)
-                {
-                    let raw = bytes_ref.to_vec();
-                    let aid = self.alloc_array(r, len)?;
-                    let elem = r.strip_prefix('[').unwrap_or("I");
-                    if let Some(harr) = self.arrays.get_mut(aid) {
-                        match (elem, elem_size) {
-                            ("Z", 1) if raw.len() == len => {
-                                for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
-                                    *dst = Value::Int(i32::from(b != 0));
-                                }
-                            }
-                            ("B", 1) if raw.len() == len => {
-                                for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
-                                    *dst = Value::Int(i32::from(b as i8));
-                                }
-                            }
-                            ("S", 2) if raw.len() == len * 2 => {
-                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
-                                    *dst =
-                                        Value::Int(i32::from(i16::from_le_bytes([ch[0], ch[1]])));
-                                }
-                            }
-                            ("C", 2) if raw.len() == len * 2 => {
-                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
-                                    *dst =
-                                        Value::Int(i32::from(u16::from_le_bytes([ch[0], ch[1]])));
-                                }
-                            }
-                            ("I" | "F", 4) if raw.len() == len * 4 => {
-                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(4)) {
-                                    *dst = Value::Int(i32::from_le_bytes([
-                                        ch[0], ch[1], ch[2], ch[3],
-                                    ]));
-                                }
-                            }
-                            ("J" | "D", 8) if raw.len() == len * 8 && harr.is_wide => {
-                                for (dst, ch) in
-                                    harr.wide_items.iter_mut().zip(raw.chunks_exact(8))
-                                {
-                                    *dst = u64::from_le_bytes(ch.try_into().unwrap());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Value::Arr(aid))
-                } else if let Some(elems_ref) = self.jni_bridges[b_idx].read_object_jarray(out.x0) {
-                    let raw_elems = elems_ref.to_vec();
-                    let aid = self.alloc_array(r, raw_elems.len())?;
-                    for (idx, eh) in raw_elems.into_iter().enumerate() {
-                        let v = if eh == 0 {
-                            Value::Null
-                        } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(eh) {
-                            Value::Str(s.to_owned())
-                        } else if (0x5000_0000..0x5800_0000).contains(&eh)
-                            && ((eh - 0x5000_0000) as usize) < self.heap.len()
-                        {
-                            Value::Obj((eh - 0x5000_0000) as usize)
-                        } else {
-                            Value::Null
-                        };
-                        if let Some(harr) = self.arrays.get_mut(aid)
-                            && idx < harr.items.len()
-                        {
-                            harr.items[idx] = v;
-                        }
-                    }
-                    Some(Value::Arr(aid))
-                } else {
-                    Some(Value::Arr(self.alloc_array(r, 0)?))
-                }
-            }
-            r if r.starts_with('L') => {
-                if out.x0 == 0 {
-                    Some(Value::Null)
-                } else if (0x5000_0000..0x5800_0000).contains(&out.x0) {
-                    let oid = (out.x0 - 0x5000_0000) as usize;
-                    if oid < self.heap.len() {
-                        Some(Value::Obj(oid))
-                    } else {
-                        Some(Value::Obj(self.alloc(r)?))
-                    }
-                } else {
-                    Some(Value::Obj(self.alloc(r)?))
-                }
-            }
-            _ => None,
+            _ => Some(
+                self.jni_raw_to_dalvik_val(b_idx, out.x0, ret_desc)
+                    .map_err(|(_, msg)| ProbeError(format!("JNI return marshal: {msg}")))?,
+            ),
         };
+        if self.jni_reentry_depth == 0 {
+            self.jni_synced_prim_arrays.clear();
+            self.jni_synced_obj_arrays.clear();
+            self.last_jni_thrown = None;
+        }
         Ok(Some(CallOutcome::Returned(ret_val)))
+    }
+}
+
+impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
+    fn bridge_mut(&mut self, bridge_idx: usize) -> &mut crate::bionic_jni_bridge::BionicJniBridge {
+        &mut self.jni_bridges[bridge_idx]
+    }
+
+    fn has_class(&mut self, class_name: &str) -> bool {
+        if class_name.starts_with('[') {
+            return true;
+        }
+        let desc = Self::jni_name_to_desc(class_name);
+        self.class_owner.contains_key(&desc)
+            || Self::framework_superclass(&desc).is_some()
+            || desc.starts_with("Ljava/")
+            || desc.starts_with("Ljavax/")
+            || desc.starts_with("Landroid/")
+            || desc.starts_with("Ldalvik/")
+            || desc.starts_with("Lorg/json/")
+    }
+
+    fn is_dex_class(&mut self, class_name: &str) -> bool {
+        let desc = Self::jni_name_to_desc(class_name);
+        self.class_owner.contains_key(&desc)
+    }
+
+    fn get_object_class(&mut self, bridge_idx: usize, obj_handle: u64) -> Option<String> {
+        if (0x5000_0000..0x5800_0000).contains(&obj_handle) {
+            let oid = (obj_handle - 0x5000_0000) as usize;
+            if let Some(obj) = self.heap.get(oid) {
+                return Some(Self::desc_to_jni_name(&obj.class));
+            }
+        }
+        if let Some(&(_, aid, _, _)) = self
+            .jni_synced_prim_arrays
+            .iter()
+            .find(|&&(bi, _, _, h)| bi == bridge_idx && h == obj_handle)
+            && let Some(arr) = self.arrays.get(aid)
+        {
+            return Some(arr.desc.clone());
+        }
+        if let Some(&(_, aid, _)) = self
+            .jni_synced_obj_arrays
+            .iter()
+            .find(|&&(bi, _, h)| bi == bridge_idx && h == obj_handle)
+            && let Some(arr) = self.arrays.get(aid)
+        {
+            return Some(arr.desc.clone());
+        }
+        if self.jni_bridges[bridge_idx]
+            .read_jstring(obj_handle)
+            .is_some()
+        {
+            return Some("java/lang/String".to_owned());
+        }
+        if self.jni_bridges[bridge_idx]
+            .class_name_of(obj_handle)
+            .is_some()
+        {
+            return Some("java/lang/Class".to_owned());
+        }
+        None
+    }
+
+    fn get_superclass(&mut self, class_name: &str) -> Option<String> {
+        if class_name == "java/lang/Object" || class_name.starts_with('[') {
+            return if class_name.starts_with('[') {
+                Some("java/lang/Object".to_owned())
+            } else {
+                None
+            };
+        }
+        let desc = Self::jni_name_to_desc(class_name);
+        if let Some(&owner) = self.class_owner.get(&desc)
+            && let Some(meta) = self.images[owner].classes.get(&desc)
+            && (meta.access_flags & 0x0200) != 0
+        {
+            return None;
+        }
+        self.superclass_of(&desc)
+            .or_else(|| Self::framework_superclass(&desc))
+            .map(Self::desc_to_jni_name)
+    }
+
+    fn is_assignable_from(&mut self, sub_cls: &str, sup_cls: &str) -> bool {
+        let sub_desc = Self::jni_name_to_desc(sub_cls);
+        let sup_desc = Self::jni_name_to_desc(sup_cls);
+        self.is_assignable_to(&sub_desc, &sup_desc)
+    }
+
+    fn is_instance_of(&mut self, bridge_idx: usize, obj_handle: u64, class_name: &str) -> bool {
+        if obj_handle == 0 {
+            return false;
+        }
+        let Some(actual) = self.get_object_class(bridge_idx, obj_handle) else {
+            return class_name == "java/lang/Object";
+        };
+        self.is_assignable_from(&actual, class_name)
+    }
+
+    fn alloc_object(
+        &mut self,
+        _bridge_idx: usize,
+        class_name: &str,
+    ) -> Result<u64, (String, String)> {
+        let desc = Self::jni_name_to_desc(class_name);
+        if self.class_owner.contains_key(&desc) {
+            match self.ensure_clinit(&desc, "<jni>", "AllocObject", 0, self.jni_reentry_depth) {
+                Ok(CallOutcome::Returned(_)) => {}
+                Ok(CallOutcome::Thrown(exc)) => return Err(self.extract_thrown_jni_pair(exc)),
+                Ok(CallOutcome::Stopped) => {
+                    return Err((
+                        "java/lang/InstantiationError".to_owned(),
+                        format!("clinit stopped for {class_name}"),
+                    ));
+                }
+                Err(e) => return Err(("java/lang/InstantiationError".to_owned(), e.0)),
+            }
+        }
+        let oid = self
+            .alloc(&desc)
+            .map_err(|e| ("java/lang/OutOfMemoryError".to_owned(), e.0))?;
+        Ok(0x5000_0000u64 + (oid as u64))
+    }
+
+    fn has_field(&mut self, class_name: &str, name: &str, sig: &str, is_static: bool) -> bool {
+        let mut cur = Some(Self::jni_name_to_desc(class_name));
+        for _ in 0..32 {
+            let Some(cls) = cur else { break };
+            if let Some(&owner) = self.class_owner.get(&cls) {
+                if self.images[owner]
+                    .find_field_typed(&cls, name, sig, is_static)
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                if is_static && let Some(meta) = self.images[owner].classes.get(&cls) {
+                    for iface in &meta.interfaces {
+                        if let Some(&io) = self.class_owner.get(iface)
+                            && self.images[io]
+                                .find_field_typed(iface, name, sig, true)
+                                .unwrap_or(false)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            } else if !is_static
+                && ((cls == "Ljava/lang/Throwable;"
+                    && name == "detailMessage"
+                    && sig == "Ljava/lang/String;")
+                    || (cls == "Landroid/graphics/Rect;"
+                        && matches!(name, "left" | "top" | "right" | "bottom")
+                        && sig == "I")
+                    || (cls == "Landroid/graphics/Point;"
+                        && matches!(name, "x" | "y")
+                        && sig == "I")
+                    || (cls == "Landroid/graphics/PointF;"
+                        && matches!(name, "x" | "y")
+                        && sig == "F"))
+            {
+                return true;
+            }
+            cur = self
+                .superclass_of(&cls)
+                .or_else(|| Self::framework_superclass(&cls))
+                .map(str::to_owned);
+        }
+        false
+    }
+
+    fn get_field(
+        &mut self,
+        bridge_idx: usize,
+        target_handle: u64,
+        class_name: &str,
+        name: &str,
+        sig: &str,
+        is_static: bool,
+    ) -> Result<u64, (String, String)> {
+        let cls_desc = Self::jni_name_to_desc(class_name);
+        let fowner = self.resolve_field_owner(&cls_desc, name);
+        if is_static {
+            if self.class_owner.contains_key(&fowner) {
+                match self.ensure_clinit(
+                    &fowner,
+                    "<jni>",
+                    "GetStaticField",
+                    0,
+                    self.jni_reentry_depth,
+                ) {
+                    Ok(CallOutcome::Returned(_)) => {}
+                    Ok(CallOutcome::Thrown(exc)) => return Err(self.extract_thrown_jni_pair(exc)),
+                    Ok(CallOutcome::Stopped) => {
+                        return Err((
+                            "java/lang/ExceptionInInitializerError".to_owned(),
+                            format!("clinit stopped for {fowner}"),
+                        ));
+                    }
+                    Err(e) => return Err(("java/lang/RuntimeException".to_owned(), e.0)),
+                }
+            }
+            let default = if matches!(sig, "J" | "D") {
+                Value::Wide(0)
+            } else if sig.starts_with('L') || sig.starts_with('[') {
+                Value::Null
+            } else {
+                Value::Int(0)
+            };
+            let val = self
+                .statics
+                .get(&(fowner, name.to_owned()))
+                .cloned()
+                .unwrap_or(default);
+            self.dalvik_val_to_jni_raw(bridge_idx, &val, sig)
+        } else {
+            if !(0x5000_0000..0x5800_0000).contains(&target_handle) {
+                return Ok(0);
+            }
+            let oid = (target_handle - 0x5000_0000) as usize;
+            let Some(obj) = self.heap.get(oid) else {
+                return Err((
+                    "java/lang/NullPointerException".to_owned(),
+                    "invalid jobject handle".to_owned(),
+                ));
+            };
+            let default = if matches!(sig, "J" | "D") {
+                Value::Wide(0)
+            } else if sig.starts_with('L') || sig.starts_with('[') {
+                Value::Null
+            } else {
+                Value::Int(0)
+            };
+            let val = obj
+                .fields
+                .get(&(fowner, name.to_owned()))
+                .cloned()
+                .unwrap_or(default);
+            self.dalvik_val_to_jni_raw(bridge_idx, &val, sig)
+        }
+    }
+
+    fn set_field(
+        &mut self,
+        bridge_idx: usize,
+        target_handle: u64,
+        class_name: &str,
+        name: &str,
+        sig: &str,
+        is_static: bool,
+        raw_bits: u64,
+    ) -> Result<(), (String, String)> {
+        let cls_desc = Self::jni_name_to_desc(class_name);
+        let fowner = self.resolve_field_owner(&cls_desc, name);
+        let val = self.jni_raw_to_dalvik_val(bridge_idx, raw_bits, sig)?;
+        if is_static {
+            if self.class_owner.contains_key(&fowner) {
+                match self.ensure_clinit(
+                    &fowner,
+                    "<jni>",
+                    "SetStaticField",
+                    0,
+                    self.jni_reentry_depth,
+                ) {
+                    Ok(CallOutcome::Returned(_)) => {}
+                    Ok(CallOutcome::Thrown(exc)) => return Err(self.extract_thrown_jni_pair(exc)),
+                    Ok(CallOutcome::Stopped) => {
+                        return Err((
+                            "java/lang/ExceptionInInitializerError".to_owned(),
+                            format!("clinit stopped for {fowner}"),
+                        ));
+                    }
+                    Err(e) => return Err(("java/lang/RuntimeException".to_owned(), e.0)),
+                }
+            }
+            self.statics.insert((fowner, name.to_owned()), val);
+            Ok(())
+        } else {
+            if !(0x5000_0000..0x5800_0000).contains(&target_handle) {
+                return Ok(());
+            }
+            let oid = (target_handle - 0x5000_0000) as usize;
+            let Some(obj) = self.heap.get_mut(oid) else {
+                return Err((
+                    "java/lang/NullPointerException".to_owned(),
+                    "invalid jobject handle".to_owned(),
+                ));
+            };
+            obj.fields.insert((fowner, name.to_owned()), val);
+            Ok(())
+        }
+    }
+
+    fn has_method(&mut self, class_name: &str, name: &str, sig: &str, is_static: bool) -> bool {
+        if !is_static
+            && matches!(
+                (name, sig),
+                ("<init>", "()V")
+                    | ("toString", "()Ljava/lang/String;")
+                    | ("hashCode", "()I")
+                    | ("equals", "(Ljava/lang/Object;)Z")
+                    | ("getClass", "()Ljava/lang/Class;")
+                    | ("clone", "()Ljava/lang/Object;")
+                    | ("notify", "()V")
+                    | ("notifyAll", "()V")
+                    | ("wait", "()V")
+                    | ("wait", "(J)V")
+                    | ("wait", "(JI)V")
+            )
+        {
+            return true;
+        }
+        let start_desc = Self::jni_name_to_desc(class_name);
+        let mut cur = Some(start_desc.clone());
+        for _ in 0..32 {
+            let Some(cls) = cur else { break };
+            if let Some(&owner) = self.class_owner.get(&cls) {
+                if let Ok(Some((acc, _))) = self.images[owner].find_method(&cls, name, sig)
+                    && ((acc & ACC_STATIC) != 0) == is_static
+                {
+                    if name == "<init>" && cls != start_desc {
+                        return false;
+                    }
+                    return true;
+                }
+                if !is_static
+                    && name != "<init>"
+                    && let Some(meta) = self.images[owner].classes.get(&cls)
+                {
+                    for iface in &meta.interfaces {
+                        if let Some(&io) = self.class_owner.get(iface) {
+                            if let Ok(Some((acc, _))) =
+                                self.images[io].find_method(iface, name, sig)
+                                && (acc & ACC_STATIC) == 0
+                            {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+            } else if !is_static
+                && cls != "Ljava/lang/Object;"
+                && matches!(
+                    name,
+                    "getMessage"
+                        | "getLocalizedMessage"
+                        | "printStackTrace"
+                        | "getCause"
+                        | "initCause"
+                        | "findViewById"
+                        | "getPackageName"
+                        | "getApplicationContext"
+                        | "getFilesDir"
+                        | "getCacheDir"
+                        | "getResources"
+                        | "getAssets"
+                        | "getClassLoader"
+                        | "getSystemService"
+                        | "getWindow"
+                        | "getIntent"
+                        | "setContentView"
+                        | "finish"
+                        | "runOnUiThread"
+                        | "getId"
+                        | "getWidth"
+                        | "getHeight"
+                        | "getVisibility"
+                        | "setVisibility"
+                        | "invalidate"
+                        | "post"
+                )
+            {
+                return true;
+            }
+            if name == "<init>" {
+                break;
+            }
+            cur = self
+                .superclass_of(&cls)
+                .or_else(|| Self::framework_superclass(&cls))
+                .map(str::to_owned);
+        }
+        false
+    }
+
+    fn call_method(
+        &mut self,
+        bridge_idx: usize,
+        target_handle: u64,
+        class_name: &str,
+        name: &str,
+        sig: &str,
+        is_static: bool,
+        nonvirtual: bool,
+        raw_args: &[u64],
+    ) -> Result<u64, (String, String)> {
+        self.sync_jni_arrays_from_bridge(bridge_idx);
+        let Some((param_descs, ret_desc)) = parse_jni_param_descriptors(sig) else {
+            return Err((
+                "java/lang/NoSuchMethodError".to_owned(),
+                format!("malformed JNI signature {sig}"),
+            ));
+        };
+        let mut dalvik_args = Vec::with_capacity(param_descs.len() * 2 + 1);
+        if !is_static {
+            if target_handle == 0 {
+                return Err((
+                    "java/lang/NullPointerException".to_owned(),
+                    format!("null receiver for {name}{sig}"),
+                ));
+            }
+            let recv_desc = Self::jni_name_to_desc(class_name);
+            let recv_val = self.jni_raw_to_dalvik_val(bridge_idx, target_handle, &recv_desc)?;
+            dalvik_args.push(recv_val);
+        }
+        for (idx, pdesc) in param_descs.iter().enumerate() {
+            let raw = raw_args.get(idx).copied().unwrap_or(0);
+            if *pdesc == "J" || *pdesc == "D" {
+                dalvik_args.push(Value::Int(raw as i32));
+                dalvik_args.push(Value::Int((raw >> 32) as i32));
+            } else {
+                dalvik_args.push(self.jni_raw_to_dalvik_val(bridge_idx, raw, pdesc)?);
+            }
+        }
+
+        let mut target_cls_desc = Self::jni_name_to_desc(class_name);
+        let op = if is_static {
+            0x71u8
+        } else if name == "<init>" {
+            0x70u8
+        } else if nonvirtual {
+            if let Ok(Some((_, resolved_cls, _, _))) =
+                self.resolve_virtual(&target_cls_desc, name, sig)
+            {
+                target_cls_desc = resolved_cls;
+            }
+            0x70u8
+        } else {
+            0x6eu8
+        };
+        let msig = MethodSig {
+            class: target_cls_desc,
+            name: name.to_owned(),
+            proto: sig.to_owned(),
+        };
+        let depth = self.jni_reentry_depth + 1;
+        let outcome = self
+            .invoke("<jni>", "CallMethod", 0, op, &msig, &dalvik_args, depth)
+            .map_err(|e| ("java/lang/RuntimeException".to_owned(), e.0))?;
+        match outcome {
+            CallOutcome::Returned(None) => Ok(0),
+            CallOutcome::Returned(Some(v)) => self.dalvik_val_to_jni_raw(bridge_idx, &v, ret_desc),
+            CallOutcome::Thrown(exc) => Err(self.extract_thrown_jni_pair(exc)),
+            CallOutcome::Stopped => {
+                let reason = self
+                    .stop
+                    .as_ref()
+                    .map_or_else(|| "VM stopped".to_owned(), |s| s.reason.clone());
+                Err(("java/lang/RuntimeException".to_owned(), reason))
+            }
+        }
+    }
+
+    fn describe_throwable(
+        &mut self,
+        bridge_idx: usize,
+        obj_handle: u64,
+    ) -> Option<(String, String)> {
+        if (0x5000_0000..0x5800_0000).contains(&obj_handle) {
+            let oid = (obj_handle - 0x5000_0000) as usize;
+            if oid < self.heap.len() {
+                return Some(self.extract_thrown_jni_pair(Value::Obj(oid)));
+            }
+        }
+        if obj_handle == 0x8400_0001
+            && let Some((ref lc, ref lm, _)) = self.last_jni_thrown
+        {
+            return Some((lc.clone(), lm.clone()));
+        }
+        self.get_object_class(bridge_idx, obj_handle)
+            .map(|c| (c, "JNI Throw".to_owned()))
+    }
+
+    fn pending_throwable_handle(&mut self, bridge_idx: usize) -> Option<u64> {
+        let (p_cls, p_msg) = self.jni_bridges.get(bridge_idx)?.pending_exception()?;
+        if let Some((ref lc, ref lm, Value::Obj(oid))) = self.last_jni_thrown
+            && lc == p_cls
+            && lm == p_msg
+        {
+            return Some(0x5000_0000u64 + (oid as u64));
+        }
+        None
     }
 }
 
@@ -35954,6 +36470,8 @@ mod tests {
         strings: Vec<String>,
         types: Vec<u32>,
         protos: Vec<(u32, u32, Vec<u16>)>,
+        fields: Vec<(u16, u16, u32)>,
+        class_fields: HashMap<String, (Vec<u16>, Vec<u16>)>,
         methods: Vec<(u16, u16, u32)>,
     }
 
@@ -35963,8 +36481,34 @@ mod tests {
                 strings: Vec::new(),
                 types: Vec::new(),
                 protos: Vec::new(),
+                fields: Vec::new(),
+                class_fields: HashMap::new(),
                 methods: Vec::new(),
             }
+        }
+
+        fn field_id(&mut self, class: &str, name: &str, ty: &str, is_static: bool) -> u16 {
+            let cid = self.type_id(class);
+            let tid = self.type_id(ty);
+            let nid = self.str_id(name);
+            let fid = if let Some(pos) = self.fields.iter().position(|&f| f == (cid, tid, nid)) {
+                pos as u16
+            } else {
+                let id = self.fields.len() as u16;
+                self.fields.push((cid, tid, nid));
+                id
+            };
+            let entry = self.class_fields.entry(class.to_owned()).or_default();
+            let list = if is_static {
+                &mut entry.0
+            } else {
+                &mut entry.1
+            };
+            if !list.contains(&fid) {
+                list.push(fid);
+                list.sort_unstable();
+            }
+            fid
         }
 
         fn str_id(&mut self, s: &str) -> u32 {
@@ -36028,6 +36572,16 @@ mod tests {
             }
             let proto_ids_off = out.len() as u32;
             out.resize(out.len() + self.protos.len() * 12, 0);
+            let field_ids_off = if self.fields.is_empty() {
+                0u32
+            } else {
+                out.len() as u32
+            };
+            for &(cid, tid, nid) in &self.fields {
+                out.extend_from_slice(&cid.to_le_bytes());
+                out.extend_from_slice(&tid.to_le_bytes());
+                out.extend_from_slice(&nid.to_le_bytes());
+            }
             let method_ids_off = out.len() as u32;
             for &(cid, pid, nid) in &self.methods {
                 out.extend_from_slice(&cid.to_le_bytes());
@@ -36120,19 +36674,38 @@ mod tests {
 
             for (i, cls) in classes.iter().enumerate() {
                 let data_off = out.len() as u32;
-                push_uleb(&mut out, 0);
-                push_uleb(&mut out, 0);
+                let (sfields, ifields) =
+                    self.class_fields.get(cls.desc).cloned().unwrap_or_default();
+                push_uleb(&mut out, sfields.len() as u32);
+                push_uleb(&mut out, ifields.len() as u32);
                 push_uleb(&mut out, cls.direct_methods.len() as u32);
                 push_uleb(&mut out, cls.virtual_methods.len() as u32);
+                let mut prev_f = 0u32;
+                for &fid in &sfields {
+                    let f = u32::from(fid);
+                    push_uleb(&mut out, f - prev_f);
+                    prev_f = f;
+                    push_uleb(&mut out, ACC_STATIC | 1);
+                }
+                let mut prev_f = 0u32;
+                for &fid in &ifields {
+                    let f = u32::from(fid);
+                    push_uleb(&mut out, f - prev_f);
+                    prev_f = f;
+                    push_uleb(&mut out, 1);
+                }
                 let mut prev = 0u32;
                 for (m, &code_off) in cls.direct_methods.iter().zip(&class_code_offs[i].0) {
                     let mid = u32::from(m.mid);
                     push_uleb(&mut out, mid - prev);
                     prev = mid;
+                    let mname = &self.strings[self.methods[mid as usize].2 as usize];
                     let acc = if m.registers == 0xFFFF && code_off == 0 {
                         ACC_STATIC | ACC_NATIVE | 1
                     } else if m.registers == 0xFFFE && code_off == 0 {
                         ACC_NATIVE | 1
+                    } else if mname != "<init>" {
+                        ACC_STATIC | 1
                     } else {
                         1
                     };
@@ -36170,6 +36743,8 @@ mod tests {
             out[68..72].copy_from_slice(&type_ids_off.to_le_bytes());
             out[72..76].copy_from_slice(&(self.protos.len() as u32).to_le_bytes());
             out[76..80].copy_from_slice(&proto_ids_off.to_le_bytes());
+            out[80..84].copy_from_slice(&(self.fields.len() as u32).to_le_bytes());
+            out[84..88].copy_from_slice(&field_ids_off.to_le_bytes());
             out[88..92].copy_from_slice(&(self.methods.len() as u32).to_le_bytes());
             out[92..96].copy_from_slice(&method_ids_off.to_le_bytes());
             out[96..100].copy_from_slice(&(classes.len() as u32).to_le_bytes());
@@ -37891,7 +38466,9 @@ mod tests {
         let (s0, t0) = build_dense_type(1, &[]);
         let (s3, t3) = build_dense_type(3, &[]);
         let mut pkg_body = Vec::new();
-        for part in [&type_pool, &key_pool, &s0, &t0, &s1, &t1, &s3, &t3, &s2, &t2] {
+        for part in [
+            &type_pool, &key_pool, &s0, &t0, &s1, &t1, &s3, &t3, &s2, &t2,
+        ] {
             pkg_body.extend_from_slice(part);
         }
         let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
@@ -38108,13 +38685,15 @@ mod tests {
                     registers: 4,
                     ins: 2,
                     insns: &[
-                        0x0014, 0x0000, 0x7f02, 0x206e, set_cv, 0x0002, // setContentView(0x7f020000)
+                        0x0014, 0x0000, 0x7f02, 0x206e, set_cv,
+                        0x0002, // setContentView(0x7f020000)
                         0x0014, 0x0002, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x206e, set_click,
                         0x0020, // go_button.setOnClickListener(this)
                         0x0014, 0x0000, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, et_ty,
                         0x206e, add_tw, 0x0020, // url_bar.addTextChangedListener(this)
                         0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0002, 0x000c, 0x001f, tv_ty,
-                        0x011a, s_created, 0x206e, set_text, 0x0010, // status_tv.setText("CREATED")
+                        0x011a, s_created, 0x206e, set_text,
+                        0x0010, // status_tv.setText("CREATED")
                         0x000e,
                     ],
                 },
@@ -38157,7 +38736,8 @@ mod tests {
                     ins: 2,
                     insns: &[
                         0x106e, obj_to_str, 0x0004, 0x010c, // v1 = editable.toString()
-                        0x001a, s_typing, 0x206e, str_concat, 0x0010, 0x010c, // v1 = "TYPING:".concat(v1)
+                        0x001a, s_typing, 0x206e, str_concat, 0x0010,
+                        0x010c, // v1 = "TYPING:".concat(v1)
                         0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, tv_ty,
                         0x206e, set_text, 0x0010, 0x000e,
                     ],
@@ -38168,14 +38748,52 @@ mod tests {
                     registers: 5,
                     ins: 2,
                     insns: &[
-                        0x0014, 0x0000, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, et_ty,
-                        0x106e, edit_get_text, 0x0000, 0x000c, 0x106e, obj_to_str, 0x0000,
+                        0x0014,
+                        0x0000,
+                        0x7f04,
+                        0x206e,
+                        find_v,
+                        0x0003,
+                        0x000c,
+                        0x001f,
+                        et_ty,
+                        0x106e,
+                        edit_get_text,
+                        0x0000,
+                        0x000c,
+                        0x106e,
+                        obj_to_str,
+                        0x0000,
                         0x010c, // v1 = url_bar.getText().toString()
-                        0x001a, s_nav, 0x206e, str_concat, 0x0010, 0x010c, // v1 = "NAV:".concat(v1)
-                        0x0014, 0x0003, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x001f, tv_ty,
-                        0x206e, set_text, 0x0010, // status_tv.setText(v1)
-                        0x0014, 0x0001, 0x7f04, 0x206e, find_v, 0x0003, 0x000c, 0x0112, 0x206e,
-                        set_vis, 0x0010, // alert_banner.setVisibility(0)
+                        0x001a,
+                        s_nav,
+                        0x206e,
+                        str_concat,
+                        0x0010,
+                        0x010c, // v1 = "NAV:".concat(v1)
+                        0x0014,
+                        0x0003,
+                        0x7f04,
+                        0x206e,
+                        find_v,
+                        0x0003,
+                        0x000c,
+                        0x001f,
+                        tv_ty,
+                        0x206e,
+                        set_text,
+                        0x0010, // status_tv.setText(v1)
+                        0x0014,
+                        0x0001,
+                        0x7f04,
+                        0x206e,
+                        find_v,
+                        0x0003,
+                        0x000c,
+                        0x0112,
+                        0x206e,
+                        set_vis,
+                        0x0010, // alert_banner.setVisibility(0)
                         0x000e,
                     ],
                 },
@@ -38194,7 +38812,10 @@ mod tests {
         // Lifecycle reached onResume, and GONE alert_banner is hidden!
         assert_eq!(ui.report().ui_text.as_deref(), Some("GO\nRESUMED"));
         let labels: Vec<&str> = ui.scene().boxes.iter().map(|b| b.label.as_str()).collect();
-        assert!(!labels.contains(&"ALERT_BANNER"), "GONE view leaked: {labels:?}");
+        assert!(
+            !labels.contains(&"ALERT_BANNER"),
+            "GONE view leaked: {labels:?}"
+        );
         assert!(labels.contains(&"Enter URL"), "missing hint: {labels:?}");
 
         // Toolbar horizontal check: home_button, Enter URL, tab_switcher_button, menu_button on same row!
@@ -38248,7 +38869,12 @@ mod tests {
                 timestamp_ns: 0,
             })
             .unwrap();
-        for (kc, ch) in [(0x4F, 'o' as u32), (0x4B, 'k' as u32), (0x58, 'x' as u32), (0x08, 0)] {
+        for (kc, ch) in [
+            (0x4F, 'o' as u32),
+            (0x4B, 'k' as u32),
+            (0x58, 'x' as u32),
+            (0x08, 0),
+        ] {
             let out = ui
                 .handle_event(InputEvent::Key {
                     action: KeyAction::Down,
@@ -38493,16 +39119,60 @@ mod tests {
                     registers: 5,
                     ins: 2,
                     insns: &[
-                        0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0003,
-                        0x0022, ft_ty, 0x011a, s_done, 0x3070, ft_init, 0x0130,
-                        0x1072, runnable_run, 0x0000,
-                        0x1072, future_get, 0x0000, 0x020c, 0x021f, str_ty,
-                        0x0022, th_ty, 0x2070, th_init, 0x0030,
-                        0x1072, runnable_run, 0x0000,
-                        0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0003, 0x000c, 0x001f, et_ty,
-                        0x206e, set_text, 0x0020,
-                        0x206e, add_tw, 0x0030,
-                        0x0014, 0x0001, 0x7f02, 0x206e, find_v, 0x0003, 0x000c, 0x206e, set_click,
+                        0x0014,
+                        0x0000,
+                        0x7f01,
+                        0x206e,
+                        set_cv,
+                        0x0003,
+                        0x0022,
+                        ft_ty,
+                        0x011a,
+                        s_done,
+                        0x3070,
+                        ft_init,
+                        0x0130,
+                        0x1072,
+                        runnable_run,
+                        0x0000,
+                        0x1072,
+                        future_get,
+                        0x0000,
+                        0x020c,
+                        0x021f,
+                        str_ty,
+                        0x0022,
+                        th_ty,
+                        0x2070,
+                        th_init,
+                        0x0030,
+                        0x1072,
+                        runnable_run,
+                        0x0000,
+                        0x0014,
+                        0x0000,
+                        0x7f02,
+                        0x206e,
+                        find_v,
+                        0x0003,
+                        0x000c,
+                        0x001f,
+                        et_ty,
+                        0x206e,
+                        set_text,
+                        0x0020,
+                        0x206e,
+                        add_tw,
+                        0x0030,
+                        0x0014,
+                        0x0001,
+                        0x7f02,
+                        0x206e,
+                        find_v,
+                        0x0003,
+                        0x000c,
+                        0x206e,
+                        set_click,
                         0x0030,
                         0x000e,
                     ],
@@ -38646,9 +39316,12 @@ mod tests {
         //        else calls GetStringUTFChars -> ReleaseStringUTFChars -> NewStringUTF("JNI_OK").
         let so_bytes = {
             let mut b = vec![0u8; 0x3000];
-            let p16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
-            let p32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            let p64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            let p16 =
+                |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
             b[..4].copy_from_slice(b"\x7fELF");
             b[4] = 2;
             b[5] = 1;
@@ -38660,7 +39333,14 @@ mod tests {
             p16(&mut b, 52, 64);
             p16(&mut b, 54, 56);
             p16(&mut b, 56, 4);
-            let phdr = |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, sz: u64, al: u64| {
+            let phdr = |buf: &mut [u8],
+                        idx: usize,
+                        ty: u32,
+                        fl: u32,
+                        off: u64,
+                        va: u64,
+                        sz: u64,
+                        al: u64| {
                 let p = 64 + idx * 56;
                 p32(buf, p, ty);
                 p32(buf, p + 4, fl);
@@ -38829,19 +39509,19 @@ mod tests {
                 0xf942_a908,    // 17: LDR X8, [X8, #1360] (slot 170 = ReleaseStringUTFChars)
                 0xd63f_0100,    // 18: BLR X8
                 // Wait: branch over null_branch! Let's jump straight to NewStringUTF at idx 20..
-                0x1400_000b,    // 19: B make_ret (+11 insns -> idx 30)
+                0x1400_000b, // 19: B make_ret (+11 insns -> idx 30)
                 // null_branch (idx 20, so CBZ at idx 6 needs imm19 = +14 -> 0xb400_01d5):
-                0xaa13_03e0,    // 20: MOV X0, X19
-                0x910d_4281,    // 21: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
-                0xf940_0268,    // 22: LDR X8, [X19, #0]
-                0xf940_1908,    // 23: LDR X8, [X8, #48] (FindClass)
-                0xd63f_0100,    // 24: BLR X8
-                0xaa00_03e1,    // 25: MOV X1, X0 (exc_cls)
-                0xaa13_03e0,    // 26: MOV X0, X19
-                0x910e_0282,    // 27: ADD X2, X20, #0x380 ("null tag")
-                0xf940_0268,    // 28: LDR X8, [X19, #0]
-                0xf940_3908,    // 29: LDR X8, [X8, #112] (slot 14 = ThrowNew; then B done!)
-                // Let's keep control flow linear & crystal clear below!
+                0xaa13_03e0, // 20: MOV X0, X19
+                0x910d_4281, // 21: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
+                0xf940_0268, // 22: LDR X8, [X19, #0]
+                0xf940_1908, // 23: LDR X8, [X8, #48] (FindClass)
+                0xd63f_0100, // 24: BLR X8
+                0xaa00_03e1, // 25: MOV X1, X0 (exc_cls)
+                0xaa13_03e0, // 26: MOV X0, X19
+                0x910e_0282, // 27: ADD X2, X20, #0x380 ("null tag")
+                0xf940_0268, // 28: LDR X8, [X19, #0]
+                0xf940_3908, // 29: LDR X8, [X8, #112] (slot 14 = ThrowNew; then B done!)
+                             // Let's keep control flow linear & crystal clear below!
             ];
             let _ = echo_fn;
             let echo_clean = [
@@ -38867,27 +39547,27 @@ mod tests {
                 0xaa13_03e0,    // 19: MOV X0, X19
                 0x910e_4281,    // 20: ADD X1, X20, #0x390 ("JNI_OK")
                 0xf940_0268,    // 21: LDR X8, [X19, #0]
-                0x1400_000c,    // 22: B +12 (idx 34: LDR X8,[X8,#1336] NewStringUTF; BLR X8; epilogue)
+                0x1400_000c, // 22: B +12 (idx 34: LDR X8,[X8,#1336] NewStringUTF; BLR X8; epilogue)
                 // idx 23 (null_branch):
-                0xaa13_03e0,    // 23: MOV X0, X19
-                0x910d_4281,    // 24: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
-                0xf940_0268,    // 25: LDR X8, [X19, #0]
-                0xf940_1908,    // 26: LDR X8, [X8, #48] (FindClass)
-                0xd63f_0100,    // 27: BLR X8
-                0xaa00_03e1,    // 28: MOV X1, X0
-                0xaa13_03e0,    // 29: MOV X0, X19
-                0x910e_0282,    // 30: ADD X2, X20, #0x380 ("null tag")
-                0xf940_0268,    // 31: LDR X8, [X19, #0]
-                0xf940_3908,    // 32: LDR X8, [X8, #112] (ThrowNew)
-                0x1400_0002,    // 33: B +2 (idx 35: BLR X8; epilogue)
+                0xaa13_03e0, // 23: MOV X0, X19
+                0x910d_4281, // 24: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
+                0xf940_0268, // 25: LDR X8, [X19, #0]
+                0xf940_1908, // 26: LDR X8, [X8, #48] (FindClass)
+                0xd63f_0100, // 27: BLR X8
+                0xaa00_03e1, // 28: MOV X1, X0
+                0xaa13_03e0, // 29: MOV X0, X19
+                0x910e_0282, // 30: ADD X2, X20, #0x380 ("null tag")
+                0xf940_0268, // 31: LDR X8, [X19, #0]
+                0xf940_3908, // 32: LDR X8, [X8, #112] (ThrowNew)
+                0x1400_0002, // 33: B +2 (idx 35: BLR X8; epilogue)
                 // idx 34:
-                0xf942_9d08,    // 34: LDR X8, [X8, #1336] (slot 167 = NewStringUTF)
+                0xf942_9d08, // 34: LDR X8, [X8, #1336] (slot 167 = NewStringUTF)
                 // idx 35:
-                0xd63f_0100,    // 35: BLR X8
-                0xf940_13f5,    // 36: LDR X21, [SP, #32]
-                0xa941_53f3,    // 37: LDP X19, X20, [SP, #16]
-                0xa8c3_7bfd,    // 38: LDP X29, X30, [SP], #48
-                0xd65f_03c0,    // 39: RET
+                0xd63f_0100, // 35: BLR X8
+                0xf940_13f5, // 36: LDR X21, [SP, #32]
+                0xa941_53f3, // 37: LDP X19, X20, [SP, #16]
+                0xa8c3_7bfd, // 38: LDP X29, X30, [SP], #48
+                0xd65f_03c0, // 39: RET
             ];
             for (i, w) in echo_clean.into_iter().enumerate() {
                 p32(&mut b, 0x1140 + i * 4, w);
@@ -38895,18 +39575,18 @@ mod tests {
 
             // PT_DYNAMIC at 0x2000
             let dyn_entries: &[(u64, u64)] = &[
-                (14, soname_off),             // DT_SONAME
-                (5, 0x0300),                  // DT_STRTAB
-                (10, strtab.len() as u64),    // DT_STRSZ
-                (6, 0x0200),                  // DT_SYMTAB
-                (11, 24),                     // DT_SYMENT
-                (4, 0x0400),                  // DT_HASH
-                (7, 0x0500),                  // DT_RELA
-                (8, 4 * 24),                  // DT_RELASZ
-                (9, 24),                      // DT_RELAENT
-                (25, 0x2100),                 // DT_INIT_ARRAY
-                (27, 8),                      // DT_INIT_ARRAYSZ
-                (0, 0),                       // DT_NULL
+                (14, soname_off),          // DT_SONAME
+                (5, 0x0300),               // DT_STRTAB
+                (10, strtab.len() as u64), // DT_STRSZ
+                (6, 0x0200),               // DT_SYMTAB
+                (11, 24),                  // DT_SYMENT
+                (4, 0x0400),               // DT_HASH
+                (7, 0x0500),               // DT_RELA
+                (8, 4 * 24),               // DT_RELASZ
+                (9, 24),                   // DT_RELAENT
+                (25, 0x2100),              // DT_INIT_ARRAY
+                (27, 8),                   // DT_INIT_ARRAYSZ
+                (0, 0),                    // DT_NULL
             ];
             for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
                 p64(&mut b, 0x2000 + i * 16, tag);
@@ -38997,11 +39677,7 @@ mod tests {
                 &[(no, 0, no, 0x01, 0x7f02_0000), (no, 2, no, 0x03, 7)],
             ));
             body.extend_from_slice(&axml_end_elem(no, 4));
-            body.extend_from_slice(&axml_start_elem(
-                no,
-                4,
-                &[(no, 0, no, 0x01, 0x7f02_0001)],
-            ));
+            body.extend_from_slice(&axml_start_elem(no, 4, &[(no, 0, no, 0x01, 0x7f02_0001)]));
             body.extend_from_slice(&axml_end_elem(no, 4));
             body.extend_from_slice(&axml_start_elem(
                 no,
@@ -39041,7 +39717,12 @@ mod tests {
             "V",
             &["Landroid/os/Bundle;"],
         );
-        let sys_load = db.method_id("Ljava/lang/System;", "loadLibrary", "V", &["Ljava/lang/String;"]);
+        let sys_load = db.method_id(
+            "Ljava/lang/System;",
+            "loadLibrary",
+            "V",
+            &["Ljava/lang/String;"],
+        );
         let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
         let find_v = db.method_id(
             "Landroid/app/Activity;",
@@ -39073,7 +39754,12 @@ mod tests {
             "V",
             &["Ljava/lang/CharSequence;"],
         );
-        let str_val_of = db.method_id("Ljava/lang/String;", "valueOf", "Ljava/lang/String;", &["I"]);
+        let str_val_of = db.method_id(
+            "Ljava/lang/String;",
+            "valueOf",
+            "Ljava/lang/String;",
+            &["I"],
+        );
         let str_concat = db.method_id(
             "Ljava/lang/String;",
             "concat",
@@ -39105,18 +39791,13 @@ mod tests {
         direct_methods.sort_by_key(|m| m.mid);
 
         let insns_oc = [
-            0x001a, s_lib, 0x1071, sys_load, 0x0000,
-            0x1071, sys_load, 0x0000,
-            0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0004,
-            0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0004, 0x000c, 0x001f, et_ty,
-            0x0112, 0x206e, set_hint, 0x0010,
-            0x106e, get_hint, 0x0000, 0x010c,
+            0x001a, s_lib, 0x1071, sys_load, 0x0000, 0x1071, sys_load, 0x0000, 0x0014, 0x0000,
+            0x7f01, 0x206e, set_cv, 0x0004, 0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0004, 0x000c,
+            0x001f, et_ty, 0x0112, 0x206e, set_hint, 0x0010, 0x106e, get_hint, 0x0000, 0x010c,
             0x0138, 0x000c, // if-eqz v1, +12
-            0x0014, 0x0003, 0x7f02, 0x206e, find_v, 0x0004, 0x000c, 0x001f, tv_ty,
-            0x021a, s_bad_hint, 0x206e, set_text, 0x0020,
-            0x0014, 0x0002, 0x7f02, 0x206e, find_v, 0x0004, 0x000c,
-            0x206e, set_click, 0x0040,
-            0x000e,
+            0x0014, 0x0003, 0x7f02, 0x206e, find_v, 0x0004, 0x000c, 0x001f, tv_ty, 0x021a,
+            s_bad_hint, 0x206e, set_text, 0x0020, 0x0014, 0x0002, 0x7f02, 0x206e, find_v, 0x0004,
+            0x000c, 0x206e, set_click, 0x0040, 0x000e,
         ];
         let insns_click = [
             0x0013, 0x0007, // const/16 v0, 7
@@ -39126,9 +39807,8 @@ mod tests {
             0x011a, s_sep, 0x206e, str_concat, 0x0010, 0x000c, // v0 = v0 + ":"
             0x011a, s_ping, 0x206e, nat_echo, 0x0014, 0x010c, // v1 = nativeEcho_tag("ping")
             0x206e, str_concat, 0x0010, 0x000c, // v0 = v0 + v1
-            0x0114, 0x0003, 0x7f02, 0x206e, find_v, 0x0014, 0x010c, 0x011f, tv_ty,
-            0x206e, set_text, 0x0001,
-            0x000e,
+            0x0114, 0x0003, 0x7f02, 0x206e, find_v, 0x0014, 0x010c, 0x011f, tv_ty, 0x206e,
+            set_text, 0x0001, 0x000e,
         ];
 
         let mut virtual_methods = vec![
@@ -39235,7 +39915,10 @@ mod tests {
         let mid_y = b_url.y + b_url.h / 2;
         let has_caret = (b_url.x + 3..b_url.x + b_url.w - 3)
             .any(|cx| px_at(&post_focus_rgba, cx, mid_y) == [120, 246, 255, 255]);
-        assert!(has_caret, "focused EditText must draw visible cyan caret bar");
+        assert!(
+            has_caret,
+            "focused EditText must draw visible cyan caret bar"
+        );
 
         // Click CALC button -> dispatches Dalvik OnClickListener -> calls AArch64 RegisterNatives
         // `nativeCompute(7, 35L)` + mangled `Java_com_example_Main_nativeEcho_1tag("ping")` -> "143:JNI_OK"!
@@ -39255,11 +39938,19 @@ mod tests {
                 timestamp_ns: 0,
             })
             .unwrap();
-        assert!(click_out.vm_dispatched && ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert!(
+            click_out.vm_dispatched && ui.report().stop.is_none(),
+            "stop={:?}",
+            ui.report().stop
+        );
         assert!(
             ui.scene().boxes.iter().any(|b| b.label == "143:JNI_OK"),
             "expected live AArch64 JNI UI update '143:JNI_OK', got {:?}",
-            ui.scene().boxes.iter().map(|b| &b.label).collect::<Vec<_>>()
+            ui.scene()
+                .boxes
+                .iter()
+                .map(|b| &b.label)
+                .collect::<Vec<_>>()
         );
         let _ = KeyAction::Down;
     }
@@ -39281,9 +39972,12 @@ mod tests {
         //      - FMUL S0, S0, S1; FADD S0, S0, S2; RET
         let so_bytes = {
             let mut b = vec![0u8; 0x3000];
-            let p16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
-            let p32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            let p64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            let p16 =
+                |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
             b[..4].copy_from_slice(b"\x7fELF");
             b[4] = 2;
             b[5] = 1;
@@ -39295,7 +39989,14 @@ mod tests {
             p16(&mut b, 52, 64);
             p16(&mut b, 54, 56);
             p16(&mut b, 56, 4);
-            let phdr = |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, sz: u64, al: u64| {
+            let phdr = |buf: &mut [u8],
+                        idx: usize,
+                        ty: u32,
+                        fl: u32,
+                        off: u64,
+                        va: u64,
+                        sz: u64,
+                        al: u64| {
                 let p = 64 + idx * 56;
                 p32(buf, p, ty);
                 p32(buf, p + 4, fl);
@@ -39350,62 +40051,65 @@ mod tests {
                 0xaa02_03f4,    // MOV X20, X2 (in_arr)
                 0x2a03_03f6,    // MOV W22, W3 (mask)
                 // len = GetArrayLength(env, in_arr) (slot 171 * 8 = 1368)
-                0xaa13_03e0,    // MOV X0, X19
-                0xaa14_03e1,    // MOV X1, X20
-                0xf940_0268,    // LDR X8, [X19, #0]
-                0xf942_ad08,    // LDR X8, [X8, #1368]
-                0xd63f_0100,    // BLR X8
-                0x2a00_03f5,    // MOV W21, W0 (len)
+                0xaa13_03e0, // MOV X0, X19
+                0xaa14_03e1, // MOV X1, X20
+                0xf940_0268, // LDR X8, [X19, #0]
+                0xf942_ad08, // LDR X8, [X8, #1368]
+                0xd63f_0100, // BLR X8
+                0x2a00_03f5, // MOV W21, W0 (len)
                 // elems = GetByteArrayElements(env, in_arr, 0) (slot 184 * 8 = 1472)
-                0xaa13_03e0,    // MOV X0, X19
-                0xaa14_03e1,    // MOV X1, X20
-                0xd280_0002,    // MOVZ X2, #0
-                0xf940_0268,    // LDR X8, [X19, #0]
-                0xf942_e108,    // LDR X8, [X8, #1472]
-                0xd63f_0100,    // BLR X8
-                0xaa00_03f8,    // MOV X24, X0 (elems)
+                0xaa13_03e0, // MOV X0, X19
+                0xaa14_03e1, // MOV X1, X20
+                0xd280_0002, // MOVZ X2, #0
+                0xf940_0268, // LDR X8, [X19, #0]
+                0xf942_e108, // LDR X8, [X8, #1472]
+                0xd63f_0100, // BLR X8
+                0xaa00_03f8, // MOV X24, X0 (elems)
                 // elems[0] ^= mask; elems[1] ^= mask
-                0x3940_0309,    // LDRB W9, [X24, #0]
-                0x4a16_0129,    // EOR W9, W9, W22
-                0x3900_0309,    // STRB W9, [X24, #0]
-                0x3940_0709,    // LDRB W9, [X24, #1]
-                0x4a16_0129,    // EOR W9, W9, W22
-                0x3900_0709,    // STRB W9, [X24, #1]
+                0x3940_0309, // LDRB W9, [X24, #0]
+                0x4a16_0129, // EOR W9, W9, W22
+                0x3900_0309, // STRB W9, [X24, #0]
+                0x3940_0709, // LDRB W9, [X24, #1]
+                0x4a16_0129, // EOR W9, W9, W22
+                0x3900_0709, // STRB W9, [X24, #1]
                 // out_arr = NewByteArray(env, len) (slot 176 * 8 = 1408)
-                0xaa13_03e0,    // MOV X0, X19
-                0x2a15_03e1,    // MOV W1, W21
-                0xf940_0268,    // LDR X8, [X19, #0]
-                0xf942_c108,    // LDR X8, [X8, #1408]
-                0xd63f_0100,    // BLR X8
-                0xaa00_03f7,    // MOV X23, X0 (out_arr)
+                0xaa13_03e0, // MOV X0, X19
+                0x2a15_03e1, // MOV W1, W21
+                0xf940_0268, // LDR X8, [X19, #0]
+                0xf942_c108, // LDR X8, [X8, #1408]
+                0xd63f_0100, // BLR X8
+                0xaa00_03f7, // MOV X23, X0 (out_arr)
                 // SetByteArrayRegion(env, out_arr, 0, len, elems) (slot 208 * 8 = 1664)
-                0xaa13_03e0,    // MOV X0, X19
-                0xaa17_03e1,    // MOV X1, X23
-                0xd280_0002,    // MOVZ X2, #0
-                0x2a15_03e3,    // MOV W3, W21
-                0xaa18_03e4,    // MOV X4, X24
-                0xf940_0268,    // LDR X8, [X19, #0]
-                0xf943_4108,    // LDR X8, [X8, #1664]
-                0xd63f_0100,    // BLR X8
+                0xaa13_03e0, // MOV X0, X19
+                0xaa17_03e1, // MOV X1, X23
+                0xd280_0002, // MOVZ X2, #0
+                0x2a15_03e3, // MOV W3, W21
+                0xaa18_03e4, // MOV X4, X24
+                0xf940_0268, // LDR X8, [X19, #0]
+                0xf943_4108, // LDR X8, [X8, #1664]
+                0xd63f_0100, // BLR X8
                 // ReleaseByteArrayElements(env, in_arr, elems, 0) (slot 192 * 8 = 1536)
-                0xaa13_03e0,    // MOV X0, X19
-                0xaa14_03e1,    // MOV X1, X20
-                0xaa18_03e2,    // MOV X2, X24
-                0xd280_0003,    // MOVZ X3, #0
-                0xf940_0268,    // LDR X8, [X19, #0]
-                0xf943_0108,    // LDR X8, [X8, #1536]
-                0xd63f_0100,    // BLR X8
-                0xaa17_03e0,    // MOV X0, X23
-                0xa943_63f7,    // LDP X23, X24, [SP, #48]
-                0xa942_5bf5,    // LDP X21, X22, [SP, #32]
-                0xa941_53f3,    // LDP X19, X20, [SP, #16]
-                0xa8c4_7bfd,    // LDP X29, X30, [SP], #64
-                0xd65f_03c0,    // RET
+                0xaa13_03e0, // MOV X0, X19
+                0xaa14_03e1, // MOV X1, X20
+                0xaa18_03e2, // MOV X2, X24
+                0xd280_0003, // MOVZ X3, #0
+                0xf940_0268, // LDR X8, [X19, #0]
+                0xf943_0108, // LDR X8, [X8, #1536]
+                0xd63f_0100, // BLR X8
+                0xaa17_03e0, // MOV X0, X23
+                0xa943_63f7, // LDP X23, X24, [SP, #48]
+                0xa942_5bf5, // LDP X21, X22, [SP, #32]
+                0xa941_53f3, // LDP X19, X20, [SP, #16]
+                0xa8c4_7bfd, // LDP X29, X30, [SP], #64
+                0xd65f_03c0, // RET
             ];
             for (i, w) in xor_fn.into_iter().enumerate() {
                 p32(&mut b, 0x1000 + i * 4, w);
             }
-            for (i, w) in [0x1e21_0800u32, 0x1e22_2800, 0xd65f_03c0].into_iter().enumerate() {
+            for (i, w) in [0x1e21_0800u32, 0x1e22_2800, 0xd65f_03c0]
+                .into_iter()
+                .enumerate()
+            {
                 p32(&mut b, 0x1100 + i * 4, w);
             }
 
@@ -39511,14 +40215,24 @@ mod tests {
         let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
         let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
         let nat_xor = db.method_id("Lcom/example/Main;", "nativeXorClone", "[B", &["[B", "B"]);
-        let nat_mad = db.method_id("Lcom/example/Main;", "nativeMadFloat", "F", &["F", "F", "F"]);
+        let nat_mad = db.method_id(
+            "Lcom/example/Main;",
+            "nativeMadFloat",
+            "F",
+            &["F", "F", "F"],
+        );
         let main_oc = db.method_id(
             "Lcom/example/Main;",
             "onCreate",
             "V",
             &["Landroid/os/Bundle;"],
         );
-        let sys_load = db.method_id("Ljava/lang/System;", "loadLibrary", "V", &["Ljava/lang/String;"]);
+        let sys_load = db.method_id(
+            "Ljava/lang/System;",
+            "loadLibrary",
+            "V",
+            &["Ljava/lang/String;"],
+        );
         let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
         let find_v = db.method_id(
             "Landroid/app/Activity;",
@@ -39532,7 +40246,12 @@ mod tests {
             "V",
             &["Ljava/lang/CharSequence;"],
         );
-        let str_val_of = db.method_id("Ljava/lang/String;", "valueOf", "Ljava/lang/String;", &["I"]);
+        let str_val_of = db.method_id(
+            "Ljava/lang/String;",
+            "valueOf",
+            "Ljava/lang/String;",
+            &["I"],
+        );
         let tv_ty = db.type_id("Landroid/widget/TextView;");
         let ba_ty = db.type_id("[B");
         let s_lib = db.str_id("arrfp") as u16;
@@ -39546,9 +40265,8 @@ mod tests {
         //   int total = in[0] + out[1] + out.length + (int)f; // 21 + 37 + 2 + 12 = 72
         //   ((TextView) findViewById(0x7f020000)).setText(String.valueOf(total));
         let insns_oc = [
-            0x001a, s_lib, 0x1071, sys_load, 0x0000,
-            0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0006,
-            0x2112, 0x1023, ba_ty, // v0 = new byte[2]
+            0x001a, s_lib, 0x1071, sys_load, 0x0000, 0x0014, 0x0000, 0x7f01, 0x206e, set_cv,
+            0x0006, 0x2112, 0x1023, ba_ty, // v0 = new byte[2]
             0x0112, 0x0213, 0x0010, 0x024f, 0x0100, // v0[0] = 0x10 (aput-byte v2, v0, v1)
             0x1112, 0x0213, 0x0020, 0x024f, 0x0100, // v0[1] = 0x20
             0x5112, 0x2071, nat_xor, 0x0010, 0x030c, // v3 = nativeXorClone(v0, 5)
@@ -39564,9 +40282,8 @@ mod tests {
             0x5587, // float-to-int v5, v5 -> 12
             0x0490, 0x0504, // v4 = 60 + 12 = 72
             0x1071, str_val_of, 0x0004, 0x040c, // v4 = String.valueOf(72)
-            0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0006, 0x000c, 0x001f, tv_ty,
-            0x206e, set_text, 0x0040,
-            0x000e,
+            0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0006, 0x000c, 0x001f, tv_ty, 0x206e,
+            set_text, 0x0040, 0x000e,
         ];
         let insns_init: [u16; 4] = [0x1070, act_super_init, 0x0000, 0x000e];
         let mut direct_methods = vec![
@@ -39654,7 +40371,10 @@ mod tests {
             buf[off..off + 4].try_into().unwrap()
         };
         assert_eq!(px(&rgba, 400, et_box.x, et_box.y), [96, 238, 255, 255]);
-        assert_eq!(px(&rgba, 400, et_box.x + 1, et_box.y + 1), [96, 238, 255, 255]);
+        assert_eq!(
+            px(&rgba, 400, et_box.x + 1, et_box.y + 1),
+            [96, 238, 255, 255]
+        );
         let mid_y = et_box.y + et_box.h / 2;
         assert!(
             (et_box.x + 3..et_box.x + et_box.w - 3)
@@ -39687,6 +40407,1370 @@ mod tests {
         assert!(
             ui.scene().boxes.iter().any(|b| b.label == "No ID Hint"),
             "id-less EditText must restore hint after VK_BACK to empty"
+        );
+    }
+
+    #[test]
+    fn wave22_reentrant_jni_fields_methods_newobject_valist_jvalue_fp_and_pingpong() {
+        // Real multi-class DEX + AArch64 ET_DYN `lib/arm64-v8a/libreentrant.so` verifying:
+        // 1) JNI_OnLoad SetStaticIntField(Main.sCounter = 100) synced into live Vm.statics!
+        // 2) 64-bit Dalvik `J` (0x0000_0002_0000_0003) and `D` (3.5 in D0) marshaling!
+        // 3) GetObjectClass(env, this) + GetFieldID("noSuchField") -> NoSuchFieldError + ExceptionCheck + ExceptionClear!
+        // 4) GetStaticIntField / SetStaticIntField, GetFloatField (S0) / SetFloatField (S0),
+        //    GetObjectField("[I") + in-place SetIntArrayRegion syncing back to Dalvik Vm.arrays!
+        // 5) Re-entrant CallIntMethodV (32-byte AAPCS64 __va_list) -> Dalvik `javaStep` ->
+        //    nested same-DSO AArch64 `nativeLeaf` without clobbering outer ARM64 stack!
+        // 6) Re-entrant CallStaticDoubleMethodA (const jvalue*) returning f64 in D0!
+        // 7) Re-entrant NewObject + Dalvik `Box.<init>(I)V` + SetObjectField("SYNCED")!
+        let so_bytes = {
+            let mut b = vec![0u8; 0x3000];
+            let p16 =
+                |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[6] = 1;
+            p16(&mut b, 16, 3);
+            p16(&mut b, 18, 183);
+            p32(&mut b, 20, 1);
+            p64(&mut b, 32, 64);
+            p16(&mut b, 52, 64);
+            p16(&mut b, 54, 56);
+            p16(&mut b, 56, 4);
+            let phdr = |buf: &mut [u8],
+                        idx: usize,
+                        ty: u32,
+                        fl: u32,
+                        off: u64,
+                        va: u64,
+                        sz: u64,
+                        al: u64| {
+                let p = 64 + idx * 56;
+                p32(buf, p, ty);
+                p32(buf, p + 4, fl);
+                p64(buf, p + 8, off);
+                p64(buf, p + 16, va);
+                p64(buf, p + 24, va);
+                p64(buf, p + 32, sz);
+                p64(buf, p + 40, sz);
+                p64(buf, p + 48, al);
+            };
+            phdr(&mut b, 0, 1, 4, 0x0000, 0x0000, 0x0800, 0x1000);
+            phdr(&mut b, 1, 1, 5, 0x1000, 0x1000, 0x0800, 0x1000);
+            phdr(&mut b, 2, 1, 6, 0x2000, 0x2000, 0x0800, 0x1000);
+            phdr(&mut b, 3, 2, 6, 0x2000, 0x2000, 0x0100, 8);
+
+            let mut strtab = vec![0u8];
+            let push_s = |st: &mut Vec<u8>, s: &str| -> u32 {
+                let o = st.len() as u32;
+                st.extend_from_slice(s.as_bytes());
+                st.push(0);
+                o
+            };
+            let soname_off = push_s(&mut strtab, "libreentrant.so") as u64;
+            let s_onload = push_s(&mut strtab, "JNI_OnLoad");
+            let s_leaf = push_s(&mut strtab, "Java_com_example_Main_nativeLeaf");
+            let s_orch = push_s(&mut strtab, "Java_com_example_Main_nativeOrchestrate");
+            b[0x0300..0x0300 + strtab.len()].copy_from_slice(&strtab);
+
+            let wsym = |buf: &mut [u8], idx: usize, name: u32, va: u64, sz: u64| {
+                let o = 0x0200 + idx * 24;
+                p32(buf, o, name);
+                buf[o + 4] = 0x12;
+                buf[o + 5] = 0;
+                p16(buf, o + 6, 2);
+                p64(buf, o + 8, va);
+                p64(buf, o + 16, sz);
+            };
+            wsym(&mut b, 1, s_onload, 0x1000, 0xa0);
+            wsym(&mut b, 2, s_leaf, 0x10c0, 0x20);
+            wsym(&mut b, 3, s_orch, 0x1100, 0x400);
+            p32(&mut b, 0x0400, 1);
+            p32(&mut b, 0x0404, 4);
+            p32(&mut b, 0x0408, 1);
+            p32(&mut b, 0x040c, 0);
+            p32(&mut b, 0x0410, 2);
+            p32(&mut b, 0x0414, 3);
+            p32(&mut b, 0x0418, 0);
+
+            // C-string literals in RW page 0x2200..0x2400:
+            let mut put_cstr = |off: usize, s: &[u8]| {
+                b[off..off + s.len()].copy_from_slice(s);
+            };
+            put_cstr(0x2200, b"com/example/Main\0");
+            put_cstr(0x2220, b"sCounter\0");
+            put_cstr(0x2230, b"I\0");
+            put_cstr(0x2240, b"noSuchField\0");
+            put_cstr(0x2250, b"mScale\0");
+            put_cstr(0x2260, b"F\0");
+            put_cstr(0x2270, b"mNums\0");
+            put_cstr(0x2280, b"[I\0");
+            put_cstr(0x2290, b"javaStep\0");
+            put_cstr(0x22a0, b"(I)I\0");
+            put_cstr(0x22b0, b"javaMulDouble\0");
+            put_cstr(0x22c8, b"(DI)D\0");
+            put_cstr(0x22d8, b"mScore\0");
+            put_cstr(0x22e8, b"com/example/Box\0");
+            put_cstr(0x2300, b"<init>\0");
+            put_cstr(0x2310, b"(I)V\0");
+            put_cstr(0x2320, b"mLabel\0");
+            put_cstr(0x2330, b"Ljava/lang/String;\0");
+            put_cstr(0x2350, b"SYNCED\0");
+            // 64-bit double constant 4.5f64 at 0x2360:
+            p64(&mut b, 0x2360, (4.5f64).to_bits());
+
+            let add_x_imm = |rd: u32, rn: u32, imm12: u32| -> u32 {
+                0x9100_0000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd
+            };
+            let mov_x = |rd: u32, rm: u32| -> u32 { 0xaa00_03e0 | (rm << 16) | rd };
+            let mov_w = |rd: u32, rm: u32| -> u32 { 0x2a00_03e0 | (rm << 16) | rd };
+            let movz_w =
+                |rd: u32, imm16: u32| -> u32 { 0x5280_0000 | ((imm16 & 0xffff) << 5) | rd };
+            let ldr_x8_slot = |slot: u32| -> u32 { 0xf940_0108 | (slot << 10) };
+            let str_x_sp = |rt: u32, off: u32| -> u32 { 0xf900_03e0 | ((off / 8) << 10) | rt };
+            let str_w_sp = |rt: u32, off: u32| -> u32 { 0xb900_03e0 | ((off / 4) << 10) | rt };
+
+            // 1. JNI_OnLoad(JavaVM* x0, void* x1) at VA 0x1000:
+            //    GetEnv -> FindClass("com/example/Main") -> GetStaticFieldID("sCounter","I")
+            //    -> SetStaticIntField(cls, fid, 100) -> return JNI_VERSION_1_6.
+            let onload = [
+                0xa9bc_7bfdu32,       // STP X29, X30, [SP, #-64]!
+                0xa901_53f3,          // STP X19, X20, [SP, #16]
+                0xa902_5bf5,          // STP X21, X22, [SP, #32]
+                0xb000_0014,          // ADRP X20, +0x1000 (0x2000)
+                0xf940_0008,          // LDR X8, [X0, #0]
+                ldr_x8_slot(6),       // JavaVM::GetEnv
+                add_x_imm(1, 31, 48), // &env at [SP + 48]
+                movz_w(2, 6),
+                0x72a0_0022, // MOVK W2, #1, LSL #16
+                0xd63f_0100, // BLR X8
+                0xf940_1bf3, // LDR X19, [SP, #48] (env)
+                mov_x(0, 19),
+                add_x_imm(1, 20, 0x200), // "com/example/Main"
+                0xf940_0268,             // LDR X8, [X19, #0]
+                ldr_x8_slot(6),          // FindClass
+                0xd63f_0100,
+                mov_x(21, 0), // X21 = cls
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 20, 0x220), // "sCounter"
+                add_x_imm(3, 20, 0x230), // "I"
+                0xf940_0268,
+                ldr_x8_slot(144), // GetStaticFieldID
+                0xd63f_0100,
+                mov_x(2, 0), // fid
+                mov_x(0, 19),
+                mov_x(1, 21),
+                movz_w(3, 100),
+                0xf940_0268,
+                ldr_x8_slot(159), // SetStaticIntField
+                0xd63f_0100,
+                movz_w(0, 6),
+                0x72a0_0020,
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa8c4_7bfd,
+                0xd65f_03c0,
+            ];
+            for (i, w) in onload.into_iter().enumerate() {
+                p32(&mut b, 0x1000 + i * 4, w);
+            }
+
+            // 2. nativeLeaf(env, cls, x=W2) at VA 0x10c0 -> W2 + 5:
+            p32(&mut b, 0x10c0, 0x1100_1440); // ADD W0, W2, #5
+            p32(&mut b, 0x10c4, 0xd65f_03c0); // RET
+
+            // 3. nativeOrchestrate(env=X0, this=X1, bigLong=X2, inDbl=D0) at VA 0x1100:
+            let mut orch = Vec::new();
+            // Frame: 160 bytes (`SUB SP, SP, #160` = 0xd102_83ff; `ADD SP, SP, #160` = 0x9102_83ff)
+            orch.extend_from_slice(&[
+                0xd102_83ff, // SUB SP, SP, #160
+                0xa900_7bfd, // STP X29, X30, [SP, #0]
+                0xa901_53f3, // STP X19, X20, [SP, #16]
+                0xa902_5bf5, // STP X21, X22, [SP, #32]
+                0xa903_63f7, // STP X23, X24, [SP, #48]
+                str_x_sp(25, 144),
+                0xb000_0016,  // ADRP X22, +0x1000 (0x2000)
+                mov_x(19, 0), // X19 = env
+                mov_x(20, 1), // X20 = this
+                // W25 = (u32)(bigLong >> 32) + (u32)bigLong + (i32)inDbl = 2 + 3 + 3 = 8
+                0xd360_fc49, // LSR X9, X2, #32
+                0x0b02_0129, // ADD W9, W9, W2 (5)
+                0x1e78_000a, // FCVTZS W10, D0 (3)
+                0x0b0a_0139, // ADD W25, W9, W10 (8)
+                // Stash sentinel 0x7777 at [SP + 152] to verify same-DSO nested call doesn't clobber outer SP!
+                movz_w(9, 0x7777),
+                str_w_sp(9, 152),
+                // X21 = GetObjectClass(env, this) (slot 31)
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(31),
+                0xd63f_0100,
+                mov_x(21, 0),
+                // Missing DEX field -> GetFieldID(cls, "noSuchField", "I") == 0 & ExceptionCheck == 1 -> ExceptionClear
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x240),
+                add_x_imm(3, 22, 0x230),
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(228), // ExceptionCheck -> W0 == 1
+                0xd63f_0100,
+                0x0b00_0339, // ADD W25, W25, W0 (8 + 1 - 1 below; keep W0==1 check: if W0==1, +0 via SUB)
+                0x5100_0739, // SUB W25, W25, #1 (stays 8 iff ExceptionCheck returned 1!)
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(17), // ExceptionClear
+                0xd63f_0100,
+                // Static sCounter: fid = GetStaticFieldID(cls, "sCounter", "I") (144)
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x220),
+                add_x_imm(3, 22, 0x230),
+                0xf940_0268,
+                ldr_x8_slot(144),
+                0xd63f_0100,
+                mov_x(23, 0),
+                mov_x(0, 19),
+                mov_x(1, 21),
+                mov_x(2, 23),
+                0xf940_0268,
+                ldr_x8_slot(150), // GetStaticIntField -> 110
+                0xd63f_0100,
+                0x0b19_0003, // ADD W3, W0, W25 (110 + 8 = 118)
+                mov_x(0, 19),
+                mov_x(1, 21),
+                mov_x(2, 23),
+                0xf940_0268,
+                ldr_x8_slot(159), // SetStaticIntField -> 118
+                0xd63f_0100,
+                // Float field mScale via S0: GetFieldID(cls, "mScale", "F") -> GetFloatField (102) -> FADD S0,S0,S0 -> SetFloatField (111)
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x250),
+                add_x_imm(3, 22, 0x260),
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(23, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                0xf940_0268,
+                ldr_x8_slot(102), // GetFloatField -> S0 = 2.5f
+                0xd63f_0100,
+                0x1e20_2800, // FADD S0, S0, S0 (5.0f)
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                0xf940_0268,
+                ldr_x8_slot(111), // SetFloatField(env, this, fid, S0=5.0f)
+                0xd63f_0100,
+                // Array field mNums: GetFieldID(cls, "mNums", "[I") -> GetObjectField (95) -> SetIntArrayRegion (211) [77, 88]
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x270),
+                add_x_imm(3, 22, 0x280),
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(95), // GetObjectField -> arr
+                0xd63f_0100,
+                mov_x(1, 0), // X1 = arr
+                movz_w(9, 77),
+                str_w_sp(9, 96),
+                movz_w(9, 88),
+                str_w_sp(9, 100),
+                mov_x(0, 19),
+                movz_w(2, 0),
+                movz_w(3, 2),
+                add_x_imm(4, 31, 96),
+                0xf940_0268,
+                ldr_x8_slot(211), // SetIntArrayRegion(env, arr, 0, 2, SP+96)
+                0xd63f_0100,
+                // Re-entrant CallIntMethodV (slot 50) on javaStep(10) using 32-byte AAPCS64 __va_list at [SP + 64]:
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x290), // "javaStep"
+                add_x_imm(3, 22, 0x2a0), // "(I)I"
+                0xf940_0268,
+                ldr_x8_slot(33), // GetMethodID
+                0xd63f_0100,
+                mov_x(23, 0), // mid_step
+                movz_w(9, 10),
+                str_x_sp(9, 104),       // saved arg slot at [SP + 104] = 10
+                add_x_imm(10, 31, 112), // gr_top = SP + 112
+                str_x_sp(10, 64),       // __stack = SP + 112
+                str_x_sp(10, 72),       // __gr_top = SP + 112
+                str_x_sp(10, 80),       // __vr_top = SP + 112
+                0x1280_00e9, // MOVN W9, #7 -> -8 (__gr_offs = -8 -> reads [gr_top - 8] = [SP + 104]!)
+                str_w_sp(9, 88), // __gr_offs = -8
+                movz_w(9, 0),
+                str_w_sp(9, 92), // __vr_offs = 0
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                add_x_imm(3, 31, 64), // &va_list
+                0xf940_0268,
+                ldr_x8_slot(50), // CallIntMethodV -> javaStep(10) -> nativeLeaf(35) -> 40!
+                0xd63f_0100,
+                mov_w(24, 0), // W24 = 40
+                // Verify outer stack sentinel [SP + 152] == 0x7777 survived inner same-DSO nativeLeaf call!
+                0xb940_9be9, // LDR W9, [SP, #152]
+                0x728e_eee9, // EOR check: MOVK? No, SUB W9, W9, W9? Let's load 0x7777 into W10 and SUB!
+            ]);
+            // Replace last instruction with exact sentinel check: W24 += ([SP+152] - 0x7777) == +0!
+            orch.pop();
+            orch.extend_from_slice(&[
+                movz_w(10, 0x7777),
+                0x4b0a_0129, // SUB W9, W9, W10 (0 iff [SP+152] intact!)
+                0x0b09_0318, // ADD W24, W24, W9 (40)
+                // Re-entrant CallStaticDoubleMethodA (slot 140) on javaMulDouble(4.5, 6) -> D0 = 27.0:
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x2b0), // "javaMulDouble"
+                add_x_imm(3, 22, 0x2c8), // "(DI)D"
+                0xf940_0268,
+                ldr_x8_slot(113), // GetStaticMethodID
+                0xd63f_0100,
+                mov_x(23, 0),
+                0xf941_b2c9,      // LDR X9, [X22, #0x360] (4.5f64 bits)
+                str_x_sp(9, 112), // jvalue[0].d = 4.5
+                movz_w(9, 6),
+                str_x_sp(9, 120), // jvalue[1].i = 6
+                mov_x(0, 19),
+                mov_x(1, 21),
+                mov_x(2, 23),
+                add_x_imm(3, 31, 112), // &jvalue[0]
+                0xf940_0268,
+                ldr_x8_slot(140), // CallStaticDoubleMethodA -> D0 = 27.0!
+                0xd63f_0100,
+                0x1e78_0009, // FCVTZS W9, D0 (27)
+                0x0b09_0318, // ADD W24, W24, W9 (40 + 27 = 67)
+                // Write mScore = 67 via SetIntField (slot 109):
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x2d8), // "mScore"
+                add_x_imm(3, 22, 0x230), // "I"
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_w(3, 24),
+                0xf940_0268,
+                ldr_x8_slot(109), // SetIntField
+                0xd63f_0100,
+                // Write mLabel = NewStringUTF("SYNCED") via SetObjectField (slot 104):
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x350), // "SYNCED"
+                0xf940_0268,
+                ldr_x8_slot(167), // NewStringUTF
+                0xd63f_0100,
+                mov_x(24, 0), // jstr
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x320), // "mLabel"
+                add_x_imm(3, 22, 0x330), // "Ljava/lang/String;"
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(3, 24),
+                0xf940_0268,
+                ldr_x8_slot(104), // SetObjectField
+                0xd63f_0100,
+                // NewObject(Box, <init>(I)V, 9) (slot 28) -> Box{val = 90} returned to Dalvik!
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x2e8), // "com/example/Box"
+                0xf940_0268,
+                ldr_x8_slot(6), // FindClass
+                0xd63f_0100,
+                mov_x(23, 0), // box_cls
+                mov_x(0, 19),
+                mov_x(1, 23),
+                add_x_imm(2, 22, 0x300), // "<init>"
+                add_x_imm(3, 22, 0x310), // "(I)V"
+                0xf940_0268,
+                ldr_x8_slot(33), // GetMethodID
+                0xd63f_0100,
+                mov_x(2, 0), // box_ctor
+                mov_x(0, 19),
+                mov_x(1, 23),
+                movz_w(3, 9), // arg0 = 9
+                0xf940_0268,
+                ldr_x8_slot(28), // NewObject -> runs Box.<init>(9) -> box.val = 90
+                0xd63f_0100,
+                0xf940_4bf9, // LDR X25, [SP, #144]
+                0xa943_63f7,
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa940_7bfd,
+                0x9102_83ff, // ADD SP, SP, #160
+                0xd65f_03c0, // RET
+            ]);
+            for (i, w) in orch.into_iter().enumerate() {
+                p32(&mut b, 0x1100 + i * 4, w);
+            }
+
+            let dyn_entries: &[(u64, u64)] = &[
+                (14, soname_off),
+                (5, 0x0300),
+                (10, strtab.len() as u64),
+                (6, 0x0200),
+                (11, 24),
+                (4, 0x0400),
+                (0, 0),
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                p64(&mut b, 0x2000 + i * 16, tag);
+                p64(&mut b, 0x2008 + i * 16, val);
+            }
+            b
+        };
+
+        // Minimal ARSC + layout with 1 TextView @id/out_tv (0x7f020000):
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["layout", "id"]);
+        let key_pool = axml_pool(&["main", "out_tv"]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&2u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&2u32.to_le_bytes());
+        let build_dense = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            (spec, axml_chunk(0x0201, &ty_hdr, &ty_body))
+        };
+        let (s1, t1) = build_dense(1, &[(0, 3, 0)]);
+        let (s2, t2) = build_dense(2, &[(1, 0x12, 0)]);
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s1, &t1, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        let no = u32::MAX;
+        let main_xml = {
+            let strings = ["id", "text", "LinearLayout", "TextView", "BOOT"];
+            let mut map_b = Vec::new();
+            for id in [0x0101_00d0u32, 0x0101_014f] {
+                map_b.extend_from_slice(&id.to_le_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&axml_pool(&strings));
+            body.extend_from_slice(&axml_chunk(0x0180, &[], &map_b));
+            body.extend_from_slice(&axml_start_elem(no, 2, &[]));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                3,
+                &[(no, 0, no, 0x01, 0x7f02_0000), (no, 1, no, 0x03, 4)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 3));
+            body.extend_from_slice(&axml_end_elem(no, 2));
+            axml_chunk(0x0003, &[], &body)
+        };
+
+        let mut db = DexBuilder::new();
+        let f_scounter = db.field_id("Lcom/example/Main;", "sCounter", "I", true);
+        let f_mscore = db.field_id("Lcom/example/Main;", "mScore", "I", false);
+        let f_mscale = db.field_id("Lcom/example/Main;", "mScale", "F", false);
+        let f_mlabel = db.field_id("Lcom/example/Main;", "mLabel", "Ljava/lang/String;", false);
+        let f_mnums = db.field_id("Lcom/example/Main;", "mNums", "[I", false);
+        let f_box_val = db.field_id("Lcom/example/Box;", "val", "I", false);
+
+        let obj_init = db.method_id("Ljava/lang/Object;", "<init>", "V", &[]);
+        let box_init = db.method_id("Lcom/example/Box;", "<init>", "V", &["I"]);
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let nat_leaf = db.method_id("Lcom/example/Main;", "nativeLeaf", "I", &["I"]);
+        let java_mul_d = db.method_id("Lcom/example/Main;", "javaMulDouble", "D", &["D", "I"]);
+        let java_step = db.method_id("Lcom/example/Main;", "javaStep", "I", &["I"]);
+        let nat_orch = db.method_id(
+            "Lcom/example/Main;",
+            "nativeOrchestrate",
+            "Ljava/lang/Object;",
+            &["J", "D"],
+        );
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let sys_load = db.method_id(
+            "Ljava/lang/System;",
+            "loadLibrary",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let str_val_of = db.method_id(
+            "Ljava/lang/String;",
+            "valueOf",
+            "Ljava/lang/String;",
+            &["I"],
+        );
+        let str_concat = db.method_id(
+            "Ljava/lang/String;",
+            "concat",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let int_arr_ty = db.type_id("[I");
+        let box_ty = db.type_id("Lcom/example/Box;");
+        let tv_ty = db.type_id("Landroid/widget/TextView;");
+        let s_lib = db.str_id("reentrant") as u16;
+        let s_init = db.str_id("INIT") as u16;
+        let s_sep = db.str_id(":") as u16;
+
+        // Box.<init>(v1=this, v2=arg): super(); this.val = arg * 10; return-void
+        let insns_box_init = [
+            0x1070, obj_init, 0x0001, 0x00d8, 0x0a02, // mul-int/lit8 v0, v2, 10
+            0x1059, f_box_val, // iput v0, v1, Box.val
+            0x000e,
+        ];
+        // Main.<init>(v0=this)
+        let insns_main_init: [u16; 4] = [0x1070, act_super_init, 0x0000, 0x000e];
+        // static Main.javaMulDouble(v2..v3=a:double, v4=b:int) -> a * (double)b
+        let insns_mul_d = [
+            0x4083, // int-to-double v0..v1, v4
+            0x00ad, 0x0002, // mul-double v0..v1, v2..v3, v0..v1
+            0x0010, // return-wide v0
+        ];
+        // virtual Main.javaStep(v1=this, v2=delta):
+        //   v0 = this.mScore + delta; v0 = Main.nativeLeaf(v0); this.mScore = v0; return v0;
+        let insns_step = [
+            0x1052, f_mscore, // iget v0, v1, Main.mScore
+            0x0090, 0x0200, // add-int v0, v0, v2
+            0x1071, nat_leaf, 0x0000, 0x000a, // v0 = nativeLeaf(v0)
+            0x1059, f_mscore, // iput v0, v1, Main.mScore
+            0x000f,   // return v0
+        ];
+        // virtual Main.onCreate(v8=this, v9=bundle):
+        let d3_5 = (3.5f64).to_bits();
+        let insns_oc = [
+            0x001a,
+            s_lib,
+            0x1071,
+            sys_load,
+            0x0000, // JNI_OnLoad sets sCounter = 100
+            0x0014,
+            0x0000,
+            0x7f01,
+            0x206e,
+            set_cv,
+            0x0008,
+            // Main.sCounter += 10 -> 110
+            0x0060,
+            f_scounter,
+            0x00d8,
+            0x0a00, // add-int/lit8 v0, v0, 10 ( Wait: 0xd8 is add-int/lit8! )
+            0x0067,
+            f_scounter,
+            // this.mScore = 25; this.mScale = 2.5f; this.mLabel = "INIT"; this.mNums = new int[]{3, 4}
+            0x0013,
+            25,
+            0x8059,
+            f_mscore,
+            0x0014,
+            0x0000,
+            0x4020,
+            0x8059,
+            f_mscale,
+            0x001a,
+            s_init,
+            0x805b,
+            f_mlabel,
+            0x2212,
+            0x2123,
+            int_arr_ty, // v1 = new int[2]
+            0x0212,
+            0x3012,
+            0x004b,
+            0x0201, // v1[0] = 3
+            0x1212,
+            0x4012,
+            0x004b,
+            0x0201, // v1[1] = 4
+            0x815b,
+            f_mnums, // this.mNums = v1
+            // v1..v2 = 0x0000_0002_0000_0003L; v3..v4 = 3.5d
+            0x0118,
+            0x0003,
+            0x0000,
+            0x0002,
+            0x0000,
+            0x0318,
+            d3_5 as u16,
+            (d3_5 >> 16) as u16,
+            (d3_5 >> 32) as u16,
+            (d3_5 >> 48) as u16,
+            // v5 = (Box) this.nativeOrchestrate(v1..v2, v3..v4)
+            0x546e,
+            nat_orch,
+            0x3218,
+            0x050c,
+            0x051f,
+            box_ty,
+            // v6 = sCounter(118) + mScore(67) + (int)mScale(5) + mNums[0](77) + mNums[1](88) + box.val(90) = 445
+            0x0660,
+            f_scounter,
+            0x8052,
+            f_mscore,
+            0x0690,
+            0x0006,
+            0x8052,
+            f_mscale,
+            0x0087,
+            0x0690,
+            0x0006,
+            0x8154,
+            f_mnums,
+            0x0212,
+            0x0044,
+            0x0201,
+            0x0690,
+            0x0006,
+            0x1212,
+            0x0044,
+            0x0201,
+            0x0690,
+            0x0006,
+            0x5052,
+            f_box_val,
+            0x0690,
+            0x0006,
+            // text = String.valueOf(v6) + ":" + this.mLabel -> "445:SYNCED"
+            0x1071,
+            str_val_of,
+            0x0006,
+            0x060c,
+            0x001a,
+            s_sep,
+            0x206e,
+            str_concat,
+            0x0006,
+            0x060c,
+            0x8054,
+            f_mlabel,
+            0x206e,
+            str_concat,
+            0x0006,
+            0x060c,
+            0x0014,
+            0x0000,
+            0x7f02,
+            0x206e,
+            find_v,
+            0x0008,
+            0x000c,
+            0x001f,
+            tv_ty,
+            0x206e,
+            set_text,
+            0x0060,
+            0x000e,
+        ];
+        // WAIT: verify 0xd8 vs 0xda in Box.<init>!
+        // In Dalvik: 0xd8 is add-int/lit8, 0xd9 is rsub-int/lit8, 0xda is mul-int/lit8!!
+        let mut insns_box_init_fixed = insns_box_init;
+        insns_box_init_fixed[3] = 0x00da; // mul-int/lit8 v0, v2, 10!
+
+        let mut main_direct = vec![
+            DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &insns_main_init,
+            },
+            DexMethodSpec {
+                mid: nat_leaf,
+                registers: 0xFFFF,
+                ins: 1,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: java_mul_d,
+                registers: 5,
+                ins: 3,
+                insns: &insns_mul_d,
+            },
+        ];
+        main_direct.sort_by_key(|m| m.mid);
+
+        let mut main_virtual = vec![
+            DexMethodSpec {
+                mid: java_step,
+                registers: 3,
+                ins: 2,
+                insns: &insns_step,
+            },
+            DexMethodSpec {
+                mid: nat_orch,
+                registers: 0xFFFE,
+                ins: 5,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: main_oc,
+                registers: 10,
+                ins: 2,
+                insns: &insns_oc,
+            },
+        ];
+        main_virtual.sort_by_key(|m| m.mid);
+
+        let dex = db.build(&[
+            DexClassSpec {
+                desc: "Lcom/example/Box;",
+                super_desc: "Ljava/lang/Object;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: box_init,
+                    registers: 3,
+                    ins: 2,
+                    insns: &insns_box_init_fixed,
+                }],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Main;",
+                super_desc: "Landroid/app/Activity;",
+                direct_methods: main_direct,
+                virtual_methods: main_virtual,
+            },
+        ]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+            ("lib/arm64-v8a/libreentrant.so", &so_bytes),
+        ]);
+
+        let ui = ApkUiController::boot(apk, 64_000, 400, 300).unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert_eq!(ui.report().ui_text.as_deref(), Some("445:SYNCED"));
+    }
+
+    #[test]
+    fn wave22_reentrant_jni_nonvirtual_null_npe_and_custom_throw_roundtrip() {
+        // Exercises:
+        // 1. CallNonvirtualIntMethod(this, Base.class, Base.compute) -> 10 vs
+        //    CallIntMethod(this, Base.compute) -> 999 (overridden on Main);
+        // 2. GetIntField(NULL, fid) sets NullPointerException (ExceptionCheck == 1, cleared);
+        // 3. Re-entrant CallIntMethod -> Main.javaThrowBoom() throws custom Boom{code=73},
+        //    guest inspects ExceptionOccurred() live HeapObj handle via GetIntField(exc, Boom.code) == 73,
+        //    clears it, and a second native call re-throws that exact HeapObj via (*env)->Throw(env, exc)
+        //    which Dalvik catches in a try/catch block and reads caught.code == 73!
+        let so_bytes = {
+            let p16 =
+                |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            let mut b = vec![0u8; 0x3000];
+            b[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            b[4] = 2;
+            b[5] = 1;
+            b[6] = 1;
+            p16(&mut b, 16, 3);
+            p16(&mut b, 18, 183);
+            p32(&mut b, 20, 1);
+            p64(&mut b, 32, 64);
+            p16(&mut b, 52, 64);
+            p16(&mut b, 54, 56);
+            p16(&mut b, 56, 3);
+
+            p32(&mut b, 64, 1);
+            p32(&mut b, 68, 5);
+            p64(&mut b, 72, 0);
+            p64(&mut b, 80, 0);
+            p64(&mut b, 96, 0x2000);
+            p64(&mut b, 104, 0x2000);
+            p64(&mut b, 112, 0x1000);
+
+            let rw_off = 64 + 56;
+            p32(&mut b, rw_off, 1);
+            p32(&mut b, rw_off + 4, 6);
+            p64(&mut b, rw_off + 8, 0x2000);
+            p64(&mut b, rw_off + 16, 0x2000);
+            p64(&mut b, rw_off + 32, 0x1000);
+            p64(&mut b, rw_off + 40, 0x1000);
+            p64(&mut b, rw_off + 48, 0x1000);
+
+            let dyn_off = 64 + 112;
+            p32(&mut b, dyn_off, 2);
+            p32(&mut b, dyn_off + 4, 6);
+            p64(&mut b, dyn_off + 8, 0x2000);
+            p64(&mut b, dyn_off + 16, 0x2000);
+            p64(&mut b, dyn_off + 32, 0x100);
+            p64(&mut b, dyn_off + 40, 0x100);
+            p64(&mut b, dyn_off + 48, 8);
+
+            let mut strtab = vec![0u8];
+            let mut push_s = |s: &str| -> u32 {
+                let o = strtab.len() as u32;
+                strtab.extend_from_slice(s.as_bytes());
+                strtab.push(0);
+                o
+            };
+            let soname_off = push_s("libnvexc.so") as u64;
+            let sym1_name = push_s("Java_com_example_Main_nativeProbe");
+            let sym2_name = push_s("Java_com_example_Main_nativeRethrow");
+            b[0x0300..0x0300 + strtab.len()].copy_from_slice(&strtab);
+
+            let write_sym = |b: &mut [u8], idx: usize, noff: u32, val: u64| {
+                let o = 0x0200 + idx * 24;
+                p32(b, o, noff);
+                b[o + 4] = 0x12;
+                p16(b, o + 6, 1);
+                p64(b, o + 8, val);
+                p64(b, o + 16, 64);
+            };
+            write_sym(&mut b, 1, sym1_name, 0x1000);
+            write_sym(&mut b, 2, sym2_name, 0x1300);
+
+            p32(&mut b, 0x0400, 1);
+            p32(&mut b, 0x0404, 3);
+            p32(&mut b, 0x0408, 1);
+            p32(&mut b, 0x0410, 2);
+
+            let put_cstr = |b: &mut [u8], off: usize, s: &str| {
+                b[off..off + s.len()].copy_from_slice(s.as_bytes());
+                b[off + s.len()] = 0;
+            };
+            put_cstr(&mut b, 0x2200, "com/example/Base");
+            put_cstr(&mut b, 0x2220, "compute");
+            put_cstr(&mut b, 0x2230, "()I");
+            put_cstr(&mut b, 0x2240, "com/example/Boom");
+            put_cstr(&mut b, 0x2260, "code");
+            put_cstr(&mut b, 0x2270, "I");
+            put_cstr(&mut b, 0x2280, "javaThrowBoom");
+
+            let ldr_x8_slot = |slot: u32| -> u32 { 0xf940_0108 | (slot << 10) };
+            let add_x_imm = |rd: u32, rn: u32, imm: u32| -> u32 {
+                0x9100_0000 | ((imm & 0xfff) << 10) | (rn << 5) | rd
+            };
+            let mov_x = |rd: u32, rm: u32| -> u32 { 0xaa00_03e0 | (rm << 16) | rd };
+            let adrp_x = |rd: u32, pages: i32| -> u32 {
+                let imm = pages as u32;
+                let immlo = imm & 3;
+                let immhi = (imm >> 2) & 0x7ffff;
+                0x9000_0000 | (immlo << 29) | (immhi << 5) | rd
+            };
+
+            // 0x1000: nativeProbe(env=X0, thiz=X1) -> jint:
+            //   nv = CallNonvirtualIntMethod(thiz, Base, Base.compute) -> 10
+            //   vv = CallIntMethod(thiz, Base.compute) -> 999
+            //   GetIntField(NULL, Boom.code) -> NPE -> npe_chk = ExceptionCheck() (1); ExceptionClear()
+            //   CallIntMethod(thiz, Main.javaThrowBoom) -> throws Boom{code=73}
+            //   exc = ExceptionOccurred(); ExceptionClear()
+            //   boom_code = GetIntField(exc, Boom.code) -> 73
+            //   return nv * 100000 + vv * 100 + npe_chk * 10 + boom_code = 1000000 + 99900 + 10 + 73 = 1099983!
+            let probe = [
+                0xd101_43ff,   // SUB SP, SP, #80
+                0xa900_7bfd,   // STP X29, X30, [SP, #0]
+                0xa901_53f3,   // STP X19, X20, [SP, #16]
+                0xa902_5bf5,   // STP X21, X22, [SP, #32]
+                0xa903_63f7,   // STP X23, X24, [SP, #48]
+                0xf900_23f9,   // STR X25, [SP, #64]
+                mov_x(19, 0),  // X19 = env
+                mov_x(20, 1),  // X20 = thiz (Main)
+                adrp_x(22, 1), // X22 = 0x2000
+                // GetObjectClass(thiz) -> Main jclass in X21
+                0xf940_0268,
+                ldr_x8_slot(31),
+                0xd63f_0100,
+                mov_x(21, 0),
+                // FindClass("com/example/Base") -> X23
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x200),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(23, 0),
+                // GetMethodID(Base, "compute", "()I") -> X24
+                mov_x(0, 19),
+                mov_x(1, 23),
+                add_x_imm(2, 22, 0x220),
+                add_x_imm(3, 22, 0x230),
+                0xf940_0268,
+                ldr_x8_slot(33),
+                0xd63f_0100,
+                mov_x(24, 0),
+                // CallNonvirtualIntMethod(env, thiz, Base, Base.compute) -> 10
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                mov_x(3, 24),
+                0xf940_0268,
+                ldr_x8_slot(79),
+                0xd63f_0100,
+                mov_x(25, 0), // W25 = 10
+                // CallIntMethod(env, thiz, Base.compute) -> virtual override Main.compute -> 999
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 24),
+                0xf940_0268,
+                ldr_x8_slot(49),
+                0xd63f_0100,
+                // W25 = W25 * 1000 + W0 = 10999
+                0x5280_7d09, // MOVZ W9, #1000
+                0x1b09_0339, // MADD W25, W25, W9, W0 (10*1000 + 999 = 10999)
+                // FindClass("com/example/Boom") -> X23; GetFieldID(Boom, "code", "I") -> X24
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x240),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(23, 0),
+                mov_x(0, 19),
+                mov_x(1, 23),
+                add_x_imm(2, 22, 0x260),
+                add_x_imm(3, 22, 0x270),
+                0xf940_0268,
+                ldr_x8_slot(94),
+                0xd63f_0100,
+                mov_x(24, 0),
+                // GetIntField(env, NULL, Boom.code) -> raises NPE
+                mov_x(0, 19),
+                0xd280_0001, // MOVZ X1, #0 (NULL)
+                mov_x(2, 24),
+                0xf940_0268,
+                ldr_x8_slot(100),
+                0xd63f_0100,
+                // ExceptionCheck(env) -> 1; ExceptionClear(env)
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(228),
+                0xd63f_0100,
+                0x5280_0149, // MOVZ W9, #10
+                0x1b09_0339, // W25 = W25 * 10 + W0 (109991)
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(17), // ExceptionClear
+                0xd63f_0100,
+                // GetMethodID(Main, "javaThrowBoom", "()I") -> X2
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x280),
+                add_x_imm(3, 22, 0x230),
+                0xf940_0268,
+                ldr_x8_slot(33),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(49), // CallIntMethod -> javaThrowBoom() throws Boom{code=73}
+                0xd63f_0100,
+                // exc = ExceptionOccurred(env) -> live Boom HeapObj handle!
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(15), // ExceptionOccurred
+                0xd63f_0100,
+                mov_x(23, 0),
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(17), // ExceptionClear
+                0xd63f_0100,
+                // GetIntField(env, exc, Boom.code) -> 73!
+                mov_x(0, 19),
+                mov_x(1, 23),
+                mov_x(2, 24),
+                0xf940_0268,
+                ldr_x8_slot(100),
+                0xd63f_0100,
+                0x5280_0c89, // MOVZ W9, #100
+                0x1b09_0320, // W0 = W25 * 100 + W0 = 10999173!
+                0xf940_23f9,
+                0xa943_63f7,
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa940_7bfd,
+                0x9101_43ff,
+                0xd65f_03c0,
+            ];
+            for (i, w) in probe.into_iter().enumerate() {
+                p32(&mut b, 0x1000 + i * 4, w);
+            }
+
+            // 0x1300: nativeRethrow(env=X0, thiz=X1, exc_obj=X2) -> jint:
+            //   calls (*env)->Throw(env, exc_obj) and returns 0 with pending custom Boom exception!
+            let rethrow = [
+                0xa9bf_7bfd,
+                mov_x(1, 2),     // X1 = exc_obj
+                0xf940_0008,     // LDR X8, [X0]
+                ldr_x8_slot(13), // (*env)->Throw(env, exc_obj)
+                0xd63f_0100,
+                0x5280_0000, // MOVZ W0, #0
+                0xa8c1_7bfd,
+                0xd65f_03c0,
+            ];
+            for (i, w) in rethrow.into_iter().enumerate() {
+                p32(&mut b, 0x1300 + i * 4, w);
+            }
+
+            let dyn_entries: &[(u64, u64)] = &[
+                (14, soname_off),
+                (5, 0x0300),
+                (10, strtab.len() as u64),
+                (6, 0x0200),
+                (11, 24),
+                (4, 0x0400),
+                (0, 0),
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                p64(&mut b, 0x2000 + i * 16, tag);
+                p64(&mut b, 0x2008 + i * 16, val);
+            }
+            b
+        };
+
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["layout", "id"]);
+        let key_pool = axml_pool(&["main", "out_tv"]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&2u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&2u32.to_le_bytes());
+        let build_dense = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            (spec, axml_chunk(0x0201, &ty_hdr, &ty_body))
+        };
+        let (s1, t1) = build_dense(1, &[(0, 3, 0)]);
+        let (s2, t2) = build_dense(2, &[(1, 0x12, 0)]);
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s1, &t1, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        let no = u32::MAX;
+        let main_xml = {
+            let strings = ["id", "text", "LinearLayout", "TextView", "BOOT"];
+            let mut map_b = Vec::new();
+            for id in [0x0101_00d0u32, 0x0101_014f] {
+                map_b.extend_from_slice(&id.to_le_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&axml_pool(&strings));
+            body.extend_from_slice(&axml_chunk(0x0180, &[], &map_b));
+            body.extend_from_slice(&axml_start_elem(no, 2, &[]));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                3,
+                &[(no, 0, no, 0x01, 0x7f02_0000), (no, 1, no, 0x03, 4)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 3));
+            body.extend_from_slice(&axml_end_elem(no, 2));
+            axml_chunk(0x0003, &[], &body)
+        };
+
+        let mut db = DexBuilder::new();
+        let f_boom_code = db.field_id("Lcom/example/Boom;", "code", "I", false);
+        let rt_exc_init = db.method_id("Ljava/lang/RuntimeException;", "<init>", "V", &[]);
+        let boom_init = db.method_id("Lcom/example/Boom;", "<init>", "V", &["I"]);
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let base_init = db.method_id("Lcom/example/Base;", "<init>", "V", &[]);
+        let base_compute = db.method_id("Lcom/example/Base;", "compute", "I", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let main_compute = db.method_id("Lcom/example/Main;", "compute", "I", &[]);
+        let main_throw_boom = db.method_id("Lcom/example/Main;", "javaThrowBoom", "I", &[]);
+        let nat_probe = db.method_id("Lcom/example/Main;", "nativeProbe", "I", &[]);
+        let nat_rethrow = db.method_id(
+            "Lcom/example/Main;",
+            "nativeRethrow",
+            "I",
+            &["Lcom/example/Boom;"],
+        );
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let sys_load = db.method_id(
+            "Ljava/lang/System;",
+            "loadLibrary",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let str_val_of = db.method_id(
+            "Ljava/lang/String;",
+            "valueOf",
+            "Ljava/lang/String;",
+            &["I"],
+        );
+        let boom_ty = db.type_id("Lcom/example/Boom;");
+        let tv_ty = db.type_id("Landroid/widget/TextView;");
+        let s_lib = db.str_id("nvexc") as u16;
+
+        let insns_boom_init = [
+            0x1070,
+            rt_exc_init,
+            0x0001,
+            0x1259,
+            f_boom_code, // iput v2, v1, Boom.code
+            0x000e,
+        ];
+        let insns_base_init = [0x1070, act_super_init, 0x0000, 0x000e];
+        let insns_base_compute = [0x0013, 10, 0x000f];
+        let insns_main_init = [0x1070, base_init, 0x0000, 0x000e];
+        let insns_main_compute = [0x0013, 999, 0x000f];
+        let insns_throw_boom = [
+            0x0022, boom_ty, // new-instance v0, Boom
+            0x0113, 73, // const/16 v1, 73
+            0x2070, boom_init, 0x0010, // Boom.<init>(v0, 73)
+            0x0027, // throw v0
+        ];
+        // Main.onCreate(v4=this, v5=bundle):
+        //   loadLibrary("nvexc"); setContentView(0x7f010000);
+        //   v0 = this.nativeProbe() -> 10999173
+        //   TextView.setText(String.valueOf(v0))
+        //   new Boom(88) -> this.nativeRethrow(boom) -> uncaught Boom!
+        let insns_oc = [
+            0x001a,
+            s_lib,
+            0x1071,
+            sys_load,
+            0x0000,
+            0x0014,
+            0x0000,
+            0x7f01,
+            0x206e,
+            set_cv,
+            0x0004,
+            0x106e,
+            nat_probe,
+            0x0004,
+            0x000a,
+            0x1071,
+            str_val_of,
+            0x0000,
+            0x010c,
+            0x0014,
+            0x0000,
+            0x7f02,
+            0x206e,
+            find_v,
+            0x0004,
+            0x000c,
+            0x001f,
+            tv_ty,
+            0x206e,
+            set_text,
+            0x0010,
+            // Now verify (*env)->Throw(env, custom_boom_obj) propagates the exact Boom class back to Dalvik:
+            0x0222,
+            boom_ty,
+            0x0313,
+            88,
+            0x2070,
+            boom_init,
+            0x0032,
+            0x206e,
+            nat_rethrow,
+            0x0024,
+            0x000e,
+        ];
+
+        let mut main_virtual = vec![
+            DexMethodSpec {
+                mid: main_compute,
+                registers: 1,
+                ins: 1,
+                insns: &insns_main_compute,
+            },
+            DexMethodSpec {
+                mid: main_throw_boom,
+                registers: 3,
+                ins: 1,
+                insns: &insns_throw_boom,
+            },
+            DexMethodSpec {
+                mid: nat_probe,
+                registers: 0xFFFE,
+                ins: 1,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: nat_rethrow,
+                registers: 0xFFFE,
+                ins: 2,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: main_oc,
+                registers: 6,
+                ins: 2,
+                insns: &insns_oc,
+            },
+        ];
+        main_virtual.sort_by_key(|m| m.mid);
+
+        let dex = db.build(&[
+            DexClassSpec {
+                desc: "Lcom/example/Boom;",
+                super_desc: "Ljava/lang/RuntimeException;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: boom_init,
+                    registers: 3,
+                    ins: 2,
+                    insns: &insns_boom_init,
+                }],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Base;",
+                super_desc: "Landroid/app/Activity;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: base_init,
+                    registers: 1,
+                    ins: 1,
+                    insns: &insns_base_init,
+                }],
+                virtual_methods: vec![DexMethodSpec {
+                    mid: base_compute,
+                    registers: 1,
+                    ins: 1,
+                    insns: &insns_base_compute,
+                }],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Main;",
+                super_desc: "Lcom/example/Base;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: main_init,
+                    registers: 1,
+                    ins: 1,
+                    insns: &insns_main_init,
+                }],
+                virtual_methods: main_virtual,
+            },
+        ]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+            ("lib/arm64-v8a/libnvexc.so", &so_bytes),
+        ]);
+
+        let ui = ApkUiController::boot(apk, 64_000, 400, 300).unwrap();
+        assert_eq!(ui.report().ui_text.as_deref(), Some("10999173"));
+        let stop_reason = ui
+            .report()
+            .stop
+            .as_ref()
+            .map(|s| s.reason.as_str())
+            .unwrap_or("");
+        assert!(
+            stop_reason.contains("Lcom/example/Boom;"),
+            "expected uncaught Lcom/example/Boom; from (*env)->Throw, got: {stop_reason:?}"
         );
     }
 }

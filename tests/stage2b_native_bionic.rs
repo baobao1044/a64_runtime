@@ -18,20 +18,19 @@ use a64_runtime::{
         JNI_SLOT_GET_JAVA_VM, JNI_SLOT_GET_METHOD_ID, JNI_SLOT_GET_OBJECT_CLASS,
         JNI_SLOT_GET_OBJECT_REF_TYPE, JNI_SLOT_GET_STATIC_METHOD_ID, JNI_SLOT_NEW_GLOBAL_REF,
         JNI_SLOT_REGISTER_NATIVES, JNI_SLOT_THROW_NEW, JNI_VERSION_1_4, JNI_VERSION_1_6,
-        MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE,
-        MFD_ALLOW_SEALING, MFD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR,
-        O_WRONLY, PR_GET_NAME, PR_SET_NAME, PROT_EXEC, PROT_READ, PROT_WRITE,
-        PTHREAD_BARRIER_SERIAL_THREAD, RUSAGE_SELF, S_IFIFO, S_IFREG, S_IFSOCK, SEEK_CUR, SEEK_END,
-        SEEK_SET, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP, SOCK_NONBLOCK,
-        SOCK_STREAM, SS_DISABLE, STACK_BASE, STACK_CHK_GUARD_ADDR, STACK_SIZE, STDERR_PTR_ADDR,
-        STDIN_PTR_ADDR, STDIO_SF_ADDR, STDOUT_PTR_ADDR, SYS_BRK, SYS_CLOCK_GETTIME, SYS_CLOSE,
-        SYS_DUP, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EVENTFD2,
-        SYS_EXIT_GROUP, SYS_FCNTL, SYS_FSTAT, SYS_FUTEX, SYS_GETEGID, SYS_GETEUID, SYS_GETGID,
-        SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRUSAGE, SYS_GETTID, SYS_GETTIMEOFDAY,
-        SYS_GETUID, SYS_LSEEK, SYS_MADVISE, SYS_MEMFD_CREATE, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-        SYS_NANOSLEEP, SYS_OPENAT, SYS_PIPE2, SYS_PRCTL, SYS_READ, SYS_RT_SIGACTION,
-        SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SIGALTSTACK, SYS_SOCKETPAIR, SYS_UNAME, SYS_WRITE,
-        WINDOW_FORMAT_RGBA_8888,
+        MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, MFD_ALLOW_SEALING, MFD_CLOEXEC, O_APPEND,
+        O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, PR_GET_NAME, PR_SET_NAME,
+        PROT_EXEC, PROT_READ, PROT_WRITE, PTHREAD_BARRIER_SERIAL_THREAD, RUSAGE_SELF, S_IFIFO,
+        S_IFREG, S_IFSOCK, SEEK_CUR, SEEK_END, SEEK_SET, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
+        SIGKILL, SIGSTOP, SOCK_NONBLOCK, SOCK_STREAM, SS_DISABLE, STACK_BASE, STACK_CHK_GUARD_ADDR,
+        STACK_SIZE, STDERR_PTR_ADDR, STDIN_PTR_ADDR, STDIO_SF_ADDR, STDOUT_PTR_ADDR, SYS_BRK,
+        SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_DUP, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
+        SYS_EPOLL_PWAIT, SYS_EVENTFD2, SYS_EXIT_GROUP, SYS_FCNTL, SYS_FSTAT, SYS_FUTEX,
+        SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+        SYS_GETRUSAGE, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_LSEEK, SYS_MADVISE,
+        SYS_MEMFD_CREATE, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_OPENAT, SYS_PIPE2,
+        SYS_PRCTL, SYS_READ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD,
+        SYS_SIGALTSTACK, SYS_SOCKETPAIR, SYS_UNAME, SYS_WRITE, WINDOW_FORMAT_RGBA_8888,
     },
     elf_dynlink::{
         self, DlError, DlTable, DynlinkError, RTLD_DEFAULT, RTLD_GLOBAL, RTLD_LAZY, RTLD_NOW,
@@ -6249,9 +6248,9 @@ fn fdroid_chromium_libchrome_so_audit_probe() {
     let init_entries = bridge.init_array_entries();
     assert_eq!(init_entries.len(), 3);
     for (idx, &entry_va) in init_entries.iter().enumerate() {
-        let out = bridge
-            .call(entry_va, &[], 200_000)
-            .unwrap_or_else(|e| panic!("libchrome.so DT_INIT_ARRAY[{idx}] ({entry_va:#x}) failed: {e}"));
+        let out = bridge.call(entry_va, &[], 200_000).unwrap_or_else(|e| {
+            panic!("libchrome.so DT_INIT_ARRAY[{idx}] ({entry_va:#x}) failed: {e}")
+        });
         assert!(out.instructions > 0);
     }
 
@@ -6272,7 +6271,13 @@ fn fdroid_chromium_libchrome_so_audit_probe() {
 
 #[test]
 fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
-    let dso = build_chain_dso("libjvmtest.so", &[], "JNI_OnLoad", JNI_VERSION_1_6 as u64, None);
+    let dso = build_chain_dso(
+        "libjvmtest.so",
+        &[],
+        "JNI_OnLoad",
+        JNI_VERSION_1_6 as u64,
+        None,
+    );
     let mut bridge = BionicJniBridge::link(&[("libjvmtest.so", &dso)]).unwrap();
 
     // 1. Verify JAVA_VM_ADDR -> JAVA_VM_TABLE_ADDR layout and GetJavaVM round-trip.
@@ -6349,19 +6354,29 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
 
     // GetJavaVM writes JAVA_VM_ADDR.
     assert_eq!(
-        bridge.call(fn_get_javavm, &[JNI_ENV_ADDR, p_vm], 64).unwrap().x0 as i32,
+        bridge
+            .call(fn_get_javavm, &[JNI_ENV_ADDR, p_vm], 64)
+            .unwrap()
+            .x0 as i32,
         JNI_OK
     );
     assert_eq!(bridge.memory().read_u64(p_vm).unwrap(), JAVA_VM_ADDR);
     assert_eq!(
-        bridge.call(fn_get_javavm, &[JNI_ENV_ADDR, 0], 64).unwrap().x0 as i32,
+        bridge
+            .call(fn_get_javavm, &[JNI_ENV_ADDR, 0], 64)
+            .unwrap()
+            .x0 as i32,
         JNI_ERR
     );
 
     // GetEnv valid version -> JNI_OK + JNI_ENV_ADDR; bad version -> JNI_EVERSION + 0; NULL -> JNI_ERR.
     assert_eq!(
         bridge
-            .call(fn_getenv, &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64], 64)
+            .call(
+                fn_getenv,
+                &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64],
+                64
+            )
             .unwrap()
             .x0 as i32,
         JNI_OK
@@ -6395,7 +6410,11 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     assert!(!bridge.is_jvm_thread_attached());
     assert_eq!(
         bridge
-            .call(fn_getenv, &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64], 64)
+            .call(
+                fn_getenv,
+                &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64],
+                64
+            )
             .unwrap()
             .x0 as i32,
         JNI_EDETACHED
@@ -6425,17 +6444,29 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     // Global ref lifecycle & GetObjectClass.
     let cls_h = bridge.register_class("com/example/Widget");
     assert_eq!(
-        bridge.call(fn_ref_type, &[JNI_ENV_ADDR, cls_h], 64).unwrap().x0,
+        bridge
+            .call(fn_ref_type, &[JNI_ENV_ADDR, cls_h], 64)
+            .unwrap()
+            .x0,
         1 // JNILocalRefType
     );
-    let gref = bridge.call(fn_new_gref, &[JNI_ENV_ADDR, cls_h], 64).unwrap().x0;
+    let gref = bridge
+        .call(fn_new_gref, &[JNI_ENV_ADDR, cls_h], 64)
+        .unwrap()
+        .x0;
     assert_eq!(gref, cls_h);
     assert_eq!(bridge.global_ref_count(), 1);
     assert_eq!(
-        bridge.call(fn_ref_type, &[JNI_ENV_ADDR, gref], 64).unwrap().x0,
+        bridge
+            .call(fn_ref_type, &[JNI_ENV_ADDR, gref], 64)
+            .unwrap()
+            .x0,
         2 // JNIGlobalRefType
     );
-    let meta_cls = bridge.call(fn_get_obj_cls, &[JNI_ENV_ADDR, gref], 64).unwrap().x0;
+    let meta_cls = bridge
+        .call(fn_get_obj_cls, &[JNI_ENV_ADDR, gref], 64)
+        .unwrap()
+        .x0;
     assert_eq!(meta_cls, bridge.register_class("java/lang/Class"));
     bridge.call(fn_del_gref, &[JNI_ENV_ADDR, gref], 64).unwrap();
     assert_eq!(bridge.global_ref_count(), 0);
@@ -6527,7 +6558,10 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
         .expect("ping registered by JNI_OnLoad");
     assert_eq!(reg_va, target_fn_va);
     assert_eq!(
-        bridge.call(reg_va, &[JNI_ENV_ADDR, cls_h, 32], 64).unwrap().x0,
+        bridge
+            .call(reg_va, &[JNI_ENV_ADDR, cls_h, 32], 64)
+            .unwrap()
+            .x0,
         42
     );
 
@@ -6561,11 +6595,19 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     bridge.memory().read(pad_dst, &mut padded).unwrap();
     assert_eq!(padded, [b'/', 0, 0, 0, 0, 0, 0, 0]);
     assert!(matches!(
-        bridge.call(imports["__strncpy_chk2"], &[pad_dst, short_src, 8, u64::MAX, 1], 64),
+        bridge.call(
+            imports["__strncpy_chk2"],
+            &[pad_dst, short_src, 8, u64::MAX, 1],
+            64
+        ),
         Err(BridgeError::Aborted { .. })
     ));
     assert!(matches!(
-        bridge.call(imports["__strncpy_chk2"], &[pad_dst, short_src, 8, 7, 2], 64),
+        bridge.call(
+            imports["__strncpy_chk2"],
+            &[pad_dst, short_src, 8, 7, 2],
+            64
+        ),
         Err(BridgeError::Aborted { .. })
     ));
     // Bionic LP64 &__sF[2] = STDIO_SF_ADDR + 304 must write to guest stderr capture.
@@ -6589,11 +6631,20 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     let out_va = scratch + 0x440;
     bridge.memory_mut().write(fmt_va, b"tag=%s:%d\0").unwrap();
     bridge.memory_mut().write(str_arg, b"ok\0").unwrap();
-    bridge.memory_mut().write_u64(gr_save - 56, str_arg).unwrap();
+    bridge
+        .memory_mut()
+        .write_u64(gr_save - 56, str_arg)
+        .unwrap();
     bridge.memory_mut().write_u64(gr_save - 48, 77).unwrap();
     bridge.memory_mut().write_u64(va_struct, gr_save).unwrap(); // __stack
-    bridge.memory_mut().write_u64(va_struct + 8, gr_save).unwrap(); // __gr_top
-    bridge.memory_mut().write_u64(va_struct + 16, gr_save).unwrap(); // __vr_top
+    bridge
+        .memory_mut()
+        .write_u64(va_struct + 8, gr_save)
+        .unwrap(); // __gr_top
+    bridge
+        .memory_mut()
+        .write_u64(va_struct + 16, gr_save)
+        .unwrap(); // __vr_top
     bridge
         .memory_mut()
         .write_u32(va_struct + 24, (-56i32) as u32)
@@ -6674,13 +6725,7 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     bridge.set_libm_aapcs64(true);
     let exp_out = scratch + 0x4a0;
     let (_, frexp_max_d0) = bridge
-        .call_aapcs64(
-            imports["frexp"],
-            &[exp_out],
-            &[f64::MAX.to_bits()],
-            &[],
-            64,
-        )
+        .call_aapcs64(imports["frexp"], &[exp_out], &[f64::MAX.to_bits()], &[], 64)
         .unwrap();
     let frexp_max_m = f64::from_bits(frexp_max_d0);
     let frexp_max_e = bridge.memory().read_u32(exp_out).unwrap() as i32;
@@ -6841,4 +6886,72 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
                 .any(|(_, tag, _)| tag == "JNIMain")
         );
     }
+}
+
+#[test]
+fn wave22_libroblox_all_init_array_ctors_complete_cleanly() {
+    let roblox_apk_path =
+        std::path::Path::new(r"c:\Users\Admin\Downloads\Roblox-Silicate-2.750.2046-arm64.apk");
+    if !roblox_apk_path.exists() {
+        return;
+    }
+    let apk = std::fs::read(roblox_apk_path).expect("read roblox apk");
+    let eocd_pos = apk
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("EOCD");
+    let cd_size =
+        u32::from_le_bytes(apk[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(apk[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let target = b"lib/arm64-v8a/libroblox.so";
+    let mut p = cd_off;
+    let mut found = None;
+    while p + 46 <= cd_off + cd_size {
+        if &apk[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes(apk[p + 10..p + 12].try_into().unwrap());
+        let comp_sz = u32::from_le_bytes(apk[p + 20..p + 24].try_into().unwrap()) as usize;
+        let uncomp_sz = u32::from_le_bytes(apk[p + 24..p + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(apk[p + 28..p + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(apk[p + 30..p + 32].try_into().unwrap()) as usize;
+        let comm_len = u16::from_le_bytes(apk[p + 32..p + 34].try_into().unwrap()) as usize;
+        let lfh_off = u32::from_le_bytes(apk[p + 42..p + 46].try_into().unwrap()) as usize;
+        if &apk[p + 46..p + 46 + name_len] == target {
+            found = Some((method, comp_sz, uncomp_sz, lfh_off));
+            break;
+        }
+        p += 46 + name_len + extra_len + comm_len;
+    }
+    let (method, comp_sz, uncomp_sz, lfh_off) = found.expect("libroblox.so entry");
+    let ln = u16::from_le_bytes(apk[lfh_off + 26..lfh_off + 28].try_into().unwrap()) as usize;
+    let le = u16::from_le_bytes(apk[lfh_off + 28..lfh_off + 30].try_into().unwrap()) as usize;
+    let data_start = lfh_off + 30 + ln + le;
+    let raw = &apk[data_start..data_start + comp_sz];
+    let so = match method {
+        0 => raw.to_vec(),
+        8 => a64_runtime::deflate::inflate_raw(raw, uncomp_sz).expect("inflate libroblox.so"),
+        other => panic!("unexpected zip method {other}"),
+    };
+    let mut rbx_bridge = BionicJniBridge::link(&[("libroblox.so", &so)]).unwrap();
+    rbx_bridge.set_auto_resolve_jni_metadata(true);
+    rbx_bridge.set_defer_background_pthreads(true);
+    rbx_bridge.set_allow_static_pthread_initializers(true);
+    rbx_bridge.set_libm_aapcs64(true);
+    rbx_bridge.seed_test_rng(0x5242_5831);
+    rbx_bridge
+        .vfs_add_writable_file("/dev/urandom", &[0x5a; 64])
+        .unwrap();
+    assert_eq!(rbx_bridge.init_array_entries().len(), 2376);
+    let init_insns = rbx_bridge
+        .run_init_arrays(100_000_000)
+        .expect("all 2376/2376 libroblox.so DT_INIT_ARRAY ctors must complete cleanly");
+    assert_eq!(rbx_bridge.exit_status(), None);
+    assert!(init_insns > 100_000);
+    let (ver, onload_out) = rbx_bridge
+        .call_jni_onload(128_000_000)
+        .expect("libroblox.so JNI_OnLoad after 2376/2376 DT_INIT_ARRAY must succeed")
+        .expect("libroblox.so exports JNI_OnLoad");
+    assert_eq!(ver, JNI_VERSION_1_6);
+    assert!(onload_out.instructions > 50_000_000);
 }

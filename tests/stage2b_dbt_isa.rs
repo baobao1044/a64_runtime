@@ -5588,7 +5588,11 @@ fn wave21_vec_load_store_reg_offset_parity_and_reserved_rejection() {
         cpu.write(x(12), Width::X64, DATA + 24);
         cpu.write(x(8), Width::X64, 1);
         cpu.write(x(9), Width::X64, 3);
-        cpu.write(x(11), Width::X64, 0x1_0000_0000u64 | ((-1i32 as u32) as u64));
+        cpu.write(
+            x(11),
+            Width::X64,
+            0x1_0000_0000u64 | ((-1i32 as u32) as u64),
+        );
     }
     let mut engine = DbtEngine::new();
     run_dbt_ref_with_vec(&mut rcpu, &mut rmem, EXIT, 32, &mut rvec).unwrap();
@@ -5599,7 +5603,10 @@ fn wave21_vec_load_store_reg_offset_parity_and_reserved_rejection() {
     assert_eq!(dvec, rvec);
     assert_eq!(dcpu, rcpu);
     for r in 1..=4 {
-        assert_eq!(dvec.hi[r], 0, "high 64 bits of V{r} must zero on sub-128b load");
+        assert_eq!(
+            dvec.hi[r], 0,
+            "high 64 bits of V{r} must zero on sub-128b load"
+        );
     }
     let mut r_out = [0u8; 64];
     let mut d_out = [0u8; 64];
@@ -5612,8 +5619,14 @@ fn wave21_vec_load_store_reg_offset_parity_and_reserved_rejection() {
 fn wave21_add_sub_ext_and_prfm_parity_and_reserved_rejection() {
     // Default strict decode_dbt preserves wave2/wave50/wave52 negative controls, while
     // decode_dbt_ext enables general ADD/ADDS/SUB/SUBS (extended register) and PRFUM.
-    assert_eq!(decode_dbt(0xcb28_c128), Err(DecodeError::Unsupported(0xcb28_c128)));
-    assert_eq!(decode_dbt(0xf880_0120), Err(DecodeError::Unsupported(0xf880_0120)));
+    assert_eq!(
+        decode_dbt(0xcb28_c128),
+        Err(DecodeError::Unsupported(0xcb28_c128))
+    );
+    assert_eq!(
+        decode_dbt(0xf880_0120),
+        Err(DecodeError::Unsupported(0xf880_0120))
+    );
     assert!(decode_dbt_ext(0xcb28_c128).is_ok());
     assert!(decode_dbt_ext(0xf880_0120).is_ok());
     // Reject opt != 00 and imm3 > 4 on ADD/SUB (extended register), plus invalid PRFM reg option.
@@ -5644,32 +5657,32 @@ fn wave21_add_sub_ext_and_prfm_parity_and_reserved_rejection() {
         };
 
     let words = [
-        0xcb28_c128,                                       // SUB X8, X9, W8, SXTW #0 (BoringSSL sample)
+        0xcb28_c128, // SUB X8, X9, W8, SXTW #0 (BoringSSL sample)
         enc_add_sub_ext(true, false, false, 1, 0, 2, 9, 2), // ADD X2, X9, W1, UXTB #2
-        enc_add_sub_ext(true, true, false, 1, 1, 3, 9, 3),  // SUB X3, X9, W1, UXTH #3
-        enc_add_sub_ext(true, false, true, 1, 4, 1, 9, 4),  // ADDS X4, X9, W1, SXTB #1
-        enc_add_sub_ext(true, true, true, 1, 5, 4, 9, 5),   // SUBS X5, X9, W1, SXTH #4
-        enc_add_sub_ext(true, true, true, 8, 6, 0, 8, 31),  // CMP X8, W8, SXTW #0 (Rd=31 -> XZR, SP untouched!)
+        enc_add_sub_ext(true, true, false, 1, 1, 3, 9, 3), // SUB X3, X9, W1, UXTH #3
+        enc_add_sub_ext(true, false, true, 1, 4, 1, 9, 4), // ADDS X4, X9, W1, SXTB #1
+        enc_add_sub_ext(true, true, true, 1, 5, 4, 9, 5), // SUBS X5, X9, W1, SXTH #4
+        enc_add_sub_ext(true, true, true, 8, 6, 0, 8, 31), // CMP X8, W8, SXTW #0 (Rd=31 -> XZR, SP untouched!)
         enc_add_sub_ext(true, false, false, 1, 2, 4, 31, 31), // ADD SP, SP, W1, UXTW #4 (Rn=31, Rd=31 -> SP)
         enc_add_sub_ext(false, false, false, 1, 4, 2, 9, 6),  // ADD W6, W9, W1, SXTB #2
         enc_add_sub_ext(false, true, true, 1, 0, 1, 9, 7),    // SUBS W7, W9, W1, UXTB #1
         enc_add_sub_ext(true, false, false, 31, 6, 3, 9, 10), // ADD X10, X9, WZR, SXTW #3 (Rm=31 -> ZR)
-        0xf980_0120,                                       // PRFM PLDL1KEEP, [X9]
-        0xf880_0120,                                       // PRFUM PLDL1KEEP, [X9]
-        0xf8a8_6920,                                       // PRFM PLDL1KEEP, [X9, X8]
-        0xd800_0000,                                       // PRFM PLDL1KEEP, #0
-        0xd53b_e00b,                                       // MRS X11, CNTFRQ_EL0
-        0xd53b_e04c,                                       // MRS X12, CNTVCT_EL0 (+1000)
-        0xd53b_e05f,                                       // MRS XZR, CNTVCT_EL0 (+1000, discard)
-        0xd53b_e04d,                                       // MRS X13, CNTVCT_EL0 (+1000 -> 3000)
-        0xd53b_002e,                                       // MRS X14, CTR_EL0
-        0x5e61_d841,                                       // SCVTF D1, D2 (jemalloc sample)
-        0x7e61_d842,                                       // UCVTF D2, D2
-        0x5e21_d863,                                       // SCVTF S3, S3
-        0x5ee1_b824,                                       // FCVTZS D4, D1
-        0x7ea1_b865,                                       // FCVTZU S5, S3
-        0x9e64_00c1,                                       // FCVTAS X1, D6 (-2.5 -> -3)
-        0x9e65_00e2,                                       // FCVTAU X2, D7 (2.5 -> 3)
+        0xf980_0120,                                          // PRFM PLDL1KEEP, [X9]
+        0xf880_0120,                                          // PRFUM PLDL1KEEP, [X9]
+        0xf8a8_6920,                                          // PRFM PLDL1KEEP, [X9, X8]
+        0xd800_0000,                                          // PRFM PLDL1KEEP, #0
+        0xd53b_e00b,                                          // MRS X11, CNTFRQ_EL0
+        0xd53b_e04c,                                          // MRS X12, CNTVCT_EL0 (+1000)
+        0xd53b_e05f, // MRS XZR, CNTVCT_EL0 (+1000, discard)
+        0xd53b_e04d, // MRS X13, CNTVCT_EL0 (+1000 -> 3000)
+        0xd53b_002e, // MRS X14, CTR_EL0
+        0x5e61_d841, // SCVTF D1, D2 (jemalloc sample)
+        0x7e61_d842, // UCVTF D2, D2
+        0x5e21_d863, // SCVTF S3, S3
+        0x5ee1_b824, // FCVTZS D4, D1
+        0x7ea1_b865, // FCVTZU S5, S3
+        0x9e64_00c1, // FCVTAS X1, D6 (-2.5 -> -3)
+        0x9e65_00e2, // FCVTAU X2, D7 (2.5 -> 3)
         RET,
     ];
     let (mut rcpu, mut rmem) = setup(&words, &[0u8; 64], Nzcv::default());
@@ -5687,7 +5700,11 @@ fn wave21_add_sub_ext_and_prfm_parity_and_reserved_rejection() {
         cpu.write(x(1), Width::X64, 0xdead_beef_ffff_ff85); // dl=-123 (0x85), dx=-123, edx=-123
         cpu.write(x(8), Width::X64, 0x7777_7777_ffff_fff0); // W8 = -16
         cpu.write(x(9), Width::X64, 0x0000_0001_0000_0100);
-        cpu.write(Reg::new(31, Reg31Role::StackPointer).unwrap(), Width::X64, DATA + 32);
+        cpu.write(
+            Reg::new(31, Reg31Role::StackPointer).unwrap(),
+            Width::X64,
+            DATA + 32,
+        );
     }
     let mut engine = DbtEngine::new();
     engine.set_extended_isa(true);
@@ -5714,3 +5731,154 @@ fn wave21_add_sub_ext_and_prfm_parity_and_reserved_rejection() {
     assert_eq!(dcpu.read(x(14), Width::X64), 0x8444_c004);
 }
 
+#[test]
+fn wave22_ext_simd_struct_lane_fp16_parity_and_reserved_rejection() {
+    // Strict decode_dbt preserves existing Unsupported negative controls.
+    assert_eq!(
+        decode_dbt(0x4c40_0160),
+        Err(DecodeError::Unsupported(0x4c40_0160))
+    );
+    assert_eq!(
+        decode_dbt(0x0d00_9104),
+        Err(DecodeError::Unsupported(0x0d00_9104))
+    );
+    assert_eq!(
+        decode_dbt(0x3d40_0020),
+        Err(DecodeError::Unsupported(0x3d40_0020))
+    );
+
+    // Reserved encodings rejected under decode_dbt_ext:
+    for bad in [
+        0x2f03_f600u32, // FMOV Vd.1D (Q=0, op=1, cmode=1111)
+        0x2f40_a400,    // SSHLL with immh=8 (64->128 unallocated)
+        0x1e21_9800,    // Scalar FP 2-source unallocated opcode=9
+        0x0c00_4d40,    // ST3 with Q=0, size=11
+        0x4c00_1000,    // Multi-struct unallocated opcode=0001
+        0x4c01_a800,    // Multi-struct P=0 with Rm != 0
+        0x0d00_c000,    // ST1 single-lane with opcode=110
+        0x5e00_0400,    // Scalar DUP element with imm5=0
+        0x1fa1_927c,    // Scalar FMUL by element with Q=0
+        0x5fe1_9000,    // Scalar FMUL by element double with L=1
+        0x0ee1_2800,    // XTN with size=3
+        0x2ee1_3800,    // SHLL with size=3
+    ] {
+        assert_eq!(
+            decode_dbt_ext(bad),
+            Err(DecodeError::ReservedEncoding(bad)),
+            "expected ReservedEncoding for {bad:#010x}"
+        );
+    }
+
+    // Exact libroblox.so DT_INIT_ARRAY samples + FP16 / multi-struct / lane / rounding / FMINNM / FCCMP:
+    let words = [
+        0x4c40_0120, // LD4 {V0.16B - V3.16B}, [X9]              (ctor 258/2029)
+        0x2f08_a404, // UXTL V4.8H, V0.8B                        (ctor 258/2029)
+        0x6f08_a425, // UXTL2 V5.8H, V1.16B                      (ctor 258/2029)
+        0x2e61_3886, // SHLL V6.4S, V4.4H, #16                   (ctor 258/2029)
+        0x6e61_38a7, // SHLL2 V7.4S, V5.8H, #16                  (ctor 258/2029)
+        0x6f3c_14c6, // USRA V6.4S, V6.4S, #4                    (ctor 1295)
+        0x0ea1_28e8, // XTN V8.2S, V7.2D                         (ctor 1295)
+        0x4ea1_28c8, // XTN2 V8.4S, V6.2D                        (ctor 1295)
+        0x4f03_f609, // FMOV V9.4S, #1.0                         (ctor 1399)
+        0x4fa9_10e9, // FMLA V9.4S, V7.4S, V9.S[1]               (ctor 1445)
+        0x5fa9_912a, // FMUL S10, S9, V9.S[1]                    (ctor 333)
+        0x5e0c_050b, // DUP S11, V8.S[1]                         (ctor 333/2024)
+        0x5e18_050c, // DUP D12, V8.D[1]                         (ctor 2105)
+        0x0e21_692d, // FCVTN V13.4H, V9.4S   (FP32 -> FP16!)
+        0x0e21_79ae, // FCVTL V14.4S, V13.4H  (FP16 -> FP32!)
+        0x0e61_69ef, // FCVTN V15.2S, V15.2D                     (ctor 2105)
+        0x4e61_69ef, // FCVTN2 V15.4S, V15.2D                    (ctor 2105)
+        0x1e23_c150, // FCVT H16, S10         (scalar FP32 -> FP16)
+        0x1ee2_4211, // FCVT S17, H16         (scalar FP16 -> FP32)
+        0x1e26_4272, // FRINTA S18, S19       (-2.5 -> -3.0)     (ctor 1392)
+        0x1e34_8933, // FNMUL S19, S9, S20                       (ctor 1388)
+        0x1e35_7954, // FMINNM S20, S10, S21  (qNaN vs num!)     (ctor 2105)
+        0x1e34_0544, // FCCMP S10, S20, #4, EQ                   (ctor 340)
+        0x4c00_4d40, // ST3 {V0.2D, V1.2D, V2.2D}, [X10]         (ctor 183)
+        0x0d00_912b, // ST1 {V11.S}[0], [X9]  (wait: S=1 -> [1]) (ctor 1281)
+        0x4d00_8148, // ST1 {V8.S}[2], [X10]                     (ctor 1295/1445)
+        0x4cdf_a976, // LD1 {V22.4S, V23.4S}, [X11], #32         (ctor 1445)
+        0x4c9f_a996, // ST1 {V22.4S, V23.4S}, [X12], #32         (ctor 1445)
+        0x3d40_0538, // LDR B24, [X9, #1]                        (ctor 2275)
+        0x7d40_0539, // LDR H25, [X9, #2]
+        RET,
+    ];
+
+    let mut init_mem = [0u8; 192];
+    for (i, slot) in init_mem.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(13).wrapping_add(5);
+    }
+    let (mut rcpu, mut rmem) = setup(
+        &words,
+        &init_mem,
+        Nzcv {
+            n: false,
+            z: true,
+            c: false,
+            v: false,
+        },
+    );
+    let (mut dcpu, mut dmem) = setup(
+        &words,
+        &init_mem,
+        Nzcv {
+            n: false,
+            z: true,
+            c: false,
+            v: false,
+        },
+    );
+    let mut rvec = VecRegs::default();
+    rvec.lo[15] = (1.5f64).to_bits();
+    rvec.hi[15] = (-2.25f64).to_bits();
+    rvec.lo[19] = (-2.5f32).to_bits() as u64;
+    rvec.lo[20] = (3.0f32).to_bits() as u64;
+    rvec.lo[21] = 0x7fc0_0000; // quiet NaN -> FMINNM must pick S10!
+    rvec.hi[24] = u64::MAX;
+    rvec.hi[25] = u64::MAX;
+    let mut dvec = rvec;
+
+    for cpu in [&mut rcpu, &mut dcpu] {
+        cpu.write(x(9), Width::X64, DATA);
+        cpu.write(x(10), Width::X64, DATA + 64);
+        cpu.write(x(11), Width::X64, DATA);
+        cpu.write(x(12), Width::X64, DATA + 128);
+    }
+
+    let mut engine = DbtEngine::new();
+    engine.set_extended_isa(true);
+    run_dbt_ref_with_vec_ext(&mut rcpu, &mut rmem, EXIT, 128, &mut rvec).unwrap();
+    let d = engine
+        .run_with_vec(&mut dcpu, &mut dmem, EXIT, 128, &mut dvec)
+        .unwrap();
+    assert_eq!(
+        d.interpreter_steps, 0,
+        "all Wave 22 SIMD/FP16 ops must JIT-compile"
+    );
+    assert_eq!(dcpu, rcpu);
+    assert_eq!(dvec, rvec);
+    assert_eq!(dvec.lo[18] as u32, (-3.0f32).to_bits());
+    assert_eq!(
+        dvec.lo[14], dvec.lo[9],
+        "FP32 -> FP16 -> FP32 exact roundtrip"
+    );
+    assert_eq!(dvec.hi[14], dvec.hi[9]);
+    assert_eq!(
+        dvec.lo[17] as u32, dvec.lo[10] as u32,
+        "scalar H16 <-> S32 roundtrip"
+    );
+    assert_eq!(
+        dvec.lo[20] as u32, dvec.lo[10] as u32,
+        "FMINNM must ignore qNaN"
+    );
+    assert_eq!(dvec.hi[24], 0, "LDR B must zero high 120 bits");
+    assert_eq!(dvec.hi[25], 0, "LDR H must zero high 112 bits");
+    assert_eq!(dcpu.read(x(11), Width::X64), DATA + 32);
+    assert_eq!(dcpu.read(x(12), Width::X64), DATA + 160);
+
+    let mut r_out = [0u8; 192];
+    let mut d_out = [0u8; 192];
+    rmem.read(DATA, &mut r_out).unwrap();
+    dmem.read(DATA, &mut d_out).unwrap();
+    assert_eq!(d_out, r_out);
+}

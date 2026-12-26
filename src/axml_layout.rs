@@ -871,9 +871,11 @@ fn inflate_layout_inner<'r>(
                             id = Some(val_data);
                         }
                     } else if res_id == ATTR_TEXT || attr_name == "text" {
-                        text = resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
+                        text =
+                            resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
                     } else if res_id == ATTR_HINT || attr_name == "hint" {
-                        hint = resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
+                        hint =
+                            resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
                     } else if res_id == ATTR_VISIBILITY || attr_name == "visibility" {
                         visibility = match val_type {
                             TYPE_INT_DEC | TYPE_INT_HEX => match val_data {
@@ -1932,13 +1934,12 @@ mod tests {
             b.extend_from_slice(&end_ns(2, 3));
             chunk(RES_XML_TYPE, &[], &b)
         };
-        let (inc_tree, _) =
-            inflate_layout_with_includes(&parent_doc, None, |id| match id {
-                0x7f0c_0100 => Ok(Some(hidden_child_doc.clone())),
-                0x7f0c_0101 => Ok(Some(merge_invis_doc.clone())),
-                _ => Ok(None),
-            })
-            .unwrap();
+        let (inc_tree, _) = inflate_layout_with_includes(&parent_doc, None, |id| match id {
+            0x7f0c_0100 => Ok(Some(hidden_child_doc.clone())),
+            0x7f0c_0101 => Ok(Some(merge_invis_doc.clone())),
+            _ => Ok(None),
+        })
+        .unwrap();
         assert_eq!(inc_tree.children.len(), 2);
         assert_eq!(inc_tree.children[0].visibility, VISIBILITY_VISIBLE);
         assert_eq!(inc_tree.children[1].visibility, VISIBILITY_GONE);

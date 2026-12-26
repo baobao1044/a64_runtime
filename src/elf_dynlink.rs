@@ -1158,7 +1158,9 @@ fn parse_relr_table(
         return Ok(0);
     }
     if entsz != 8 || !va.is_multiple_of(8) || !sz.is_multiple_of(8) {
-        return Err(DynlinkError::Format("invalid RELR table alignment/entry size"));
+        return Err(DynlinkError::Format(
+            "invalid RELR table alignment/entry size",
+        ));
     }
     let raw = va_to_file_slice(bytes, loads, va, sz)?;
     let before = out.len();
@@ -1580,7 +1582,11 @@ fn parse_dso<'a>(soname: &str, bytes: &'a [u8]) -> R<ParsedDso<'a>> {
             parse_relr_table(bytes, &loads, va, sz, entsz, &mut relas)?;
         }
         (None, None) => {}
-        _ => return Err(DynlinkError::Format("DT_RELR and DT_RELRSZ must appear together")),
+        _ => {
+            return Err(DynlinkError::Format(
+                "DT_RELR and DT_RELRSZ must appear together",
+            ));
+        }
     }
     match (tags.get(&DT_ANDROID_RELR), tags.get(&DT_ANDROID_RELRSZ)) {
         (Some(&va), Some(&sz)) => {
@@ -2621,7 +2627,10 @@ mod tests {
                 assert_eq!(template.tp_offset, 32);
                 assert_eq!(template.alignment, 32);
                 assert_eq!(template.mem_len, 16);
-                linked.memory.write_u32(tp + template.tp_offset, 99).unwrap();
+                linked
+                    .memory
+                    .write_u32(tp + template.tp_offset, 99)
+                    .unwrap();
                 assert_eq!(template.bytes(), &0x1234_5678u32.to_le_bytes());
             }
         }
@@ -2714,9 +2723,18 @@ mod tests {
         let mut out = Vec::new();
         let n = parse_relr_table(&bytes, &loads, 0x0100, 16, 8, &mut out).unwrap();
         assert_eq!(n, 3);
-        assert_eq!((out[0].offset, out[0].r_type, out[0].addend), (0x1000, R_AARCH64_RELATIVE, 0x1111));
-        assert_eq!((out[1].offset, out[1].r_type, out[1].addend), (0x1008, R_AARCH64_RELATIVE, 0x2222));
-        assert_eq!((out[2].offset, out[2].r_type, out[2].addend), (0x1018, R_AARCH64_RELATIVE, 0x3333));
+        assert_eq!(
+            (out[0].offset, out[0].r_type, out[0].addend),
+            (0x1000, R_AARCH64_RELATIVE, 0x1111)
+        );
+        assert_eq!(
+            (out[1].offset, out[1].r_type, out[1].addend),
+            (0x1008, R_AARCH64_RELATIVE, 0x2222)
+        );
+        assert_eq!(
+            (out[2].offset, out[2].r_type, out[2].addend),
+            (0x1018, R_AARCH64_RELATIVE, 0x3333)
+        );
 
         // Bitmap before any address must fail closed.
         bytes[0x0200..0x0208].copy_from_slice(&bitmap.to_le_bytes());
@@ -2812,7 +2830,14 @@ mod tests {
 
         // Nonzero r_sym on R_AARCH64_IRELATIVE must fail closed.
         let mut bad_sym = build_synthetic_dso(false, None, false, None);
-        write_rela(&mut bad_sym, 0x0600 + 48, 0x3018, 1, R_AARCH64_IRELATIVE, 0x2000);
+        write_rela(
+            &mut bad_sym,
+            0x0600 + 48,
+            0x3018,
+            1,
+            R_AARCH64_IRELATIVE,
+            0x2000,
+        );
         assert!(matches!(
             link_dsos(&[("libbadirel.so", &bad_sym)], &imports),
             Err(DynlinkError::Format(_))
@@ -2843,13 +2868,29 @@ mod tests {
         put32(&mut dso, 0x1028, RET_X30);
         put32(&mut dso, 0x102c, 0xd280_0000);
         put32(&mut dso, 0x1030, RET_X30);
-        write_rela(&mut dso, 0x0600 + 48, 0x3018, 0, R_AARCH64_IRELATIVE, 0x2010);
+        write_rela(
+            &mut dso,
+            0x0600 + 48,
+            0x3018,
+            0,
+            R_AARCH64_IRELATIVE,
+            0x2010,
+        );
 
         let linked = link_dsos(&[("libirel.so", &dso)], &imports).unwrap();
         let bias = linked.dsos[0].load_bias;
-        assert_eq!(linked.memory.read_u64(bias + 0x3018).unwrap(), bias + 0x2000);
+        assert_eq!(
+            linked.memory.read_u64(bias + 0x3018).unwrap(),
+            bias + 0x2000
+        );
         // Temporary IFUNC scratch/stack mapping must be completely unmapped after link!
-        assert_eq!(linked.memory.region_count(), baseline_linked.memory.region_count());
-        assert_eq!(linked.memory.mapped_bytes(), baseline_linked.memory.mapped_bytes());
+        assert_eq!(
+            linked.memory.region_count(),
+            baseline_linked.memory.region_count()
+        );
+        assert_eq!(
+            linked.memory.mapped_bytes(),
+            baseline_linked.memory.mapped_bytes()
+        );
     }
 }

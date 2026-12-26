@@ -5822,7 +5822,10 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             let size_lp = ((200usize << 16) | 280usize) as isize;
             gpu.post_window_message(0x0005, 0, size_lp).unwrap();
             let _ = gpu.pump_window_events(&mut q).unwrap();
-            let (nw, nh) = gpu.handle_window_resize().unwrap().expect("WM_SIZE 280x200");
+            let (nw, nh) = gpu
+                .handle_window_resize()
+                .unwrap()
+                .expect("WM_SIZE 280x200");
             assert_eq!((nw, nh), (280, 200));
             ui.resize(nw, nh);
             let mut resized_frame = Vec::new();
@@ -5853,11 +5856,7 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             let _ = gpu.pump_window_events(&mut q).unwrap();
             let mut chars = Vec::new();
             while let Some(ev) = q.poll() {
-                if let a64_runtime::guest_gles_bridge::InputEvent::Key {
-                    unicode_char,
-                    ..
-                } = ev
-                {
+                if let a64_runtime::guest_gles_bridge::InputEvent::Key { unicode_char, .. } = ev {
                     chars.push(unicode_char);
                 }
             }

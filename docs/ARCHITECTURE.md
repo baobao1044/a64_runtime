@@ -20,7 +20,8 @@ APK / Split Set
   │     DEX 035–039 parser & multi-DEX bytecode VM:
   │     Application.onCreate -> Activity.onCreate -> onStart -> onResume,
   │     live ApkUiController click / WM_CHAR typing / TextWatcher / OnEditorActionListener,
-  │     System.loadLibrary -> BionicJniBridge DT_INIT_ARRAY + JNI_OnLoad + RegisterNatives / Java_*
+  │     System.loadLibrary -> BionicJniBridge DT_INIT_ARRAY + JNI_OnLoad + RegisterNatives / Java_*,
+  │     re-entrant JniHostCallbacks live HeapObj/statics/array/method/constructor/exception sync
   │
   ├─► src/elf_dynlink.rs
   │     ELF64 ET_DYN EM_AARCH64 loader: PT_LOAD (W^X), PT_GNU_RELRO,
@@ -31,8 +32,9 @@ APK / Split Set
   │
   ├─► src/bionic_jni_bridge.rs
   │     904 resolved Bionic/NDK/EGL/GLES/MediaNDK/AImage/libc/libm/pthread imports,
-  │     599 TrapId stubs inside an 8 KiB TRAP_PAGE (1,024-slot capacity),
+  │     617 TrapId stubs inside an 8 KiB TRAP_PAGE (1,024-slot capacity),
   │     guest JavaVM* (JNIInvokeInterface) + JNIEnv* (JNINativeInterface slots 4..=232),
+  │     re-entrant JniHostCallbacks (Varargs / AArch64 __va_list / jvalue*, S0/D0 FP ABI),
   │     Bionic LP64 __sF stdio stride, AArch64 __va_list vsnprintf, opt-in AAPCS64 libm,
   │     sandboxed in-memory VFS, cooperative single-thread pthread model, lazy GuestGlesContext
   │
@@ -40,7 +42,8 @@ APK / Split Set
   │     AArch64 -> Win64 x86-64 dynamic binary translator:
   │     W^X 64 KiB RxArena slabs (VirtualProtect + FlushInstructionCache),
   │     intra-slab block chaining, 512 MiB GuestMemory software TLB,
-  │     scalar FP32/FP64, 128-bit NEON SIMD, EL0 counter/cache MRS, ARMv8.3/8.5 HINT NOPs,
+  │     scalar FP16/FP32/FP64, 128-bit NEON SIMD (LD1..4/ST1..4 structure & lane, FCVTN/FCVTL),
+  │     EL0 counter/cache MRS, ARMv8.3/8.5 HINT NOPs,
   │     DbtEngine::run_with_traps() for BRK and Bionic/EGL/GLES trap stubs
   │
   └─► src/guest_gles_bridge.rs + src/main.rs (apk-run-ui)
@@ -54,7 +57,7 @@ APK / Split Set
 
 - **JIT arena (`RxArena`):** Allocates 64 KiB slabs writable during emission, then transitions to execute-only/RX via `VirtualProtect` + `FlushInstructionCache`. Errors in `DbtEngine::patch_links` / `compile_block` fail closed by clearing the cache.
 - **Guest address space (`GuestMemory`):** `MAX_MAPPED_BYTES = 512 MiB`, preserving ELF `PT_LOAD` W^X permissions and sealing `PT_GNU_RELRO` to `Perms::READ`.
-- **Trap page & JNI tables (`BionicJniBridge`):** `TRAP_PAGE_LEN = 8192` bytes (`1,024` stubs at `8` bytes/slot; `599` used in Wave 21). `JNI_TABLE_ADDR` (`0x2000_1000`) and `JAVA_VM_TABLE_ADDR` (`0x2000_5000`) are mapped `Perms::READ`, while `JNI_ENV_ADDR` (`0x2000_0000`) and `JAVA_VM_ADDR` (`0x2000_4000`) hold writable `JNIEnv*` / `JavaVM*` table pointers. NDK/POSIX globals live at `NDK_CONST_ADDR = 0x2000_3000`.
+- **Trap page & JNI tables (`BionicJniBridge`):** `TRAP_PAGE_LEN = 8192` bytes (`1,024` stubs at `8` bytes/slot; `617` used in Wave 22). `JNI_TABLE_ADDR` (`0x2000_1000`) and `JAVA_VM_TABLE_ADDR` (`0x2000_5000`) are mapped `Perms::READ`, while `JNI_ENV_ADDR` (`0x2000_0000`) and `JAVA_VM_ADDR` (`0x2000_4000`) hold writable `JNIEnv*` / `JavaVM*` table pointers. NDK/POSIX globals live at `NDK_CONST_ADDR = 0x2000_3000`.
 - **Host graphics safety:** Krita's bundled ANGLE 2.1.0 (`EGL 1.5` / `GLES 3.0` on D3D11) crashes on concurrent multi-thread `EGLContext` teardown. `AngleBackend` enforces a single active instance per process with a display refcount, and tests serialize under `ANGLE_TEST_LOCK`.
 
 ## Strict Backward-Compatible Profiles

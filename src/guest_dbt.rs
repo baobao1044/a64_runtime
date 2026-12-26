@@ -726,6 +726,8 @@ pub enum DbtOp {
         rn: u8,
         rm: u8,
     },
+    ExtSimdFp(ExtSimdFpOp),
+    ExtSimdMem(ExtSimdMemOp),
     B {
         offset: i64,
     },
@@ -749,6 +751,1141 @@ pub struct DbtReport {
     pub native_entries: u64,
     pub chained_links: u64,
     pub interpreter_steps: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtSimdFpOp {
+    Sra {
+        q: bool,
+        elem: VecElemSize,
+        unsigned: bool,
+        shift: u8,
+        rd: u8,
+        rn: u8,
+    },
+    Shll {
+        q: bool,
+        elem: VecElemSize,
+        unsigned: bool,
+        shift: u8,
+        rd: u8,
+        rn: u8,
+    },
+    Xtn {
+        q: bool,
+        elem: VecElemSize,
+        rd: u8,
+        rn: u8,
+    },
+    Fcvtn {
+        q: bool,
+        half: bool,
+        rd: u8,
+        rn: u8,
+    },
+    Fcvtl {
+        q: bool,
+        half: bool,
+        rd: u8,
+        rn: u8,
+    },
+    ScalarDupElem {
+        elem: VecElemSize,
+        index: u8,
+        rd: u8,
+        rn: u8,
+    },
+    FpByElem {
+        scalar: bool,
+        q: bool,
+        double: bool,
+        kind: u8,
+        index: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    ScalarFp1 {
+        kind: u8,
+        rd: u8,
+        rn: u8,
+    },
+    ScalarFp2 {
+        double: bool,
+        kind: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    FpCCmp {
+        double: bool,
+        cond: u8,
+        nzcv_imm: u8,
+        rn: u8,
+        rm: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtSimdMemOp {
+    MultiStruct {
+        q: bool,
+        load: bool,
+        rpt: u8,
+        selem: u8,
+        elem: VecElemSize,
+        rt: u8,
+        rn: u8,
+        post: VecPostIndex,
+    },
+    SingleLane {
+        load: bool,
+        selem: u8,
+        elem: VecElemSize,
+        index: u8,
+        rt: u8,
+        rn: u8,
+        post: VecPostIndex,
+    },
+    ScalarBh {
+        size: u8,
+        load: bool,
+        mode: u8,
+        offset: i16,
+        rt: u8,
+        rn: u8,
+    },
+}
+
+#[inline]
+const fn elem_to_u32(e: VecElemSize) -> u32 {
+    match e {
+        VecElemSize::B8 => 0,
+        VecElemSize::H16 => 1,
+        VecElemSize::S32 => 2,
+        VecElemSize::D64 => 3,
+    }
+}
+
+#[inline]
+const fn elem_from_u32(v: u32) -> VecElemSize {
+    match v & 3 {
+        0 => VecElemSize::B8,
+        1 => VecElemSize::H16,
+        2 => VecElemSize::S32,
+        _ => VecElemSize::D64,
+    }
+}
+
+#[inline]
+const fn post_to_u32(p: VecPostIndex) -> u32 {
+    match p {
+        VecPostIndex::None => 0,
+        VecPostIndex::Imm => 1,
+        VecPostIndex::Reg(r) => 2 | ((r as u32 & 31) << 2),
+    }
+}
+
+#[inline]
+const fn post_from_u32(v: u32) -> VecPostIndex {
+    match v & 3 {
+        0 => VecPostIndex::None,
+        1 => VecPostIndex::Imm,
+        _ => VecPostIndex::Reg(((v >> 2) & 31) as u8),
+    }
+}
+
+impl ExtSimdFpOp {
+    const fn to_raw(self) -> (u32, u32) {
+        match self {
+            Self::Sra {
+                q,
+                elem,
+                unsigned,
+                shift,
+                rd,
+                rn,
+            } => (
+                ((q as u32) << 4)
+                    | ((unsigned as u32) << 5)
+                    | (elem_to_u32(elem) << 6)
+                    | ((shift as u32) << 8),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::Shll {
+                q,
+                elem,
+                unsigned,
+                shift,
+                rd,
+                rn,
+            } => (
+                1 | ((q as u32) << 4)
+                    | ((unsigned as u32) << 5)
+                    | (elem_to_u32(elem) << 6)
+                    | ((shift as u32) << 8),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::Xtn { q, elem, rd, rn } => (
+                2 | ((q as u32) << 4) | (elem_to_u32(elem) << 6),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::Fcvtn { q, half, rd, rn } => (
+                3 | ((q as u32) << 4) | ((half as u32) << 5),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::Fcvtl { q, half, rd, rn } => (
+                4 | ((q as u32) << 4) | ((half as u32) << 5),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::ScalarDupElem {
+                elem,
+                index,
+                rd,
+                rn,
+            } => (
+                5 | (elem_to_u32(elem) << 6) | ((index as u32) << 8),
+                (rd as u32) | ((rn as u32) << 8),
+            ),
+            Self::FpByElem {
+                scalar,
+                q,
+                double,
+                kind,
+                index,
+                rd,
+                rn,
+                rm,
+            } => (
+                6 | ((scalar as u32) << 4)
+                    | ((q as u32) << 5)
+                    | ((double as u32) << 6)
+                    | ((kind as u32) << 8)
+                    | ((index as u32) << 12),
+                (rd as u32) | ((rn as u32) << 8) | ((rm as u32) << 16),
+            ),
+            Self::ScalarFp1 { kind, rd, rn } => {
+                (7 | ((kind as u32) << 8), (rd as u32) | ((rn as u32) << 8))
+            }
+            Self::ScalarFp2 {
+                double,
+                kind,
+                rd,
+                rn,
+                rm,
+            } => (
+                8 | ((double as u32) << 4) | ((kind as u32) << 8),
+                (rd as u32) | ((rn as u32) << 8) | ((rm as u32) << 16),
+            ),
+            Self::FpCCmp {
+                double,
+                cond,
+                nzcv_imm,
+                rn,
+                rm,
+            } => (
+                9 | ((double as u32) << 4) | ((cond as u32) << 8) | ((nzcv_imm as u32) << 12),
+                ((rn as u32) << 8) | ((rm as u32) << 16),
+            ),
+        }
+    }
+
+    const fn from_raw(a: u32, b: u32) -> Self {
+        let rd = (b & 31) as u8;
+        let rn = ((b >> 8) & 31) as u8;
+        let rm = ((b >> 16) & 31) as u8;
+        match a & 0xf {
+            0 => Self::Sra {
+                q: (a >> 4) & 1 != 0,
+                unsigned: (a >> 5) & 1 != 0,
+                elem: elem_from_u32(a >> 6),
+                shift: ((a >> 8) & 0xff) as u8,
+                rd,
+                rn,
+            },
+            1 => Self::Shll {
+                q: (a >> 4) & 1 != 0,
+                unsigned: (a >> 5) & 1 != 0,
+                elem: elem_from_u32(a >> 6),
+                shift: ((a >> 8) & 0xff) as u8,
+                rd,
+                rn,
+            },
+            2 => Self::Xtn {
+                q: (a >> 4) & 1 != 0,
+                elem: elem_from_u32(a >> 6),
+                rd,
+                rn,
+            },
+            3 => Self::Fcvtn {
+                q: (a >> 4) & 1 != 0,
+                half: (a >> 5) & 1 != 0,
+                rd,
+                rn,
+            },
+            4 => Self::Fcvtl {
+                q: (a >> 4) & 1 != 0,
+                half: (a >> 5) & 1 != 0,
+                rd,
+                rn,
+            },
+            5 => Self::ScalarDupElem {
+                elem: elem_from_u32(a >> 6),
+                index: ((a >> 8) & 0x1f) as u8,
+                rd,
+                rn,
+            },
+            6 => Self::FpByElem {
+                scalar: (a >> 4) & 1 != 0,
+                q: (a >> 5) & 1 != 0,
+                double: (a >> 6) & 1 != 0,
+                kind: ((a >> 8) & 0xf) as u8,
+                index: ((a >> 12) & 0xf) as u8,
+                rd,
+                rn,
+                rm,
+            },
+            7 => Self::ScalarFp1 {
+                kind: ((a >> 8) & 0xf) as u8,
+                rd,
+                rn,
+            },
+            8 => Self::ScalarFp2 {
+                double: (a >> 4) & 1 != 0,
+                kind: ((a >> 8) & 0xf) as u8,
+                rd,
+                rn,
+                rm,
+            },
+            _ => Self::FpCCmp {
+                double: (a >> 4) & 1 != 0,
+                cond: ((a >> 8) & 0xf) as u8,
+                nzcv_imm: ((a >> 12) & 0xf) as u8,
+                rn,
+                rm,
+            },
+        }
+    }
+}
+
+impl ExtSimdMemOp {
+    const fn to_raw(self) -> (u32, u32) {
+        match self {
+            Self::MultiStruct {
+                q,
+                load,
+                rpt,
+                selem,
+                elem,
+                rt,
+                rn,
+                post,
+            } => (
+                ((q as u32) << 2)
+                    | ((load as u32) << 3)
+                    | ((rpt as u32) << 4)
+                    | ((selem as u32) << 8)
+                    | (elem_to_u32(elem) << 12)
+                    | (post_to_u32(post) << 16),
+                (rt as u32) | ((rn as u32) << 8),
+            ),
+            Self::SingleLane {
+                load,
+                selem,
+                elem,
+                index,
+                rt,
+                rn,
+                post,
+            } => (
+                1 | ((load as u32) << 3)
+                    | ((selem as u32) << 4)
+                    | ((index as u32) << 8)
+                    | (elem_to_u32(elem) << 12)
+                    | (post_to_u32(post) << 16),
+                (rt as u32) | ((rn as u32) << 8),
+            ),
+            Self::ScalarBh {
+                size,
+                load,
+                mode,
+                offset,
+                rt,
+                rn,
+            } => (
+                2 | ((load as u32) << 3)
+                    | ((size as u32) << 4)
+                    | ((mode as u32) << 8)
+                    | (((offset as u16) as u32) << 16),
+                (rt as u32) | ((rn as u32) << 8),
+            ),
+        }
+    }
+
+    const fn from_raw(a: u32, b: u32) -> Self {
+        let rt = (b & 31) as u8;
+        let rn = ((b >> 8) & 31) as u8;
+        match a & 3 {
+            0 => Self::MultiStruct {
+                q: (a >> 2) & 1 != 0,
+                load: (a >> 3) & 1 != 0,
+                rpt: ((a >> 4) & 0xf) as u8,
+                selem: ((a >> 8) & 0xf) as u8,
+                elem: elem_from_u32(a >> 12),
+                post: post_from_u32(a >> 16),
+                rt,
+                rn,
+            },
+            1 => Self::SingleLane {
+                load: (a >> 3) & 1 != 0,
+                selem: ((a >> 4) & 0xf) as u8,
+                index: ((a >> 8) & 0xf) as u8,
+                elem: elem_from_u32(a >> 12),
+                post: post_from_u32(a >> 16),
+                rt,
+                rn,
+            },
+            _ => Self::ScalarBh {
+                load: (a >> 3) & 1 != 0,
+                size: ((a >> 4) & 0xf) as u8,
+                mode: ((a >> 8) & 0xf) as u8,
+                offset: ((a >> 16) as u16) as i16,
+                rt,
+                rn,
+            },
+        }
+    }
+}
+
+#[inline]
+fn f16_to_f32_bits(h: u16) -> u32 {
+    let sign = u32::from((h >> 15) & 1) << 31;
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = u32::from(h & 0x3ff);
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        let mut f = frac;
+        let mut e = 127 - 14;
+        while (f & 0x400) == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        sign | ((e as u32) << 23) | ((f & 0x3ff) << 13)
+    } else if exp == 31 {
+        if frac == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (frac << 13)
+        }
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits(s: u32) -> u16 {
+    let sign = ((s >> 16) & 0x8000) as u16;
+    let exp = ((s >> 23) & 0xff) as i32;
+    let frac = s & 0x7f_ffff;
+    if exp == 255 {
+        return if frac == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((frac >> 13) as u16 & 0x1ff)
+        };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased >= -14 {
+        let exp16 = (unbiased + 15) as u16;
+        let q = (frac >> 13) as u16;
+        let rem = frac & 0x1fff;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0);
+        sign | ((exp16 << 10) + q + u16::from(round_up))
+    } else if unbiased >= -25 {
+        let mant24 = frac | 0x80_0000;
+        let shift = ((-14 - unbiased) + 13) as u32;
+        let q = if shift >= 24 {
+            0u16
+        } else {
+            (mant24 >> shift) as u16
+        };
+        let half = 1u32 << (shift - 1);
+        let rem = mant24 & ((1u32 << shift) - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        sign | (q + u16::from(round_up))
+    } else {
+        sign
+    }
+}
+
+#[inline]
+fn f64_to_f16_bits(d: u64) -> u16 {
+    let sign = ((d >> 48) & 0x8000) as u16;
+    let exp = ((d >> 52) & 0x7ff) as i32;
+    let frac = d & 0x000f_ffff_ffff_ffff;
+    if exp == 2047 {
+        return if frac == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((frac >> 42) as u16 & 0x1ff)
+        };
+    }
+    let mut f32_bits = (f64::from_bits(d) as f32).to_bits();
+    let back = (f32::from_bits(f32_bits) as f64).to_bits();
+    if back != d && (f32_bits & 0x7f80_0000) != 0x7f80_0000 && (f32_bits & 1) == 0 {
+        let abs_d = d & 0x7fff_ffff_ffff_ffff;
+        let abs_back = back & 0x7fff_ffff_ffff_ffff;
+        if abs_back > abs_d && f32_bits & 0x7fff_ffff != 0 {
+            f32_bits -= 1;
+        }
+        f32_bits |= 1;
+    }
+    f32_to_f16_bits(f32_bits)
+}
+
+fn eval_fp_minmax_nm(a_bits: u64, b_bits: u64, double: bool, is_min: bool) -> u64 {
+    if double {
+        let qbit = 1u64 << 51;
+        let a = f64::from_bits(a_bits);
+        let b = f64::from_bits(b_bits);
+        let a_snan = a.is_nan() && (a_bits & qbit) == 0;
+        let b_snan = b.is_nan() && (b_bits & qbit) == 0;
+        if a_snan {
+            a_bits | qbit
+        } else if b_snan {
+            b_bits | qbit
+        } else if a.is_nan() && b.is_nan() {
+            a_bits | qbit
+        } else if a.is_nan() {
+            b_bits
+        } else if b.is_nan() {
+            a_bits
+        } else if is_min {
+            eval_fp_aux(a_bits, b_bits, true, 1)
+        } else {
+            eval_fp_aux(a_bits, b_bits, true, 0)
+        }
+    } else {
+        let qbit = 1u32 << 22;
+        let ab = a_bits as u32;
+        let bb = b_bits as u32;
+        let a = f32::from_bits(ab);
+        let b = f32::from_bits(bb);
+        let a_snan = a.is_nan() && (ab & qbit) == 0;
+        let b_snan = b.is_nan() && (bb & qbit) == 0;
+        let out = if a_snan {
+            ab | qbit
+        } else if b_snan {
+            bb | qbit
+        } else if a.is_nan() && b.is_nan() {
+            ab | qbit
+        } else if a.is_nan() {
+            bb
+        } else if b.is_nan() {
+            ab
+        } else if is_min {
+            eval_fp_aux(a_bits, b_bits, false, 1) as u32
+        } else {
+            eval_fp_aux(a_bits, b_bits, false, 0) as u32
+        };
+        u64::from(out)
+    }
+}
+
+fn exec_ext_simd_fp(op: ExtSimdFpOp, fp_regs: &mut [[u64; 2]; 32], nzcv: &mut Nzcv) {
+    match op {
+        ExtSimdFpOp::Sra {
+            q,
+            elem,
+            unsigned,
+            shift,
+            rd,
+            rn,
+        } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src[0..8].copy_from_slice(&fp_regs[ni][0].to_le_bytes());
+            src[8..16].copy_from_slice(&fp_regs[ni][1].to_le_bytes());
+            dst[0..8].copy_from_slice(&fp_regs[di][0].to_le_bytes());
+            dst[8..16].copy_from_slice(&fp_regs[di][1].to_le_bytes());
+            let total = if q { 16usize } else { 8usize };
+            match elem {
+                VecElemSize::B8 => {
+                    for i in 0..total {
+                        let add = if unsigned {
+                            if shift >= 8 { 0 } else { src[i] >> shift }
+                        } else if shift >= 8 {
+                            ((src[i] as i8) >> 7) as u8
+                        } else {
+                            ((src[i] as i8) >> shift) as u8
+                        };
+                        dst[i] = dst[i].wrapping_add(add);
+                    }
+                }
+                VecElemSize::H16 => {
+                    for i in (0..total).step_by(2) {
+                        let v = u16::from_le_bytes([src[i], src[i + 1]]);
+                        let acc = u16::from_le_bytes([dst[i], dst[i + 1]]);
+                        let add = if unsigned {
+                            if shift >= 16 { 0 } else { v >> shift }
+                        } else if shift >= 16 {
+                            ((v as i16) >> 15) as u16
+                        } else {
+                            ((v as i16) >> shift) as u16
+                        };
+                        dst[i..i + 2].copy_from_slice(&acc.wrapping_add(add).to_le_bytes());
+                    }
+                }
+                VecElemSize::S32 => {
+                    for i in (0..total).step_by(4) {
+                        let v = u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
+                        let acc = u32::from_le_bytes(dst[i..i + 4].try_into().unwrap());
+                        let add = if unsigned {
+                            if shift >= 32 { 0 } else { v >> shift }
+                        } else if shift >= 32 {
+                            ((v as i32) >> 31) as u32
+                        } else {
+                            ((v as i32) >> shift) as u32
+                        };
+                        dst[i..i + 4].copy_from_slice(&acc.wrapping_add(add).to_le_bytes());
+                    }
+                }
+                VecElemSize::D64 => {
+                    for i in (0..total).step_by(8) {
+                        let v = u64::from_le_bytes(src[i..i + 8].try_into().unwrap());
+                        let acc = u64::from_le_bytes(dst[i..i + 8].try_into().unwrap());
+                        let add = if unsigned {
+                            if shift >= 64 { 0 } else { v >> shift }
+                        } else if shift >= 64 {
+                            ((v as i64) >> 63) as u64
+                        } else {
+                            ((v as i64) >> shift) as u64
+                        };
+                        dst[i..i + 8].copy_from_slice(&acc.wrapping_add(add).to_le_bytes());
+                    }
+                }
+            }
+            fp_regs[di][0] = u64::from_le_bytes(dst[0..8].try_into().unwrap());
+            fp_regs[di][1] = if q {
+                u64::from_le_bytes(dst[8..16].try_into().unwrap())
+            } else {
+                0
+            };
+        }
+        ExtSimdFpOp::Shll {
+            q,
+            elem,
+            unsigned,
+            shift,
+            rd,
+            rn,
+        } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let half64 = if q { fp_regs[ni][1] } else { fp_regs[ni][0] };
+            let src = half64.to_le_bytes();
+            let mut out = [0u8; 16];
+            match elem {
+                VecElemSize::B8 => {
+                    for i in 0..8 {
+                        let w = if unsigned {
+                            u16::from(src[i]) << shift
+                        } else {
+                            ((src[i] as i8 as i16) << shift) as u16
+                        };
+                        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                VecElemSize::H16 => {
+                    for i in 0..4 {
+                        let h = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                        let w = if unsigned {
+                            u32::from(h) << shift
+                        } else {
+                            ((h as i16 as i32) << shift) as u32
+                        };
+                        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                VecElemSize::S32 => {
+                    for i in 0..2 {
+                        let s = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
+                        let w = if unsigned {
+                            u64::from(s) << shift
+                        } else {
+                            ((s as i32 as i64) << shift) as u64
+                        };
+                        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                VecElemSize::D64 => unreachable!(),
+            }
+            fp_regs[di][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            fp_regs[di][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
+        }
+        ExtSimdFpOp::Xtn { q, elem, rd, rn } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let mut src = [0u8; 16];
+            src[0..8].copy_from_slice(&fp_regs[ni][0].to_le_bytes());
+            src[8..16].copy_from_slice(&fp_regs[ni][1].to_le_bytes());
+            let mut half_out = [0u8; 8];
+            match elem {
+                VecElemSize::B8 => {
+                    for i in 0..8 {
+                        half_out[i] = src[i * 2];
+                    }
+                }
+                VecElemSize::H16 => {
+                    for i in 0..4 {
+                        half_out[i * 2..i * 2 + 2].copy_from_slice(&src[i * 4..i * 4 + 2]);
+                    }
+                }
+                VecElemSize::S32 => {
+                    half_out[0..4].copy_from_slice(&src[0..4]);
+                    half_out[4..8].copy_from_slice(&src[8..12]);
+                }
+                VecElemSize::D64 => unreachable!(),
+            }
+            let packed = u64::from_le_bytes(half_out);
+            if q {
+                fp_regs[di][1] = packed;
+            } else {
+                fp_regs[di][0] = packed;
+                fp_regs[di][1] = 0;
+            }
+        }
+        ExtSimdFpOp::Fcvtn { q, half, rd, rn } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let mut src = [0u8; 16];
+            src[0..8].copy_from_slice(&fp_regs[ni][0].to_le_bytes());
+            src[8..16].copy_from_slice(&fp_regs[ni][1].to_le_bytes());
+            let mut half_out = [0u8; 8];
+            if half {
+                for i in 0..4 {
+                    let s = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
+                    half_out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16_bits(s).to_le_bytes());
+                }
+            } else {
+                for i in 0..2 {
+                    let d = u64::from_le_bytes(src[i * 8..i * 8 + 8].try_into().unwrap());
+                    let s = (f64::from_bits(d) as f32).to_bits();
+                    half_out[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+                }
+            }
+            let packed = u64::from_le_bytes(half_out);
+            if q {
+                fp_regs[di][1] = packed;
+            } else {
+                fp_regs[di][0] = packed;
+                fp_regs[di][1] = 0;
+            }
+        }
+        ExtSimdFpOp::Fcvtl { q, half, rd, rn } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let src = if q { fp_regs[ni][1] } else { fp_regs[ni][0] }.to_le_bytes();
+            let mut out = [0u8; 16];
+            if half {
+                for i in 0..4 {
+                    let h = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                    out[i * 4..i * 4 + 4].copy_from_slice(&f16_to_f32_bits(h).to_le_bytes());
+                }
+            } else {
+                for i in 0..2 {
+                    let s = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
+                    let d = (f32::from_bits(s) as f64).to_bits();
+                    out[i * 8..i * 8 + 8].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+            fp_regs[di][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            fp_regs[di][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
+        }
+        ExtSimdFpOp::ScalarDupElem {
+            elem,
+            index,
+            rd,
+            rn,
+        } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let mut src = [0u8; 16];
+            src[0..8].copy_from_slice(&fp_regs[ni][0].to_le_bytes());
+            src[8..16].copy_from_slice(&fp_regs[ni][1].to_le_bytes());
+            let idx = usize::from(index);
+            let val = match elem {
+                VecElemSize::B8 => u64::from(src[idx & 15]),
+                VecElemSize::H16 => {
+                    let o = (idx & 7) * 2;
+                    u64::from(u16::from_le_bytes([src[o], src[o + 1]]))
+                }
+                VecElemSize::S32 => {
+                    let o = (idx & 3) * 4;
+                    u64::from(u32::from_le_bytes(src[o..o + 4].try_into().unwrap()))
+                }
+                VecElemSize::D64 => {
+                    let o = (idx & 1) * 8;
+                    u64::from_le_bytes(src[o..o + 8].try_into().unwrap())
+                }
+            };
+            fp_regs[di] = [val, 0];
+        }
+        ExtSimdFpOp::FpByElem {
+            scalar,
+            q,
+            double,
+            kind,
+            index,
+            rd,
+            rn,
+            rm,
+        } => {
+            let ni = usize::from(rn & 31);
+            let mi = usize::from(rm & 31);
+            let di = usize::from(rd & 31);
+            let mut m_bytes = [0u8; 16];
+            m_bytes[0..8].copy_from_slice(&fp_regs[mi][0].to_le_bytes());
+            m_bytes[8..16].copy_from_slice(&fp_regs[mi][1].to_le_bytes());
+            if double {
+                let b_bits = fp_regs[mi][usize::from(index & 1)];
+                let lanes = if scalar { 1usize } else { 2usize };
+                let mut res = [0u64; 2];
+                for lane in 0..lanes {
+                    let a_bits = fp_regs[ni][lane];
+                    res[lane] = match kind {
+                        0 => (f64::from_bits(a_bits) * f64::from_bits(b_bits)).to_bits(),
+                        1 => eval_fp_fma(a_bits, b_bits, fp_regs[di][lane], true, false, false),
+                        _ => eval_fp_fma(a_bits, b_bits, fp_regs[di][lane], true, true, false),
+                    };
+                }
+                fp_regs[di] = [res[0], if scalar { 0 } else { res[1] }];
+            } else {
+                let o = usize::from(index & 3) * 4;
+                let b_bits = u64::from(u32::from_le_bytes(m_bytes[o..o + 4].try_into().unwrap()));
+                let lanes = if scalar {
+                    1usize
+                } else if q {
+                    4usize
+                } else {
+                    2usize
+                };
+                let mut n_bytes = [0u8; 16];
+                let mut d_bytes = [0u8; 16];
+                n_bytes[0..8].copy_from_slice(&fp_regs[ni][0].to_le_bytes());
+                n_bytes[8..16].copy_from_slice(&fp_regs[ni][1].to_le_bytes());
+                d_bytes[0..8].copy_from_slice(&fp_regs[di][0].to_le_bytes());
+                d_bytes[8..16].copy_from_slice(&fp_regs[di][1].to_le_bytes());
+                let mut out = [0u8; 16];
+                for lane in 0..lanes {
+                    let lo = lane * 4;
+                    let a_bits =
+                        u64::from(u32::from_le_bytes(n_bytes[lo..lo + 4].try_into().unwrap()));
+                    let c_bits =
+                        u64::from(u32::from_le_bytes(d_bytes[lo..lo + 4].try_into().unwrap()));
+                    let r = match kind {
+                        0 => (f32::from_bits(a_bits as u32) * f32::from_bits(b_bits as u32))
+                            .to_bits(),
+                        1 => eval_fp_fma(a_bits, b_bits, c_bits, false, false, false) as u32,
+                        _ => eval_fp_fma(a_bits, b_bits, c_bits, false, true, false) as u32,
+                    };
+                    out[lo..lo + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                fp_regs[di][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
+                fp_regs[di][1] = if !scalar && q {
+                    u64::from_le_bytes(out[8..16].try_into().unwrap())
+                } else {
+                    0
+                };
+            }
+        }
+        ExtSimdFpOp::ScalarFp1 { kind, rd, rn } => {
+            let ni = usize::from(rn & 31);
+            let di = usize::from(rd & 31);
+            let v = fp_regs[ni][0];
+            let res = match kind {
+                0 => u64::from(f32::from_bits(v as u32).round().to_bits()),
+                1 => f64::from_bits(v).round().to_bits(),
+                2 => u64::from(f32::from_bits(v as u32).round_ties_even().to_bits()),
+                3 => f64::from_bits(v).round_ties_even().to_bits(),
+                4 => u64::from(f32_to_f16_bits(v as u32)),
+                5 => u64::from(f64_to_f16_bits(v)),
+                6 => u64::from(f16_to_f32_bits(v as u16)),
+                _ => (f32::from_bits(f16_to_f32_bits(v as u16)) as f64).to_bits(),
+            };
+            fp_regs[di] = [res, 0];
+        }
+        ExtSimdFpOp::ScalarFp2 {
+            double,
+            kind,
+            rd,
+            rn,
+            rm,
+        } => {
+            let ni = usize::from(rn & 31);
+            let mi = usize::from(rm & 31);
+            let di = usize::from(rd & 31);
+            let a = fp_regs[ni][0];
+            let b = fp_regs[mi][0];
+            let res = match kind {
+                0 => eval_fp_minmax_nm(a, b, double, false),
+                1 => eval_fp_minmax_nm(a, b, double, true),
+                _ => {
+                    if double {
+                        (-(f64::from_bits(a) * f64::from_bits(b))).to_bits()
+                    } else {
+                        u64::from(
+                            (-(f32::from_bits(a as u32) * f32::from_bits(b as u32))).to_bits(),
+                        )
+                    }
+                }
+            };
+            fp_regs[di] = [res, 0];
+        }
+        ExtSimdFpOp::FpCCmp {
+            double,
+            cond,
+            nzcv_imm,
+            rn,
+            rm,
+        } => {
+            if cond_holds(cond, *nzcv) {
+                let ni = usize::from(rn & 31);
+                let mi = usize::from(rm & 31);
+                *nzcv = eval_fp_cmp(fp_regs[ni][0], fp_regs[mi][0], double);
+            } else {
+                *nzcv = Nzcv {
+                    n: nzcv_imm & 8 != 0,
+                    z: nzcv_imm & 4 != 0,
+                    c: nzcv_imm & 2 != 0,
+                    v: nzcv_imm & 1 != 0,
+                };
+            }
+        }
+    }
+}
+
+fn exec_ext_simd_mem(
+    op: ExtSimdMemOp,
+    regs: &mut [u64; 31],
+    sp: &mut u64,
+    fp_regs: &mut [[u64; 2]; 32],
+    excl_valid: &mut bool,
+    mem: &mut GuestMemory,
+) -> Result<(), MemError> {
+    let read_base = |r: u8, regs: &[u64; 31], sp: u64| -> u64 {
+        if (r & 31) == 31 {
+            sp
+        } else {
+            regs[usize::from(r & 31)]
+        }
+    };
+    let write_base = |r: u8, val: u64, regs: &mut [u64; 31], sp: &mut u64| {
+        if (r & 31) == 31 {
+            *sp = val;
+        } else {
+            regs[usize::from(r & 31)] = val;
+        }
+    };
+    match op {
+        ExtSimdMemOp::MultiStruct {
+            q,
+            load,
+            rpt,
+            selem,
+            elem,
+            rt,
+            rn,
+            post,
+        } => {
+            let datasize = if q { 16usize } else { 8usize };
+            let eb = match elem {
+                VecElemSize::B8 => 1usize,
+                VecElemSize::H16 => 2,
+                VecElemSize::S32 => 4,
+                VecElemSize::D64 => 8,
+            };
+            let elements = datasize / eb;
+            let rpt_u = usize::from(rpt);
+            let selem_u = usize::from(selem);
+            let total_bytes = rpt_u * selem_u * datasize;
+            let addr = read_base(rn, regs, *sp);
+            let mut mem_buf = [0u8; 64];
+            if load {
+                mem.read(addr, &mut mem_buf[..total_bytes])?;
+                if selem_u == 1 {
+                    for r in 0..rpt_u {
+                        let ri = (usize::from(rt) + r) & 31;
+                        let base = r * datasize;
+                        fp_regs[ri][0] =
+                            u64::from_le_bytes(mem_buf[base..base + 8].try_into().unwrap());
+                        fp_regs[ri][1] = if q {
+                            u64::from_le_bytes(mem_buf[base + 8..base + 16].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                    }
+                } else {
+                    let mut reg_bufs = [[0u8; 16]; 4];
+                    for e in 0..elements {
+                        for s in 0..selem_u {
+                            let off = (e * selem_u + s) * eb;
+                            reg_bufs[s][e * eb..(e + 1) * eb]
+                                .copy_from_slice(&mem_buf[off..off + eb]);
+                        }
+                    }
+                    for (s, rb) in reg_bufs.iter().enumerate().take(selem_u) {
+                        let ri = (usize::from(rt) + s) & 31;
+                        fp_regs[ri][0] = u64::from_le_bytes(rb[0..8].try_into().unwrap());
+                        fp_regs[ri][1] = if q {
+                            u64::from_le_bytes(rb[8..16].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                    }
+                }
+            } else {
+                if selem_u == 1 {
+                    for r in 0..rpt_u {
+                        let ri = (usize::from(rt) + r) & 31;
+                        let base = r * datasize;
+                        mem_buf[base..base + 8].copy_from_slice(&fp_regs[ri][0].to_le_bytes());
+                        if q {
+                            mem_buf[base + 8..base + 16]
+                                .copy_from_slice(&fp_regs[ri][1].to_le_bytes());
+                        }
+                    }
+                } else {
+                    let mut reg_bufs = [[0u8; 16]; 4];
+                    for (s, rb) in reg_bufs.iter_mut().enumerate().take(selem_u) {
+                        let ri = (usize::from(rt) + s) & 31;
+                        rb[0..8].copy_from_slice(&fp_regs[ri][0].to_le_bytes());
+                        rb[8..16].copy_from_slice(&fp_regs[ri][1].to_le_bytes());
+                    }
+                    for e in 0..elements {
+                        for (s, rb) in reg_bufs.iter().enumerate().take(selem_u) {
+                            let off = (e * selem_u + s) * eb;
+                            mem_buf[off..off + eb].copy_from_slice(&rb[e * eb..(e + 1) * eb]);
+                        }
+                    }
+                }
+                mem.write(addr, &mem_buf[..total_bytes])?;
+                *excl_valid = false;
+            }
+            match post {
+                VecPostIndex::None => {}
+                VecPostIndex::Imm => {
+                    write_base(rn, addr.wrapping_add(total_bytes as u64), regs, sp)
+                }
+                VecPostIndex::Reg(rm) => {
+                    let inc = if (rm & 31) == 31 {
+                        0
+                    } else {
+                        regs[usize::from(rm & 31)]
+                    };
+                    write_base(rn, addr.wrapping_add(inc), regs, sp);
+                }
+            }
+            Ok(())
+        }
+        ExtSimdMemOp::SingleLane {
+            load,
+            selem,
+            elem,
+            index,
+            rt,
+            rn,
+            post,
+        } => {
+            let eb = match elem {
+                VecElemSize::B8 => 1usize,
+                VecElemSize::H16 => 2,
+                VecElemSize::S32 => 4,
+                VecElemSize::D64 => 8,
+            };
+            let selem_u = usize::from(selem);
+            let total_bytes = selem_u * eb;
+            let lane_off = usize::from(index) * eb;
+            let addr = read_base(rn, regs, *sp);
+            let mut mem_buf = [0u8; 32];
+            if load {
+                mem.read(addr, &mut mem_buf[..total_bytes])?;
+                for s in 0..selem_u {
+                    let ri = (usize::from(rt) + s) & 31;
+                    let mut rb = [0u8; 16];
+                    rb[0..8].copy_from_slice(&fp_regs[ri][0].to_le_bytes());
+                    rb[8..16].copy_from_slice(&fp_regs[ri][1].to_le_bytes());
+                    rb[lane_off..lane_off + eb].copy_from_slice(&mem_buf[s * eb..(s + 1) * eb]);
+                    fp_regs[ri][0] = u64::from_le_bytes(rb[0..8].try_into().unwrap());
+                    fp_regs[ri][1] = u64::from_le_bytes(rb[8..16].try_into().unwrap());
+                }
+            } else {
+                for s in 0..selem_u {
+                    let ri = (usize::from(rt) + s) & 31;
+                    let mut rb = [0u8; 16];
+                    rb[0..8].copy_from_slice(&fp_regs[ri][0].to_le_bytes());
+                    rb[8..16].copy_from_slice(&fp_regs[ri][1].to_le_bytes());
+                    mem_buf[s * eb..(s + 1) * eb].copy_from_slice(&rb[lane_off..lane_off + eb]);
+                }
+                mem.write(addr, &mem_buf[..total_bytes])?;
+                *excl_valid = false;
+            }
+            match post {
+                VecPostIndex::None => {}
+                VecPostIndex::Imm => {
+                    write_base(rn, addr.wrapping_add(total_bytes as u64), regs, sp)
+                }
+                VecPostIndex::Reg(rm) => {
+                    let inc = if (rm & 31) == 31 {
+                        0
+                    } else {
+                        regs[usize::from(rm & 31)]
+                    };
+                    write_base(rn, addr.wrapping_add(inc), regs, sp);
+                }
+            }
+            Ok(())
+        }
+        ExtSimdMemOp::ScalarBh {
+            size,
+            load,
+            mode,
+            offset,
+            rt,
+            rn,
+        } => {
+            let base = read_base(rn, regs, *sp);
+            let wb_addr = base.wrapping_add(offset as i64 as u64);
+            let addr = if mode == 1 { base } else { wb_addr };
+            let sz = usize::from(size);
+            let ri = usize::from(rt & 31);
+            if load {
+                let mut buf = [0u8; 2];
+                mem.read(addr, &mut buf[..sz])?;
+                let val = if sz == 1 {
+                    u64::from(buf[0])
+                } else {
+                    u64::from(u16::from_le_bytes(buf))
+                };
+                fp_regs[ri] = [val, 0];
+            } else {
+                let bytes = fp_regs[ri][0].to_le_bytes();
+                mem.write(addr, &bytes[..sz])?;
+                *excl_valid = false;
+            }
+            if mode == 1 || mode == 2 {
+                write_base(rn, wb_addr, regs, sp);
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1806,6 +2943,22 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
             (2, 1) => (4u8, true),
             (3, 0) => (8u8, false),
             (3, 1) => (8u8, true),
+            (0 | 1, 0 | 1) if extended_isa => {
+                let imm9_raw = ((word >> 12) & 0x1ff) as i16;
+                let offset = if imm9_raw & 0x100 != 0 {
+                    imm9_raw - 0x200
+                } else {
+                    imm9_raw
+                };
+                return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::ScalarBh {
+                    size: if size_code == 0 { 1 } else { 2 },
+                    load: opc == 1,
+                    mode: if word & (1 << 11) != 0 { 2 } else { 1 },
+                    offset,
+                    rt: rd,
+                    rn,
+                }));
+            }
             _ => return Err(DecodeError::Unsupported(word)),
         };
         let imm9_raw = i64::from((word >> 12) & 0x1ff);
@@ -1903,6 +3056,28 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 }
             }
             v
+        } else if extended_isa && matches!(cmode, 0b1000 | 0b1010) {
+            let shift = ((cmode >> 1) & 1) * 8;
+            let h = u16::from(imm8) << shift;
+            let h = if op { !h } else { h };
+            u64::from(h) | (u64::from(h) << 16) | (u64::from(h) << 32) | (u64::from(h) << 48)
+        } else if extended_isa && matches!(cmode, 0b1100 | 0b1101) {
+            let (shift, ones) = if cmode == 0b1100 {
+                (8u32, 0xffu32)
+            } else {
+                (16u32, 0xffffu32)
+            };
+            let w = (u32::from(imm8) << shift) | ones;
+            let w = if op { !w } else { w };
+            u64::from(w) | (u64::from(w) << 32)
+        } else if extended_isa && !op && cmode == 0b1111 {
+            let s = expand_fp_imm(false, imm8) as u32;
+            u64::from(s) | (u64::from(s) << 32)
+        } else if extended_isa && op && cmode == 0b1111 {
+            if !q {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            expand_fp_imm(true, imm8)
         } else {
             return Err(DecodeError::Unsupported(word));
         };
@@ -2036,6 +3211,49 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 (false, 0b01010) => VecShiftOp::Shl,
                 (false, 0b00000) => VecShiftOp::Sshr,
                 (true, 0b00000) => VecShiftOp::Ushr,
+                (_, 0b00010) if extended_isa => {
+                    let immhb = ((word >> 16) & 0x7f) as u8;
+                    let (elem, width_bits) = if immh & 8 != 0 {
+                        if !q {
+                            return Err(DecodeError::ReservedEncoding(word));
+                        }
+                        (VecElemSize::D64, 64u8)
+                    } else if immh & 4 != 0 {
+                        (VecElemSize::S32, 32u8)
+                    } else if immh & 2 != 0 {
+                        (VecElemSize::H16, 16u8)
+                    } else {
+                        (VecElemSize::B8, 8u8)
+                    };
+                    return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::Sra {
+                        q,
+                        elem,
+                        unsigned: u,
+                        shift: (width_bits << 1) - immhb,
+                        rd,
+                        rn,
+                    }));
+                }
+                (_, 0b10100) if extended_isa => {
+                    let immhb = ((word >> 16) & 0x7f) as u8;
+                    let (elem, width_bits) = if immh & 8 != 0 {
+                        return Err(DecodeError::ReservedEncoding(word));
+                    } else if immh & 4 != 0 {
+                        (VecElemSize::S32, 32u8)
+                    } else if immh & 2 != 0 {
+                        (VecElemSize::H16, 16u8)
+                    } else {
+                        (VecElemSize::B8, 8u8)
+                    };
+                    return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::Shll {
+                        q,
+                        elem,
+                        unsigned: u,
+                        shift: immhb - width_bits,
+                        rd,
+                        rn,
+                    }));
+                }
                 _ => return Err(DecodeError::Unsupported(word)),
             };
             let immhb = ((word >> 16) & 0x7f) as u8;
@@ -2784,8 +4002,36 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 rd,
                 rn,
             }),
+            (_, 12) if extended_isa => Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarFp1 {
+                kind: u8::from(double),
+                rd,
+                rn,
+            })),
+            (_, 14 | 15) if extended_isa => Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarFp1 {
+                kind: 2 + u8::from(double),
+                rd,
+                rn,
+            })),
+            (_, 7) if extended_isa => Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarFp1 {
+                kind: 4 + u8::from(double),
+                rd,
+                rn,
+            })),
             _ => Err(DecodeError::Unsupported(word)),
         };
+    }
+
+    // Scalar FP16 -> FP32/FP64 FCVT Sd, Hn / FCVT Dd, Hn:
+    // 000 11110 11 1 00010(dst_d) 10000 Rn Rd
+    if extended_isa && word & 0xffe0_7c00 == 0x1ee0_4000 {
+        let opcode = (word >> 15) & 0x3f;
+        if opcode == 4 || opcode == 5 {
+            return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarFp1 {
+                kind: 6 + (opcode as u8 - 4),
+                rd,
+                rn,
+            }));
+        }
     }
 
     // FMOV scalar immediate (8-bit): 000 11110 0(double)1 imm8 100 00000 Rd
@@ -2808,6 +4054,16 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
             3 => FpArithOp::Sub,
             4 => FpArithOp::Max,
             5 => FpArithOp::Min,
+            opc @ (6..=8) if extended_isa => {
+                return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarFp2 {
+                    double: word & (1 << 22) != 0,
+                    kind: (opc - 6) as u8,
+                    rd,
+                    rn,
+                    rm,
+                }));
+            }
+            9..=15 if extended_isa => return Err(DecodeError::ReservedEncoding(word)),
             _ => return Err(DecodeError::Unsupported(word)),
         };
         return Ok(DbtOp::FpArith {
@@ -3038,6 +4294,235 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
         });
     }
 
+    if extended_isa {
+        // Scalar FP B/H unsigned immediate LDR/STR: 0(half) 111101 0L imm12 Rn Rt
+        if word & 0xbf80_0000 == 0x3d00_0000 {
+            let half = word & (1 << 30) != 0;
+            let imm12 = ((word >> 10) & 0xfff) as i16;
+            let offset = if half { imm12 << 1 } else { imm12 };
+            return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::ScalarBh {
+                size: if half { 2 } else { 1 },
+                load: word & (1 << 22) != 0,
+                mode: 0,
+                offset,
+                rt: rd,
+                rn,
+            }));
+        }
+        // Scalar FP B/H unscaled LDUR/STUR: 0(half) 111100 0L 0 imm9 00 Rn Rt
+        if word & 0xbfa0_0c00 == 0x3c00_0000 {
+            let half = word & (1 << 30) != 0;
+            let imm9_raw = ((word >> 12) & 0x1ff) as i16;
+            let offset = if imm9_raw & 0x100 != 0 {
+                imm9_raw - 0x200
+            } else {
+                imm9_raw
+            };
+            return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::ScalarBh {
+                size: if half { 2 } else { 1 },
+                load: word & (1 << 22) != 0,
+                mode: 0,
+                offset,
+                rt: rd,
+                rn,
+            }));
+        }
+        // AdvSIMD load/store multiple structures (LD1..4 / ST1..4, non-post & post-index):
+        // 0 Q 001100 P L 0 Rm(5) opcode(4) size(2) Rn Rt
+        if word & 0xbf20_0000 == 0x0c00_0000 {
+            let post_bit = word & (1 << 23) != 0;
+            if !post_bit && rm != 0 {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            let q = word & (1 << 30) != 0;
+            let load = word & (1 << 22) != 0;
+            let opcode = (word >> 12) & 0xf;
+            let size = (word >> 10) & 3;
+            let (rpt, selem) = match opcode {
+                0b0000 => (1u8, 4u8),
+                0b0010 => (4u8, 1u8),
+                0b0100 => (1u8, 3u8),
+                0b0110 => (3u8, 1u8),
+                0b0111 => (1u8, 1u8),
+                0b1000 => (1u8, 2u8),
+                0b1010 => (2u8, 1u8),
+                _ => return Err(DecodeError::ReservedEncoding(word)),
+            };
+            if selem > 1 && size == 3 && !q {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            let elem = elem_from_u32(size);
+            let post = if !post_bit {
+                VecPostIndex::None
+            } else if rm == 31 {
+                VecPostIndex::Imm
+            } else {
+                VecPostIndex::Reg(rm)
+            };
+            return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::MultiStruct {
+                q,
+                load,
+                rpt,
+                selem,
+                elem,
+                rt: rd,
+                rn,
+                post,
+            }));
+        }
+        // AdvSIMD load/store single structure (LD1..4 / ST1..4 lane, non-post & post-index):
+        // 0 Q 001101 P L R Rm(5) opcode(3) S(1) size(2) Rn Rt
+        if word & 0xbf00_0000 == 0x0d00_0000 {
+            let post_bit = word & (1 << 23) != 0;
+            if !post_bit && rm != 0 {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            let q = (word >> 30) & 1;
+            let load = word & (1 << 22) != 0;
+            let r_bit = (word >> 21) & 1;
+            let opcode = (word >> 13) & 7;
+            let s_bit = (word >> 12) & 1;
+            let size = (word >> 10) & 3;
+            let selem = (((opcode & 1) << 1) | r_bit) as u8 + 1;
+            let (elem, index) = match opcode >> 1 {
+                0 => (VecElemSize::B8, ((q << 3) | (s_bit << 2) | size) as u8),
+                1 if size & 1 == 0 => (
+                    VecElemSize::H16,
+                    ((q << 2) | (s_bit << 1) | (size >> 1)) as u8,
+                ),
+                2 if size == 0 => (VecElemSize::S32, ((q << 1) | s_bit) as u8),
+                2 if size == 1 && s_bit == 0 => (VecElemSize::D64, q as u8),
+                _ => return Err(DecodeError::ReservedEncoding(word)),
+            };
+            let post = if !post_bit {
+                VecPostIndex::None
+            } else if rm == 31 {
+                VecPostIndex::Imm
+            } else {
+                VecPostIndex::Reg(rm)
+            };
+            return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::SingleLane {
+                load,
+                selem,
+                elem,
+                index,
+                rt: rd,
+                rn,
+                post,
+            }));
+        }
+        // AdvSIMD scalar DUP (element): 010 11110000 imm5(5) 000001 Rn Rd
+        if word & 0xffe0_fc00 == 0x5e00_0400 {
+            let imm5 = ((word >> 16) & 0x1f) as u8;
+            let (elem, index) = if imm5 & 1 != 0 {
+                (VecElemSize::B8, imm5 >> 1)
+            } else if imm5 & 2 != 0 {
+                (VecElemSize::H16, imm5 >> 2)
+            } else if imm5 & 4 != 0 {
+                (VecElemSize::S32, imm5 >> 3)
+            } else if imm5 & 8 != 0 {
+                (VecElemSize::D64, imm5 >> 4)
+            } else {
+                return Err(DecodeError::ReservedEncoding(word));
+            };
+            return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::ScalarDupElem {
+                elem,
+                index,
+                rd,
+                rn,
+            }));
+        }
+        // AdvSIMD vector & scalar FMLA / FMLS / scalar FMUL (by element, S/D):
+        // vector: 0 Q 0 01111 1 sz L M Rm(4) opcode(4) H 0 Rn Rd
+        // scalar: 0 1 0 11111 1 sz L M Rm(4) opcode(4) H 0 Rn Rd
+        if word & 0xaf80_0400 == 0x0f80_0000 {
+            let scalar = word & (1 << 28) != 0;
+            let q = word & (1 << 30) != 0;
+            if scalar && !q {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            let double = word & (1 << 22) != 0;
+            let l = ((word >> 21) & 1) as u8;
+            let h = ((word >> 11) & 1) as u8;
+            let opcode = (word >> 12) & 0xf;
+            let kind_opt = match opcode {
+                0b1001 => Some(0u8), // FMUL (by element)
+                0b0001 => Some(1u8), // FMLA (by element)
+                0b0101 => Some(2u8), // FMLS (by element)
+                _ => None,
+            };
+            if let Some(kind) = kind_opt {
+                if double && ((!scalar && !q) || l != 0) {
+                    return Err(DecodeError::ReservedEncoding(word));
+                }
+                let index = if double { h } else { (h << 1) | l };
+                return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::FpByElem {
+                    scalar,
+                    q,
+                    double,
+                    kind,
+                    index,
+                    rd,
+                    rn,
+                    rm: ((word >> 16) & 0x1f) as u8,
+                }));
+            }
+        }
+        // AdvSIMD XTN/XTN2 (0 Q 0 01110 size 10000 10010 10 Rn Rd)
+        if word & 0xbf3f_fc00 == 0x0e21_2800 {
+            let size = (word >> 22) & 3;
+            if size == 3 {
+                return Err(DecodeError::ReservedEncoding(word));
+            }
+            return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::Xtn {
+                q: word & (1 << 30) != 0,
+                elem: elem_from_u32(size),
+                rd,
+                rn,
+            }));
+        }
+        // AdvSIMD SHLL/SHLL2 (0 Q 1 01110 size 10000 10011 10 Rn Rd)
+        if word & 0xbf3f_fc00 == 0x2e21_3800 {
+            let size = (word >> 22) & 3;
+            let (elem, shift) = match size {
+                0 => (VecElemSize::B8, 8u8),
+                1 => (VecElemSize::H16, 16u8),
+                2 => (VecElemSize::S32, 32u8),
+                _ => return Err(DecodeError::ReservedEncoding(word)),
+            };
+            return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::Shll {
+                q: word & (1 << 30) != 0,
+                elem,
+                unsigned: true,
+                shift,
+                rd,
+                rn,
+            }));
+        }
+        // AdvSIMD FCVTN/FCVTN2 (0 Q 0 01110 0 sz 10000 10110 10 Rn Rd)
+        // and FCVTL/FCVTL2   (0 Q 0 01110 0 sz 10000 10111 10 Rn Rd)
+        if word & 0xbfbf_ec00 == 0x0e21_6800 {
+            let q = word & (1 << 30) != 0;
+            let half = word & (1 << 22) == 0;
+            let lengthen = word & (1 << 12) != 0;
+            return Ok(DbtOp::ExtSimdFp(if lengthen {
+                ExtSimdFpOp::Fcvtl { q, half, rd, rn }
+            } else {
+                ExtSimdFpOp::Fcvtn { q, half, rd, rn }
+            }));
+        }
+        // Scalar FCCMP / FCCMPE: 000 11110 0(double) 1 Rm cond(4) 01 Rn 0(e) nzcv(4)
+        if word & 0xffa0_0c00 == 0x1e20_0400 {
+            return Ok(DbtOp::ExtSimdFp(ExtSimdFpOp::FpCCmp {
+                double: word & (1 << 22) != 0,
+                cond: ((word >> 12) & 0xf) as u8,
+                nzcv_imm: (word & 0xf) as u8,
+                rn,
+                rm,
+            }));
+        }
+    }
+
     Err(DecodeError::Unsupported(word))
 }
 
@@ -3119,7 +4604,8 @@ fn step_dbt_with_vec_inner(
     let word = mem
         .fetch_u32(pc)
         .map_err(|error| MachineError::Memory { pc, error })?;
-    let op = decode_dbt_inner(word, extended_isa).map_err(|error| MachineError::Decode { pc, error })?;
+    let op =
+        decode_dbt_inner(word, extended_isa).map_err(|error| MachineError::Decode { pc, error })?;
     let DbtOp::Base(_) = op else {
         let mut next = cpu.clone();
         let pc_fault = |error| MachineError::InvalidPc { pc, error };
@@ -3182,7 +4668,11 @@ fn step_dbt_with_vec_inner(
                 } else {
                     wm
                 };
-                next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(extended << amount));
+                next.write(
+                    reg(rd, Sp)?,
+                    Width::X64,
+                    lhs.wrapping_add(extended << amount),
+                );
             }
             DbtOp::AddSubExt {
                 width,
@@ -5784,6 +7274,42 @@ fn step_dbt_with_vec_inner(
                     0
                 };
             }
+            DbtOp::ExtSimdFp(ext_op) => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let mut fp_bank = [[0u64; 2]; 32];
+                for (i, slot) in fp_bank.iter_mut().enumerate() {
+                    *slot = [vecs.lo[i], vecs.hi[i]];
+                }
+                exec_ext_simd_fp(ext_op, &mut fp_bank, &mut next.nzcv);
+                for (i, slot) in fp_bank.iter().enumerate() {
+                    vecs.lo[i] = slot[0];
+                    vecs.hi[i] = slot[1];
+                }
+            }
+            DbtOp::ExtSimdMem(ext_mem) => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let mut regs = *next.raw_regs();
+                let mut sp_val = next.raw_sp();
+                let mut fp_bank = [[0u64; 2]; 32];
+                for (i, slot) in fp_bank.iter_mut().enumerate() {
+                    *slot = [vecs.lo[i], vecs.hi[i]];
+                }
+                exec_ext_simd_mem(
+                    ext_mem,
+                    &mut regs,
+                    &mut sp_val,
+                    &mut fp_bank,
+                    &mut monitor.valid,
+                    mem,
+                )
+                .map_err(mem_fault)?;
+                next.set_raw_regs(regs);
+                next.set_raw_sp(sp_val);
+                for (i, slot) in fp_bank.iter().enumerate() {
+                    vecs.lo[i] = slot[0];
+                    vecs.hi[i] = slot[1];
+                }
+            }
             DbtOp::B { offset } => {
                 next.advance_pc(offset).map_err(pc_fault)?;
             }
@@ -5911,7 +7437,9 @@ pub struct DbtEngine {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 impl DbtEngine {
     pub fn new() -> Self {
-        Self { extended_isa: false }
+        Self {
+            extended_isa: false,
+        }
     }
     pub fn set_extended_isa(&mut self, enable: bool) {
         self.extended_isa = enable;
@@ -5956,7 +7484,8 @@ impl DbtEngine {
         budget: u64,
         vecs: &mut VecRegs,
     ) -> Result<DbtReport, MachineError> {
-        let r = run_dbt_ref_with_vec_mode(cpu, mem, return_sentinel, budget, vecs, self.extended_isa)?;
+        let r =
+            run_dbt_ref_with_vec_mode(cpu, mem, return_sentinel, budget, vecs, self.extended_isa)?;
         Ok(DbtReport {
             instructions: r.instructions,
             x0: r.x0,
@@ -6113,6 +7642,8 @@ mod win64 {
         fp_cvt_fn: unsafe extern "system" fn(u64, u32) -> u64,
         fp_aux_fn: unsafe extern "system" fn(u64, u64, u32) -> u64,
         fp_fma_fn: unsafe extern "system" fn(*mut DbtContext, u32, u32) -> u64,
+        ext_simd_fp_fn: unsafe extern "system" fn(*mut DbtContext, u32, u32),
+        ext_simd_mem_fn: unsafe extern "system" fn(*mut DbtContext, u32, u32) -> u32,
         cntvct: u64,
     }
 
@@ -6142,7 +7673,42 @@ mod win64 {
     const OFF_FP_CVT_FN: i32 = offset_of!(DbtContext, fp_cvt_fn) as i32;
     const OFF_FP_AUX_FN: i32 = offset_of!(DbtContext, fp_aux_fn) as i32;
     const OFF_FP_FMA_FN: i32 = offset_of!(DbtContext, fp_fma_fn) as i32;
+    const OFF_EXT_SIMD_FP_FN: i32 = offset_of!(DbtContext, ext_simd_fp_fn) as i32;
+    const OFF_EXT_SIMD_MEM_FN: i32 = offset_of!(DbtContext, ext_simd_mem_fn) as i32;
     const OFF_CNTVCT: i32 = offset_of!(DbtContext, cntvct) as i32;
+
+    unsafe extern "system" fn ext_simd_fp_helper(ctx: *mut DbtContext, raw_a: u32, raw_b: u32) {
+        // SAFETY: `ctx` is uniquely owned by `DbtEngine::run_inner` during block execution.
+        let ctx = unsafe { &mut *ctx };
+        let mut nzcv = unpack_nzcv(ctx.nzcv);
+        exec_ext_simd_fp(
+            ExtSimdFpOp::from_raw(raw_a, raw_b),
+            &mut ctx.fp_regs,
+            &mut nzcv,
+        );
+        ctx.nzcv = pack_nzcv(nzcv);
+    }
+
+    unsafe extern "system" fn ext_simd_mem_helper(
+        ctx: *mut DbtContext,
+        raw_a: u32,
+        raw_b: u32,
+    ) -> u32 {
+        // SAFETY: `ctx` and `ctx.mem_ctx` are uniquely owned by `DbtEngine::run_inner`.
+        let ctx = unsafe { &mut *ctx };
+        let mem = unsafe { &mut *ctx.mem_ctx };
+        let mut excl = ctx.excl_valid != 0;
+        let res = exec_ext_simd_mem(
+            ExtSimdMemOp::from_raw(raw_a, raw_b),
+            &mut ctx.regs,
+            &mut ctx.sp,
+            &mut ctx.fp_regs,
+            &mut excl,
+            mem,
+        );
+        ctx.excl_valid = u32::from(excl);
+        u32::from(res.is_err())
+    }
 
     unsafe extern "system" fn fp_aux_helper(a: u64, b: u64, flags: u32) -> u64 {
         let double = flags & 1 != 0;
@@ -11295,6 +12861,31 @@ mod win64 {
                     }) => {
                         em.emit_vec_shift_reg(q, elem, unsigned, rd, rn, rm);
                     }
+                    BlockOp::Op(DbtOp::ExtSimdFp(ext_op)) => {
+                        let (raw_a, raw_b) = ext_op.to_raw();
+                        em.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+                        em.push(&[0xba]); // mov edx, raw_a
+                        em.push(&raw_a.to_le_bytes());
+                        em.push(&[0x41, 0xb8]); // mov r8d, raw_b
+                        em.push(&raw_b.to_le_bytes());
+                        em.push(&[0x41, 0xff, 0x94, 0x24]); // call [r12 + OFF_EXT_SIMD_FP_FN]
+                        em.push(&Emitter::disp(OFF_EXT_SIMD_FP_FN));
+                    }
+                    BlockOp::Op(DbtOp::ExtSimdMem(ext_mem)) => {
+                        let (raw_a, raw_b) = ext_mem.to_raw();
+                        em.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+                        em.push(&[0xba]); // mov edx, raw_a
+                        em.push(&raw_a.to_le_bytes());
+                        em.push(&[0x41, 0xb8]); // mov r8d, raw_b
+                        em.push(&raw_b.to_le_bytes());
+                        em.push(&[0x41, 0xff, 0x94, 0x24]); // call [r12 + OFF_EXT_SIMD_MEM_FN]
+                        em.push(&Emitter::disp(OFF_EXT_SIMD_MEM_FN));
+                        em.push(&[0x85, 0xc0]); // test eax, eax
+                        let ok_lbl = em.emit_jcc_placeholder(0x4); // je ok_lbl
+                        em.emit_mem_fault_exit(opc_pc, refund);
+                        let ok_here = em.code.len();
+                        em.patch_rel32_local(ok_lbl, ok_here);
+                    }
                     BlockOp::Op(DbtOp::B { offset }) => {
                         if let Some(target) =
                             opc_pc.checked_add_signed(offset).filter(|p| p & 3 == 0)
@@ -11662,6 +13253,8 @@ mod win64 {
                         fp_cvt_fn: fp_cvt_helper,
                         fp_aux_fn: fp_aux_helper,
                         fp_fma_fn: fp_fma_helper,
+                        ext_simd_fp_fn: ext_simd_fp_helper,
+                        ext_simd_mem_fn: ext_simd_mem_helper,
                         cntvct: cpu.raw_cntvct(),
                     };
                     let before_fuel = remaining;
