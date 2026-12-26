@@ -10,6 +10,9 @@ use crate::{apk, arsc_label, axml_layout, classpath::DexSet, manifest, text_fram
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+mod annotations;
+mod generic;
+
 #[cfg(test)]
 #[rustfmt::skip]
 #[path = "../fixtures/owned_jni_long/linked_test.rs"]
@@ -270,10 +273,12 @@ struct DexImage<'a> {
     field_ids_size: usize,
     method_ids_off: usize,
     method_ids_size: usize,
+    method_matches: std::cell::RefCell<HashMap<u32, (String, String)>>,
     classes: HashMap<String, ClassMeta>,
 }
 
 struct ClassMeta {
+    annotations_off: usize,
     access_flags: u32,
     superclass: Option<String>,
     interfaces: Vec<String>,
@@ -340,6 +345,7 @@ impl<'a> DexImage<'a> {
             field_ids_off: u32_at(b, 84)? as usize,
             method_ids_size: u32_at(b, 88)? as usize,
             method_ids_off: u32_at(b, 92)? as usize,
+            method_matches: Default::default(),
             classes: HashMap::new(),
         };
         let class_size = u32_at(b, 96)? as usize;
@@ -375,6 +381,7 @@ impl<'a> DexImage<'a> {
             classes.insert(
                 name,
                 ClassMeta {
+                    annotations_off: u32_at(b, p + 20)? as usize,
                     access_flags,
                     superclass,
                     interfaces,
@@ -559,6 +566,20 @@ impl<'a> DexImage<'a> {
         Ok(None)
     }
 
+    fn method_matches(&self, mid: u32, name: &str, proto: &str) -> Result<bool, ProbeError> {
+        let mut cache = self.method_matches.borrow_mut();
+        if let Some((n, p)) = cache.get(&mid) {
+            return Ok(n == name && p == proto);
+        }
+        let sig = self.method_sig(mid as usize)?;
+        let matches = sig.name == name && sig.proto == proto;
+        // Cache only validated signatures, bounded independently of guest table sizes.
+        if cache.len() < 8192 && sig.name.len() + sig.proto.len() <= 256 {
+            cache.insert(mid, (sig.name, sig.proto));
+        }
+        Ok(matches)
+    }
+
     fn find_method(
         &self,
         class: &str,
@@ -588,8 +609,7 @@ impl<'a> DexImage<'a> {
                     .ok_or_else(|| ProbeError("method_idx overflow".into()))?;
                 let access = uleb128(self.b, &mut p)?;
                 let code_off = uleb128(self.b, &mut p)? as usize;
-                let sig = self.method_sig(mid as usize)?;
-                if sig.name == name && sig.proto == proto {
+                if self.method_matches(mid, name, proto)? {
                     let code = if code_off == 0 {
                         None
                     } else {
@@ -824,6 +844,7 @@ fn tag_from_class_desc(desc: &str) -> String {
 
 #[derive(Clone)]
 struct HeapObj {
+    is_annotation: bool,
     class: String,
     view: ViewKind,
     view_tag: Option<String>,
@@ -853,6 +874,7 @@ impl HeapObj {
         let cls = class.into();
         let view = view_kind_for_class(&cls);
         Self {
+            is_annotation: false,
             class: cls,
             view,
             view_tag: None,
@@ -1642,6 +1664,7 @@ struct Vm<'a> {
     ui_runnables: Vec<Value>,
     executors: HashMap<usize, bool>,
     in_park_pump: bool,
+    probe_idle_threads: bool,
     yield_coop_worker: bool,
     park_calls: usize,
     steps: u64,
@@ -1908,6 +1931,8 @@ impl<'a> Vm<'a> {
             ui_runnables: Vec::new(),
             executors,
             in_park_pump: false,
+            probe_idle_threads: std::env::var_os("A64_PROBE_IDLE_THREADS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
             yield_coop_worker: false,
             park_calls: 0,
             steps: 0,
@@ -2037,6 +2062,7 @@ impl<'a> Vm<'a> {
         }
         let is_custom = self.class_owner.contains_key(&cls_desc);
         self.heap.push(HeapObj {
+            is_annotation: false,
             class: cls_desc.clone(),
             view: view_kind_for_tag(&node.tag),
             view_tag: Some(node.tag.clone()),
@@ -3774,6 +3800,10 @@ impl<'a> Vm<'a> {
             return Ok(CallOutcome::Returned(None));
         }
         if name == "sleep" && matches!(proto, "(J)V" | "(JI)V") {
+            // ponytail: probing stops at sleep; resumption needs suspended DEX frames.
+            if self.probe_idle_threads && self.in_park_pump && (arg_wide(args, 0) as i64) > 0 {
+                self.yield_coop_worker = true;
+            }
             return Ok(CallOutcome::Returned(None));
         }
         if name == "yield" && proto == "()V" {
@@ -19593,6 +19623,88 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(mid)))));
             }
             (
+                "Ljava/lang/reflect/AccessibleObject;"
+                | "Ljava/lang/reflect/Method;"
+                | "Ljava/lang/reflect/Executable;"
+                | "Ljava/lang/reflect/AnnotatedElement;",
+                "getAnnotations" | "getDeclaredAnnotations",
+                "()[Ljava/lang/annotation/Annotation;",
+            )
+            | (
+                "Ljava/lang/reflect/Method;" | "Ljava/lang/reflect/Executable;",
+                "getParameterAnnotations",
+                "()[[Ljava/lang/annotation/Annotation;",
+            )
+            | (
+                "Ljava/lang/reflect/Method;" | "Ljava/lang/reflect/Executable;",
+                "getParameterTypes",
+                "()[Ljava/lang/Class;",
+            )
+            | ("Ljava/lang/reflect/Method;" | "Ljava/lang/reflect/Executable;", "getGenericParameterTypes", "()[Ljava/lang/reflect/Type;")
+            | ("Ljava/lang/reflect/Method;", "getGenericReturnType", "()Ljava/lang/reflect/Type;")
+            | ("Ljava/lang/reflect/Method;", "getDeclaringClass", "()Ljava/lang/Class;")
+            | ("Ljava/lang/reflect/Method;", "isDefault", "()Z")
+            | ("Ljava/lang/reflect/Method;", "getName", "()Ljava/lang/String;")
+            | ("Ljava/lang/reflect/Method;", "getReturnType", "()Ljava/lang/Class;")
+            | ("Ljava/lang/reflect/Method;", "getModifiers", "()I") => {
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get(*id)
+                    && obj.class == "Ljava/lang/reflect/Method;"
+                {
+                    let field = |key: &str| obj.fields.get(&(obj.class.clone(), key.into()));
+                    if let (
+                        Some(Value::Str(cls)),
+                        Some(Value::Str(name)),
+                        Some(Value::Str(proto)),
+                    ) = (field("cls"), field("name"), field("proto"))
+                    {
+                        let value = match sig.name.as_str() {
+                            "getAnnotations"
+                            | "getDeclaredAnnotations"
+                            | "getParameterAnnotations"
+                            | "getGenericParameterTypes"
+                            | "getGenericReturnType"
+                            | "getParameterTypes" => {
+                                let method = MethodSig {
+                                    class: cls.clone(),
+                                    name: name.clone(),
+                                    proto: proto.clone(),
+                                };
+                                self.reflect_method_metadata(&method, &sig.name)?
+                            }
+                            "getDeclaringClass" => Value::Class(cls.clone()),
+                            "getName" => Value::Str(name.clone()),
+                            "getReturnType" => Value::Class(
+                                proto
+                                    .split_once(')')
+                                    .ok_or_else(|| ProbeError("invalid method descriptor".into()))?
+                                    .1
+                                    .to_owned(),
+                            ),
+                            _ => {
+                                let Some(&owner) = self.class_owner.get(cls) else {
+                                    return Ok(None);
+                                };
+                                let img = &self.images[owner];
+                                let Some((flags, _)) = img.find_method(cls, name, proto)? else {
+                                    return Ok(None);
+                                };
+                                if sig.name == "isDefault" {
+                                    // Public, non-abstract, non-static interface method.
+                                    Value::Int(i32::from(
+                                        img.classes[cls].access_flags & 0x200 != 0
+                                            && flags & 0x409 == 1,
+                                    ))
+                                } else {
+                                    Value::Int((flags & 0xffff) as i32)
+                                }
+                            }
+                        };
+                        return Ok(Some(CallOutcome::Returned(Some(value))));
+                    }
+                }
+            }
+            (
                 "Ljava/lang/Class;",
                 "getConstructor" | "getDeclaredConstructor",
                 "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
@@ -23913,73 +24025,26 @@ impl<'a> Vm<'a> {
                 }
                 // Cooperatively pump the most recently started worker thread / queued runnable.
                 if let Some(tid) = self.pending_threads.pop() {
-                    let tcls = self
-                        .heap
-                        .get(tid)
-                        .map_or_else(|| "Ljava/lang/Thread;".to_owned(), |o| o.class.clone());
-                    let saved_fuel = self.fuel;
-                    self.fuel = saved_fuel.min(self.steps.saturating_add(40_000));
-                    self.in_park_pump = true;
-                    self.yield_coop_worker = false;
-                    let run_res = if self.resolve_virtual(&tcls, "run", "()V")?.is_some() {
-                        let rsig = MethodSig {
-                            class: tcls,
-                            name: "run".into(),
-                            proto: "()V".into(),
-                        };
-                        self.invoke(
+                    if matches!(
+                        self.run_guest_thread(
+                            tid,
                             caller_class,
                             caller_method,
                             caller_pc,
-                            0x6e,
-                            &rsig,
-                            &[Value::Obj(tid)],
-                            depth + 1,
-                        )
-                    } else if let Some(target) = self
-                        .heap
-                        .get(tid)
-                        .and_then(|o| {
-                            o.fields
-                                .get(&("Ljava/lang/Thread;".into(), "target".into()))
-                        })
-                        .cloned()
-                        .filter(|v| !v.is_null_ref())
-                    {
-                        let rsig = MethodSig {
-                            class: "Ljava/lang/Runnable;".into(),
-                            name: "run".into(),
-                            proto: "()V".into(),
-                        };
-                        self.invoke(
-                            caller_class,
-                            caller_method,
-                            caller_pc,
-                            0x72,
-                            &rsig,
-                            &[target],
-                            depth + 1,
-                        )
-                    } else {
-                        Ok(CallOutcome::Returned(None))
-                    };
-                    self.in_park_pump = false;
-                    self.yield_coop_worker = false;
-                    self.fuel = saved_fuel;
-                    match run_res? {
-                        CallOutcome::Stopped => {
-                            if self.steps < self.fuel
-                                && self
-                                    .stop
-                                    .as_ref()
-                                    .is_some_and(|s| s.reason.contains("instruction budget"))
-                            {
-                                self.stop = None;
-                            } else {
-                                return Ok(Some(CallOutcome::Stopped));
-                            }
+                            depth + 1
+                        )?,
+                        CallOutcome::Stopped
+                    ) {
+                        if self.steps < self.fuel
+                            && self
+                                .stop
+                                .as_ref()
+                                .is_some_and(|s| s.reason.contains("instruction budget"))
+                        {
+                            self.stop = None;
+                        } else {
+                            return Ok(Some(CallOutcome::Stopped));
                         }
-                        CallOutcome::Returned(_) | CallOutcome::Thrown(_) => {}
                     }
                 }
                 while let Some(r) = self.pending_runnables.pop() {
@@ -30183,6 +30248,26 @@ impl<'a> Vm<'a> {
             self.stop_at(caller_class, caller_method, caller_pc, "call depth limit");
             return Ok(CallOutcome::Stopped);
         }
+        if matches!(op, 0x6e | 0x72 | 0x74 | 0x78)
+            && sig.proto.starts_with("()")
+            && let Some(Value::Obj(id)) = args.first()
+            && let Some(obj) = self.heap.get(*id)
+            && (obj.is_annotation || matches!(obj.class.as_str(), "Ljava/lang/reflect/ParameterizedType;" | "Ljava/lang/reflect/WildcardType;" | "Ljava/lang/reflect/GenericArrayType;"))
+        {
+            if obj.is_annotation && sig.name == "annotationType" && sig.proto == "()Ljava/lang/Class;" {
+                return Ok(CallOutcome::Returned(Some(Value::Class(obj.class.clone()))));
+            }
+            if sig.class == obj.class
+                && let Some(value) = obj.fields.get(&(sig.class.clone(), sig.name.clone()))
+            {
+                if let Value::Arr(src) = *value {
+                    let a = self.alloc_array(&self.arrays[src].desc.clone(), self.arrays[src].items.len())?;
+                    self.arrays[a].items = self.arrays[src].items.clone();
+                    return Ok(CallOutcome::Returned(Some(Value::Arr(a))));
+                }
+                return Ok(CallOutcome::Returned(Some(value.clone())));
+            }
+        }
         if sig.class == DECIMAL_SYMBOLS_CLASS {
             return self.call_decimal_format_symbols(
                 caller_class,
@@ -33112,6 +33197,51 @@ impl<'a> Vm<'a> {
         self.fuel = self.steps.saturating_add(grant);
     }
 
+    fn run_guest_thread(
+        &mut self,
+        tid: usize,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        depth: usize,
+    ) -> Result<CallOutcome, ProbeError> {
+        let Some(thread) = self.heap.get(tid) else {
+            return err("invalid guest thread");
+        };
+        let class = thread.class.clone();
+        let (class, receiver, opcode) = if self.resolve_virtual(&class, "run", "()V")?.is_some() {
+            (class, Value::Obj(tid), 0x6e)
+        } else if let Some(target) = thread
+            .fields
+            .get(&("Ljava/lang/Thread;".into(), "target".into()))
+            .filter(|v| !v.is_null_ref())
+        {
+            ("Ljava/lang/Runnable;".into(), target.clone(), 0x72)
+        } else {
+            return Ok(CallOutcome::Returned(None));
+        };
+        let sig = MethodSig {
+            class,
+            name: "run".into(),
+            proto: "()V".into(),
+        };
+        let saved = (self.fuel, self.in_park_pump, self.yield_coop_worker);
+        self.fuel = self.fuel.min(self.steps.saturating_add(40_000));
+        self.in_park_pump = true;
+        self.yield_coop_worker = false;
+        let result = self.invoke(
+            caller_class,
+            caller_method,
+            caller_pc,
+            opcode,
+            &sig,
+            &[receiver],
+            depth,
+        );
+        (self.fuel, self.in_park_pump, self.yield_coop_worker) = saved;
+        result
+    }
+
     fn pump_ui_runnables(&mut self) -> Result<(), ProbeError> {
         let rsig = MethodSig {
             class: "Ljava/lang/Runnable;".into(),
@@ -33119,7 +33249,41 @@ impl<'a> Vm<'a> {
             proto: "()V".into(),
         };
         for _ in 0..32 {
-            if self.stop.is_some() || self.ui_runnables.is_empty() {
+            if self.stop.is_some() {
+                break;
+            }
+            // ponytail: cooperative executor turns share the 32-callback UI budget; no host threads.
+            if self.ui_runnables.is_empty() && !self.in_park_pump {
+                let Some(r) = self.pending_runnables.pop() else {
+                    if !self.probe_idle_threads {
+                        break;
+                    }
+                    let Some(tid) = self.pending_threads.pop() else {
+                        break;
+                    };
+                    match self.run_guest_thread(tid, "<worker>", "pump", 0, 0)? {
+                        CallOutcome::Stopped => break,
+                        CallOutcome::Thrown(_) => {
+                            self.record_call("worker Thread.run threw".into())
+                        }
+                        CallOutcome::Returned(_) => {}
+                    }
+                    continue;
+                };
+                let saved_yield = self.yield_coop_worker;
+                self.in_park_pump = true;
+                self.yield_coop_worker = false;
+                let result = self.invoke("<worker>", "pump", 0, 0x72, &rsig, &[r], 0);
+                self.in_park_pump = false;
+                self.yield_coop_worker = saved_yield;
+                match result? {
+                    CallOutcome::Stopped => break,
+                    CallOutcome::Thrown(_) => self.record_call("worker Runnable.run threw".into()),
+                    CallOutcome::Returned(_) => {}
+                }
+                continue;
+            }
+            if self.ui_runnables.is_empty() {
                 break;
             }
             let r = self.ui_runnables.remove(0);
@@ -37928,6 +38092,50 @@ mod tests {
         table_body.extend_from_slice(&global_pool);
         table_body.extend_from_slice(&pkg);
         axml_chunk(0x0002, &1u32.to_le_bytes(), &table_body)
+    }
+
+    #[test]
+    fn idle_ui_pumps_bounded_executor_callbacks() {
+        let mut b = DexBuilder::new();
+        let mid = b.method_id("LTask;", "run", "V", &[]);
+        let dex = b.build(&[DexClassSpec {
+            desc: "LTask;",
+            super_desc: "Ljava/lang/Object;",
+            direct_methods: vec![],
+            virtual_methods: vec![DexMethodSpec {
+                mid,
+                registers: 1,
+                ins: 1,
+                insns: &[0x000e],
+            }],
+        }]);
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let task = Value::Obj(vm.alloc("LTask;").unwrap());
+        vm.pending_runnables = vec![task.clone(); 32];
+        vm.ui_runnables.push(task);
+        vm.pump_ui_runnables().unwrap();
+        assert!(vm.stop.is_none() && vm.ui_runnables.is_empty());
+        assert_eq!(vm.pending_runnables.len(), 1);
+        assert_eq!(vm.steps, 32);
+        vm.pump_ui_runnables().unwrap();
+        assert_eq!(vm.steps, 33);
+        assert!(!vm.in_park_pump && vm.pending_runnables.is_empty());
+        let tid = vm.alloc("Ljava/lang/Thread;").unwrap();
+        let target = vm.alloc("LTask;").unwrap();
+        vm.heap[tid].fields.insert(
+            ("Ljava/lang/Thread;".into(), "target".into()),
+            Value::Obj(target),
+        );
+        vm.pending_threads.push(tid);
+        vm.probe_idle_threads = false;
+        vm.pump_ui_runnables().unwrap();
+        assert_eq!(vm.pending_threads, [tid]);
+        vm.probe_idle_threads = true;
+        vm.pump_ui_runnables().unwrap();
+        assert_eq!(vm.steps, 34);
+        assert!(vm.pending_threads.is_empty() && !vm.in_park_pump && vm.stop.is_none());
+        assert_eq!(vm.fuel, 4096);
     }
 
     fn run_dex_method(registers: u16, insns: &[u16]) -> (CallOutcome, Option<ProbeStop>) {

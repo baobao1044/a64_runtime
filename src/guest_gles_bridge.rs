@@ -3618,7 +3618,6 @@ impl GuestGlesContext {
             crate::guest_mem::Perms::READ,
             &qbytes,
         )?;
-        tmp.map(0x3_0000, rgba.len(), crate::guest_mem::Perms::READ, rgba)?;
 
         // Own just the software quad's slots for this draw. In particular, its
         // pointers must not inherit an instancing divisor from the caller.
@@ -3664,7 +3663,11 @@ impl GuestGlesContext {
                 }
             };
             let vbo = self.upload_buffer(&tmp, 0x2_0000, qbytes.len(), 16);
-            let tex = self.upload_texture_rgba8(&tmp, 0x3_0000, width, height);
+            // The host canvas already has the exact byte length; skip guest-memory staging.
+            let tex = self.upload_rgba8_with(width, height, |dst| {
+                dst.copy_from_slice(rgba);
+                Ok(())
+            });
             let vbo_id = vbo.as_ref().ok().copied();
             let tex_id = tex.as_ref().ok().copied();
             let inner = (|| -> Result<(), GlesError> {
@@ -6556,6 +6559,15 @@ impl GuestGlesContext {
         width: u32,
         height: u32,
     ) -> Result<u32, GlesError> {
+        self.upload_rgba8_with(width, height, |dst| mem.read(addr, dst))
+    }
+
+    fn upload_rgba8_with(
+        &mut self,
+        width: u32,
+        height: u32,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), MemError>,
+    ) -> Result<u32, GlesError> {
         if self.textures.len() >= MAX_TEXTURES {
             return Err(GlesError::ResourceLimit("texture limit exceeded"));
         }
@@ -6564,7 +6576,7 @@ impl GuestGlesContext {
         }
         let byte_len = (width as usize) * (height as usize) * 4;
         let mut rgba8 = vec![0u8; byte_len];
-        mem.read(addr, &mut rgba8)?;
+        fill(&mut rgba8)?;
         let id = self.alloc_id()?;
         let params = TextureParams::default();
         if let Some(angle) = self.angle.as_mut() {
@@ -14639,6 +14651,25 @@ mod tests {
             assert_eq!(&pixels[4 * (14 * SIDE as usize + 14)..][..4], &green);
             assert_eq!(pixels, triangle(green));
         }
+    }
+
+    #[test]
+    fn rgba8_frame_rejects_bad_lengths_and_respects_texture_limit() {
+        let mut gl = GuestGlesContext::new();
+        gl.create_surface(1, 1).unwrap();
+        assert!(matches!(
+            gl.render_rgba8_frame(&[0; 3], 1, 1),
+            Err(GlesError::InvalidDimensions { .. })
+        ));
+        let mut mem = GuestMemory::new();
+        mem.map(0x1_0000, 4, Perms::READ, &[0; 4]).unwrap();
+        for _ in 0..MAX_TEXTURES {
+            gl.upload_texture_rgba8(&mem, 0x1_0000, 1, 1).unwrap();
+        }
+        assert!(matches!(
+            gl.render_rgba8_frame(&[0; 4], 1, 1),
+            Err(GlesError::ResourceLimit("texture limit exceeded"))
+        ));
     }
 
     #[test]

@@ -50,6 +50,12 @@ All third-party APKs were tested locally inside `a64_runtime`'s sandbox and are 
 
 ---
 
+### Silicate startup diagnostics (Windows x64)
+
+`apk-run-ui` still shows **Loading**, not a playable session. Three local release headless runs (512×384, ANGLE D3D11, 1,000,000 fuel) took 2.197 / 2.160 / 2.158 seconds versus 4.542 / 4.570 / 4.599 seconds for the prior local binary. This measures process startup through exit, not gameplay FPS. No third-party runtime code was imported for these changes.
+
+For a bounded diagnostic only, set `A64_PROBE_IDLE_THREADS=1` in the child process. It runs queued guest threads when UI and executor queues empty; sleeping workers yield without resumption. On Silicate 2.750.2046 this reaches `AccessibleObject.getAnnotations()` at 449,205 steps. No host access or network permission is granted.
+
 ## Architecture
 
 ```mermaid

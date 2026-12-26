@@ -41,8 +41,8 @@ fn u16le(b: &[u8], p: usize) -> R<u16> {
 fn u32le(b: &[u8], p: usize) -> R<u32> {
     Ok(u32::from_le_bytes(take(b, p, 4)?.try_into().unwrap()))
 }
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0; 256];
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut v = i as u32;
@@ -51,15 +51,41 @@ const fn crc_table() -> [u32; 256] {
             v = (v >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(v & 1));
             j += 1;
         }
-        t[i] = v;
+        t[0][i] = v;
         i += 1;
+    }
+    // Each successive slice accounts for one more trailing zero byte.
+    let mut slice = 1;
+    while slice < 8 {
+        i = 0;
+        while i < 256 {
+            let v = t[slice - 1][i];
+            t[slice][i] = (v >> 8) ^ t[0][v as u8 as usize];
+            i += 1;
+        }
+        slice += 1;
     }
     t
 }
 fn crc32(b: &[u8]) -> u32 {
-    const T: [u32; 256] = crc_table();
-    !b.iter()
-        .fold(!0u32, |v, &x| (v >> 8) ^ T[((v ^ x as u32) & 255) as usize])
+    static T: [[u32; 256]; 8] = crc_tables();
+    let (blocks, tail) = b.as_chunks::<8>();
+    let mut crc = !0u32;
+    for &[a, b, c, d, e, f, g, h] in blocks {
+        let [a, b, c, d] = (crc ^ u32::from_le_bytes([a, b, c, d])).to_le_bytes();
+        crc = T[7][a as usize]
+            ^ T[6][b as usize]
+            ^ T[5][c as usize]
+            ^ T[4][d as usize]
+            ^ T[3][e as usize]
+            ^ T[2][f as usize]
+            ^ T[1][g as usize]
+            ^ T[0][h as usize];
+    }
+    for &x in tail {
+        crc = (crc >> 8) ^ T[0][(crc as u8 ^ x) as usize];
+    }
+    !crc
 }
 fn extras(mut b: &[u8]) -> R<()> {
     while !b.is_empty() {
@@ -1524,6 +1550,16 @@ mod tests {
     #[test]
     fn crc_reference_and_integrity() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let bytes: Vec<u8> = (0..=255).collect();
+        let mut reference = !0u32;
+        assert_eq!(crc32(&[]), 0);
+        for (i, &byte) in bytes.iter().enumerate() {
+            reference ^= byte as u32;
+            for _ in 0..8 {
+                reference = (reference >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(reference & 1));
+            }
+            assert_eq!(crc32(&bytes[..=i]), !reference, "byte {i}");
+        }
         for member in 0..=1 {
             let mut f = basic();
             let nl = u16le(&f.b, f.local[member] + 26).unwrap() as usize;

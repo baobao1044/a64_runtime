@@ -375,8 +375,8 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         ui.render_frame(0.0, &mut canvas);
     }
     let _ = gl.egl_swap_interval(1);
-    gl.render_rgba8_frame(&canvas, w, h)?;
     if let Some(out) = &bmp_out {
+        gl.render_rgba8_frame(&canvas, w, h)?;
         gl.write_framebuffer_bmp(out, w, h)?;
         println!("bmp_written={}", out.display());
     }
@@ -390,6 +390,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let mut frame_idx: u64 = 1;
     let mut exit_requested = false;
     loop {
+        let frame_start = std::time::Instant::now();
         let _ = gl.pump_window_events(&mut queue)?;
         if let Some((nw, nh)) = gl.handle_window_resize()? {
             w = nw;
@@ -409,7 +410,11 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         ui.render_frame(phase, &mut canvas);
         gl.present_rgba8_frame(&canvas, w, h)?;
         frame_idx = frame_idx.wrapping_add(1);
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        // Presentation may already have waited for vsync.
+        if let Some(rest) = std::time::Duration::from_millis(16).checked_sub(frame_start.elapsed())
+        {
+            std::thread::sleep(rest);
+        }
     }
     if let Some(out) = &bmp_out {
         ui.render_frame(0.0, &mut canvas);
