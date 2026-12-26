@@ -5973,9 +5973,11 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             .scene()
             .boxes
             .iter()
-            .find(|b| b.label == "url_bar")
+            .find(|b| b.label == "Search or type URL")
             .cloned()
-            .unwrap_or_else(|| panic!("missing url_bar in Chromium boxes: {labels:?}"));
+            .unwrap_or_else(|| {
+                panic!("missing 'Search or type URL' omnibox hint in Chromium boxes: {labels:?}")
+            });
         let comp_box = ui
             .scene()
             .boxes
@@ -5990,7 +5992,7 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             "expected top omnibox above main compositor viewport: url={url_box:?} comp={comp_box:?}"
         );
 
-        // Live click url_bar + type "example.org" + Enter + Backspace into Chromium's live UrlBarApi26!
+        // Live click url_bar + verify 2px focus ring & caret + type "example.org" + Enter + Backspace!
         let _ = ui
             .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Touch {
                 action: a64_runtime::guest_gles_bridge::TouchAction::Down,
@@ -6005,6 +6007,22 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             "clicking Chromium url_bar stopped Vm: {:?}",
             ui.report().stop
         );
+        {
+            let mut focused_fb = Vec::new();
+            ui.render_frame(0.0, &mut focused_fb);
+            let px = |x: i32, y: i32| -> [u8; 4] {
+                let off = ((y as usize) * 512 + (x as usize)) * 4;
+                focused_fb[off..off + 4].try_into().unwrap()
+            };
+            assert_eq!(px(url_box.x, url_box.y), [96, 238, 255, 255]);
+            assert_eq!(px(url_box.x + 1, url_box.y + 1), [96, 238, 255, 255]);
+            let mid_y = url_box.y + url_box.h / 2;
+            assert!(
+                (url_box.x + 3..url_box.x + url_box.w - 3)
+                    .any(|cx| px(cx, mid_y) == [120, 246, 255, 255]),
+                "focused Chromium UrlBarApi26 must render visible caret bar"
+            );
+        }
         let steps_before_typing = ui.report().executed_steps;
         for ch in "example.org".chars() {
             let step = ui
@@ -6037,7 +6055,7 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
                 .map(|b| &b.label)
                 .collect::<Vec<_>>()
         );
-        // Submit (VK_RETURN = 0x0D) and rapid Backspace (0x08) past empty must keep Vm healthy!
+        // Submit (VK_RETURN = 0x0D) and rapid Backspace (0x08) past empty must restore hint & keep Vm healthy!
         let enter_out = ui
             .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Key {
                 action: a64_runtime::guest_gles_bridge::KeyAction::Down,
@@ -6061,8 +6079,11 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
         }
         assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
         assert!(
-            ui.scene().boxes.iter().any(|b| b.label == "url_bar"),
-            "url_bar disappeared or failed to clear after 15x VK_BACK: {:?}",
+            ui.scene()
+                .boxes
+                .iter()
+                .any(|b| b.label == "Search or type URL"),
+            "url_bar failed to restore 'Search or type URL' hint after 15x VK_BACK: {:?}",
             ui.scene()
                 .boxes
                 .iter()
@@ -6070,4 +6091,159 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[test]
+fn wave21_apk_run_ui_non_headless_child_process_e2e() {
+    use a64_runtime::apk_exec_probe::ApkUiController;
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    let _angle_guard = lock_angle_test();
+    if probe_angle().is_err() {
+        return;
+    }
+
+    // Use a real interactive APK fixture (portable-button-taps-v2.apk) + build an interactive
+    // EditText+Button coordinates reference via ApkUiController so we post exact cross-process
+    // Win32 click, WM_CHAR typing, WM_SIZE resize, and VK_ESCAPE messages to the child HWND!
+    let fixture_path = Path::new("fixtures/portable_button/portable-button-taps-v2.apk");
+    let fixture_bytes = std::fs::read(fixture_path).expect("read portable-button-taps-v2.apk");
+    let ref_ui = ApkUiController::boot(fixture_bytes, 8192, 512, 384).unwrap();
+    let btn_box = ref_ui
+        .scene()
+        .boxes
+        .iter()
+        .skip(1)
+        .find(|b| b.bg_rgba == [34, 132, 74, 255])
+        .cloned()
+        .expect("Button box in 512x384 scene");
+
+    let bmp_path =
+        std::env::temp_dir().join(format!("a64_wave21_live_ui_{}.bmp", std::process::id()));
+    let _ = std::fs::remove_file(&bmp_path);
+
+    let bin = env!("CARGO_BIN_EXE_a64_runtime");
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "apk-run-ui",
+            fixture_path.to_str().unwrap(),
+            bmp_path.to_str().unwrap(),
+            "8192",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn non-headless a64_runtime apk-run-ui");
+    let child_pid = child.id();
+
+    let wnd_class: Vec<u16> = OsStr::new(&format!("A64GlesHiddenWnd_{child_pid}_1"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // 1. Wait up to 10s for the child process to create its visible Win32 HWND & write initial 512x384 BMP.
+    let start = Instant::now();
+    let mut hwnd: *mut c_void = std::ptr::null_mut();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Ok(Some(status)) = child.try_wait() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "non-headless apk-run-ui exited prematurely ({status:?}):\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let found = unsafe { FindWindowW(wnd_class.as_ptr(), std::ptr::null()) };
+        if !found.is_null() && unsafe { IsWindowVisible(found) != 0 } && bmp_path.is_file() {
+            if let Ok(initial_bmp) = std::fs::read(&bmp_path)
+                && initial_bmp.len() == 54 + 512 * 3 * 384
+            {
+                hwnd = found;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if hwnd.is_null() {
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(&bmp_path);
+        panic!(
+            "timed out waiting for visible child HWND A64GlesHiddenWnd_{child_pid}_1:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let initial_bmp = std::fs::read(&bmp_path).expect("read initial 512x384 BMP");
+    assert_eq!(&initial_bmp[0..2], b"BM");
+    let init_w = i32::from_le_bytes(initial_bmp[18..22].try_into().unwrap());
+    let init_h = i32::from_le_bytes(initial_bmp[22..26].try_into().unwrap());
+    assert_eq!((init_w, init_h.abs()), (512, 384));
+
+    // 2. Post cross-process Win32 click on the Button, WM_CHAR typing, and WM_SIZE (420x300)!
+    let cx = (btn_box.x + btn_box.w / 2) as u16 as usize;
+    let cy = (btn_box.y + btn_box.h / 2) as u16 as usize;
+    let click_lp = ((cy << 16) | cx) as isize;
+    assert_ne!(unsafe { PostMessageW(hwnd, 0x0201, 1, click_lp) }, 0); // WM_LBUTTONDOWN
+    assert_ne!(unsafe { PostMessageW(hwnd, 0x0202, 0, click_lp) }, 0); // WM_LBUTTONUP
+    for ch in ['a', '6', '4'] {
+        assert_ne!(unsafe { PostMessageW(hwnd, 0x0102, ch as usize, 0) }, 0); // WM_CHAR
+    }
+    let resize_lp = ((300usize << 16) | 420usize) as isize;
+    assert_ne!(unsafe { PostMessageW(hwnd, 0x0005, 0, resize_lp) }, 0); // WM_SIZE 420x300
+
+    // Allow child event loop a few 16ms ticks to pump click + resize + swap buffers, then send VK_ESCAPE.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_ne!(unsafe { PostMessageW(hwnd, 0x0100, 0x1B, 0) }, 0); // WM_KEYDOWN VK_ESCAPE
+
+    // 3. Verify clean shutdown with exit_code == 0 within 10s!
+    let exit_deadline = Instant::now();
+    let mut exited = false;
+    while exit_deadline.elapsed() < Duration::from_secs(10) {
+        if let Ok(Some(_)) = child.try_wait() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().expect("collect child output");
+    let final_bmp = std::fs::read(&bmp_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&bmp_path);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        exited && out.status.code() == Some(0),
+        "non-headless apk-run-ui did not exit cleanly with code 0 (exited={exited}, status={:?}):\nstdout={stdout}\nstderr={stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("package=com.example.portablebutton"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("headless=true"),
+        "must run non-headless path: {stdout}"
+    );
+
+    // 4. Verify final on-exit BMP reflects the live 420x300 WM_SIZE resize & ANGLE D3D11 readback!
+    assert_eq!(&final_bmp[0..2], b"BM");
+    let fin_w = i32::from_le_bytes(final_bmp[18..22].try_into().unwrap());
+    let fin_h = i32::from_le_bytes(final_bmp[22..26].try_into().unwrap()).abs();
+    let row_stride = (420 * 3 + 3) & !3;
+    assert_eq!((fin_w, fin_h), (420, 300));
+    assert_eq!(final_bmp.len(), 54 + (row_stride * 300) as usize);
 }

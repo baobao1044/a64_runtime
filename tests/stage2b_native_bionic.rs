@@ -9,10 +9,16 @@ use a64_runtime::{
         EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTSUP, EPERM, EPIPE, EPOLL_CLOEXEC, EPOLL_CTL_ADD,
         EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLHUP, EPOLLIN, EPOLLOUT, EPROTONOSUPPORT, ERANGE,
         ERRNO_ADDR, ESPIPE, ESRCH, ETIMEDOUT, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-        FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE, JNI_ENV_ADDR, JNI_SLOT_CALL_INT_METHOD,
-        JNI_SLOT_CALL_STATIC_INT_METHOD, JNI_SLOT_EXCEPTION_CHECK, JNI_SLOT_EXCEPTION_CLEAR,
-        JNI_SLOT_FIND_CLASS, JNI_SLOT_GET_METHOD_ID, JNI_SLOT_GET_STATIC_METHOD_ID,
-        JNI_SLOT_REGISTER_NATIVES, JNI_SLOT_THROW_NEW, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE,
+        FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE, JAVA_VM_ADDR,
+        JAVA_VM_SLOT_ATTACH_CURRENT_THREAD, JAVA_VM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON,
+        JAVA_VM_SLOT_DESTROY_JAVA_VM, JAVA_VM_SLOT_DETACH_CURRENT_THREAD, JAVA_VM_SLOT_GET_ENV,
+        JAVA_VM_TABLE_ADDR, JNI_EDETACHED, JNI_ENV_ADDR, JNI_ERR, JNI_EVERSION, JNI_OK,
+        JNI_SLOT_CALL_INT_METHOD, JNI_SLOT_CALL_STATIC_INT_METHOD, JNI_SLOT_DELETE_GLOBAL_REF,
+        JNI_SLOT_EXCEPTION_CHECK, JNI_SLOT_EXCEPTION_CLEAR, JNI_SLOT_FIND_CLASS,
+        JNI_SLOT_GET_JAVA_VM, JNI_SLOT_GET_METHOD_ID, JNI_SLOT_GET_OBJECT_CLASS,
+        JNI_SLOT_GET_OBJECT_REF_TYPE, JNI_SLOT_GET_STATIC_METHOD_ID, JNI_SLOT_NEW_GLOBAL_REF,
+        JNI_SLOT_REGISTER_NATIVES, JNI_SLOT_THROW_NEW, JNI_VERSION_1_4, JNI_VERSION_1_6,
+        MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE,
         MFD_ALLOW_SEALING, MFD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR,
         O_WRONLY, PR_GET_NAME, PR_SET_NAME, PROT_EXEC, PROT_READ, PROT_WRITE,
         PTHREAD_BARRIER_SERIAL_THREAD, RUSAGE_SELF, S_IFIFO, S_IFREG, S_IFSOCK, SEEK_CUR, SEEK_END,
@@ -6247,5 +6253,449 @@ fn fdroid_chromium_libchrome_so_audit_probe() {
             .call(entry_va, &[], 200_000)
             .unwrap_or_else(|e| panic!("libchrome.so DT_INIT_ARRAY[{idx}] ({entry_va:#x}) failed: {e}"));
         assert!(out.instructions > 0);
+    }
+
+    // Execute libchrome.so JNI_OnLoad(JavaVM*, void*) inside DbtEngine with guest JAVA_VM_ADDR!
+    bridge.set_auto_resolve_jni_metadata(true);
+    bridge.set_libm_aapcs64(true);
+    let (onload_ver, onload_out) = bridge
+        .call_jni_onload(200_000)
+        .expect("libchrome.so JNI_OnLoad execution failed")
+        .expect("libchrome.so JNI_OnLoad export");
+    println!(
+        "libchrome.so JNI_OnLoad OK: version={onload_ver:#x} insns={} traps={}",
+        onload_out.instructions, onload_out.trap_calls
+    );
+    assert_eq!(onload_ver, JNI_VERSION_1_4);
+    assert!(onload_out.instructions >= 12);
+}
+
+#[test]
+fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
+    let dso = build_chain_dso("libjvmtest.so", &[], "JNI_OnLoad", JNI_VERSION_1_6 as u64, None);
+    let mut bridge = BionicJniBridge::link(&[("libjvmtest.so", &dso)]).unwrap();
+
+    // 1. Verify JAVA_VM_ADDR -> JAVA_VM_TABLE_ADDR layout and GetJavaVM round-trip.
+    let jvm_tbl = bridge.memory().read_u64(JAVA_VM_ADDR).unwrap();
+    assert_eq!(jvm_tbl, JAVA_VM_TABLE_ADDR);
+    for reserved in 0..3u64 {
+        assert_eq!(bridge.memory().read_u64(jvm_tbl + reserved * 8).unwrap(), 0);
+    }
+    let fn_destroy = bridge
+        .memory()
+        .read_u64(jvm_tbl + (JAVA_VM_SLOT_DESTROY_JAVA_VM as u64) * 8)
+        .unwrap();
+    let fn_attach = bridge
+        .memory()
+        .read_u64(jvm_tbl + (JAVA_VM_SLOT_ATTACH_CURRENT_THREAD as u64) * 8)
+        .unwrap();
+    let fn_detach = bridge
+        .memory()
+        .read_u64(jvm_tbl + (JAVA_VM_SLOT_DETACH_CURRENT_THREAD as u64) * 8)
+        .unwrap();
+    let fn_getenv = bridge
+        .memory()
+        .read_u64(jvm_tbl + (JAVA_VM_SLOT_GET_ENV as u64) * 8)
+        .unwrap();
+    let fn_attach_daemon = bridge
+        .memory()
+        .read_u64(jvm_tbl + (JAVA_VM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON as u64) * 8)
+        .unwrap();
+
+    let jni_tbl = bridge.memory().read_u64(JNI_ENV_ADDR).unwrap();
+    let fn_get_javavm = bridge
+        .memory()
+        .read_u64(jni_tbl + (JNI_SLOT_GET_JAVA_VM as u64) * 8)
+        .unwrap();
+    let fn_new_gref = bridge
+        .memory()
+        .read_u64(jni_tbl + (JNI_SLOT_NEW_GLOBAL_REF as u64) * 8)
+        .unwrap();
+    let fn_del_gref = bridge
+        .memory()
+        .read_u64(jni_tbl + (JNI_SLOT_DELETE_GLOBAL_REF as u64) * 8)
+        .unwrap();
+    let fn_ref_type = bridge
+        .memory()
+        .read_u64(jni_tbl + (JNI_SLOT_GET_OBJECT_REF_TYPE as u64) * 8)
+        .unwrap();
+    let fn_get_obj_cls = bridge
+        .memory()
+        .read_u64(jni_tbl + (JNI_SLOT_GET_OBJECT_CLASS as u64) * 8)
+        .unwrap();
+
+    let scratch = 0x5000_0000u64;
+    bridge
+        .memory_mut()
+        .map(scratch, 4096, Perms::READ_WRITE, &[])
+        .unwrap();
+    let p_env = scratch;
+    let p_vm = scratch + 8;
+    let attach_args = scratch + 16;
+    let tname_ptr = scratch + 64;
+    bridge
+        .memory_mut()
+        .write(tname_ptr, b"NativeRenderWorker\0")
+        .unwrap();
+    bridge
+        .memory_mut()
+        .write_u32(attach_args, JNI_VERSION_1_6)
+        .unwrap();
+    bridge
+        .memory_mut()
+        .write_u64(attach_args + 8, tname_ptr)
+        .unwrap();
+    bridge.memory_mut().write_u64(attach_args + 16, 0).unwrap();
+
+    // GetJavaVM writes JAVA_VM_ADDR.
+    assert_eq!(
+        bridge.call(fn_get_javavm, &[JNI_ENV_ADDR, p_vm], 64).unwrap().x0 as i32,
+        JNI_OK
+    );
+    assert_eq!(bridge.memory().read_u64(p_vm).unwrap(), JAVA_VM_ADDR);
+    assert_eq!(
+        bridge.call(fn_get_javavm, &[JNI_ENV_ADDR, 0], 64).unwrap().x0 as i32,
+        JNI_ERR
+    );
+
+    // GetEnv valid version -> JNI_OK + JNI_ENV_ADDR; bad version -> JNI_EVERSION + 0; NULL -> JNI_ERR.
+    assert_eq!(
+        bridge
+            .call(fn_getenv, &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_OK
+    );
+    assert_eq!(bridge.memory().read_u64(p_env).unwrap(), JNI_ENV_ADDR);
+    assert_eq!(
+        bridge
+            .call(fn_getenv, &[JAVA_VM_ADDR, p_env, 0x0009_0000], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_EVERSION
+    );
+    assert_eq!(bridge.memory().read_u64(p_env).unwrap(), 0);
+    assert_eq!(
+        bridge
+            .call(fn_getenv, &[JAVA_VM_ADDR, 0, JNI_VERSION_1_6 as u64], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_ERR
+    );
+    assert!(matches!(
+        bridge.call(fn_getenv, &[0xDEAD_BEE0, p_env, JNI_VERSION_1_6 as u64], 64),
+        Err(BridgeError::InvalidJavaVm(0xDEAD_BEE0))
+    ));
+
+    // DetachCurrentThread -> GetEnv returns JNI_EDETACHED -> AttachCurrentThread re-attaches & names thread.
+    assert_eq!(
+        bridge.call(fn_detach, &[JAVA_VM_ADDR], 64).unwrap().x0 as i32,
+        JNI_OK
+    );
+    assert!(!bridge.is_jvm_thread_attached());
+    assert_eq!(
+        bridge
+            .call(fn_getenv, &[JAVA_VM_ADDR, p_env, JNI_VERSION_1_6 as u64], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_EDETACHED
+    );
+    assert_eq!(
+        bridge
+            .call(fn_attach, &[JAVA_VM_ADDR, p_env, attach_args], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_OK
+    );
+    assert!(bridge.is_jvm_thread_attached());
+    assert_eq!(bridge.thread_name(), "NativeRenderWorker");
+    assert_eq!(bridge.memory().read_u64(p_env).unwrap(), JNI_ENV_ADDR);
+    assert_eq!(
+        bridge
+            .call(fn_attach_daemon, &[JAVA_VM_ADDR, p_env, 0], 64)
+            .unwrap()
+            .x0 as i32,
+        JNI_OK
+    );
+    assert_eq!(
+        bridge.call(fn_destroy, &[JAVA_VM_ADDR], 64).unwrap().x0 as i32,
+        JNI_OK
+    );
+
+    // Global ref lifecycle & GetObjectClass.
+    let cls_h = bridge.register_class("com/example/Widget");
+    assert_eq!(
+        bridge.call(fn_ref_type, &[JNI_ENV_ADDR, cls_h], 64).unwrap().x0,
+        1 // JNILocalRefType
+    );
+    let gref = bridge.call(fn_new_gref, &[JNI_ENV_ADDR, cls_h], 64).unwrap().x0;
+    assert_eq!(gref, cls_h);
+    assert_eq!(bridge.global_ref_count(), 1);
+    assert_eq!(
+        bridge.call(fn_ref_type, &[JNI_ENV_ADDR, gref], 64).unwrap().x0,
+        2 // JNIGlobalRefType
+    );
+    let meta_cls = bridge.call(fn_get_obj_cls, &[JNI_ENV_ADDR, gref], 64).unwrap().x0;
+    assert_eq!(meta_cls, bridge.register_class("java/lang/Class"));
+    bridge.call(fn_del_gref, &[JNI_ENV_ADDR, gref], 64).unwrap();
+    assert_eq!(bridge.global_ref_count(), 0);
+
+    // Guest AArch64 JNI_OnLoad(JavaVM* vm, void* reserved) calling (*vm)->GetEnv + RegisterNatives.
+    let code_va = 0x5100_0000u64;
+    let target_fn_va = code_va + 0x100;
+    let cls_cstr = scratch + 0x200;
+    let mname_cstr = scratch + 0x240;
+    let msig_cstr = scratch + 0x260;
+    let nat_tbl = scratch + 0x280;
+    bridge
+        .memory_mut()
+        .write(cls_cstr, b"com/example/Widget\0")
+        .unwrap();
+    bridge.memory_mut().write(mname_cstr, b"ping\0").unwrap();
+    bridge.memory_mut().write(msig_cstr, b"(I)I\0").unwrap();
+    bridge.memory_mut().write_u64(nat_tbl, mname_cstr).unwrap();
+    bridge
+        .memory_mut()
+        .write_u64(nat_tbl + 8, msig_cstr)
+        .unwrap();
+    bridge
+        .memory_mut()
+        .write_u64(nat_tbl + 16, target_fn_va)
+        .unwrap();
+
+    // Assemble real AArch64 JNI_OnLoad using only pointer dereferences from X0 (JavaVM*):
+    //   STP X29, X30, [SP, #-32]!; STR X19, [SP, #16]
+    //   LDR X8, [X0, #0]            // *vm (JNIInvokeInterface*)
+    //   LDR X8, [X8, #48]           // slot 6 = GetEnv
+    //   ADD X1, SP, #24             // &env on stack
+    //   MOVZ W2, #0x6; MOVK W2, #0x1, LSL #16
+    //   BLR X8
+    //   CBNZ W0, fail
+    //   LDR X19, [SP, #24]          // env
+    //   LDR X8, [X19, #0]; LDR X8, [X8, #48]  // FindClass (slot 6)
+    //   MOV X0, X19; MOV X1, cls_cstr; BLR X8
+    //   MOV X1, X0; MOV X0, X19; MOV X2, nat_tbl; MOVZ W3, #1
+    //   LDR X8, [X19, #0]; LDR X8, [X8, #1720] // RegisterNatives (slot 215 * 8 = 1720)
+    //   BLR X8
+    //   MOVZ W0, #0x6; MOVK W0, #0x1, LSL #16
+    //   LDR X19, [SP, #16]; LDP X29, X30, [SP], #32; RET
+    let mut onload_words: Vec<u32> = vec![
+        0xa9be_7bfd, // STP X29, X30, [SP, #-32]!
+        0xf900_0bf3, // STR X19, [SP, #16]
+        0xf940_0008, // LDR X8, [X0, #0]
+        0xf940_1908, // LDR X8, [X8, #48]
+        0x9100_63e1, // ADD X1, SP, #24
+        0x5280_00c2, // MOVZ W2, #6
+        0x72a0_0022, // MOVK W2, #1, LSL #16
+        0xd63f_0100, // BLR X8
+        0xf940_0ff3, // LDR X19, [SP, #24]
+        0xaa13_03e0, // MOV X0, X19
+    ];
+    enc_mov_imm64(&mut onload_words, 1, cls_cstr);
+    onload_words.push(0xf940_0268); // LDR X8, [X19, #0]
+    onload_words.push(0xf940_1908); // LDR X8, [X8, #48] (FindClass)
+    onload_words.push(0xd63f_0100); // BLR X8
+    onload_words.push(0xaa00_03e1); // MOV X1, X0 (jclass)
+    onload_words.push(0xaa13_03e0); // MOV X0, X19
+    enc_mov_imm64(&mut onload_words, 2, nat_tbl);
+    onload_words.push(0x5280_0023); // MOVZ W3, #1
+    onload_words.push(0xf940_0268); // LDR X8, [X19, #0]
+    onload_words.push(0xf943_5d08); // LDR X8, [X8, #1720] (slot 215 = RegisterNatives)
+    onload_words.push(0xd63f_0100); // BLR X8
+    onload_words.push(0x5280_00c0); // MOVZ W0, #6
+    onload_words.push(0x72a0_0020); // MOVK W0, #1, LSL #16
+    onload_words.push(0xf940_0bf3); // LDR X19, [SP, #16]
+    onload_words.push(0xa8c2_7bfd); // LDP X29, X30, [SP], #32
+    onload_words.push(RET);
+
+    let mut code_page = vec![0u8; 0x200];
+    for (i, w) in onload_words.iter().enumerate() {
+        put32(&mut code_page, i * 4, *w);
+    }
+    // target_fn at +0x100: ADD W0, W2, #10; RET
+    put32(&mut code_page, 0x100, 0x1100_2840);
+    put32(&mut code_page, 0x104, RET);
+    bridge
+        .memory_mut()
+        .map(code_va, code_page.len(), Perms::READ_EXECUTE, &code_page)
+        .unwrap();
+
+    let out = bridge.call(code_va, &[JAVA_VM_ADDR, 0], 500).unwrap();
+    assert_eq!(out.x0 as u32, JNI_VERSION_1_6);
+    let reg_va = bridge
+        .lookup_registered_native("com/example/Widget", "ping", "(I)I")
+        .expect("ping registered by JNI_OnLoad");
+    assert_eq!(reg_va, target_fn_va);
+    assert_eq!(
+        bridge.call(reg_va, &[JNI_ENV_ADDR, cls_h, 32], 64).unwrap().x0,
+        42
+    );
+
+    // Invalid JNI_OnLoad return version (-1) must fail closed.
+    let bad_dso = build_chain_dso("libbadver.so", &[], "JNI_OnLoad", 0xffff_ffff, None);
+    let mut bad_bridge = BionicJniBridge::link(&[("libbadver.so", &bad_dso)]).unwrap();
+    assert!(matches!(
+        bad_bridge.call_jni_onload(64),
+        Err(BridgeError::InvalidJniOnLoadVersion(0xffff_ffff))
+    ));
+
+    // Owned-fixture verification of __strncpy_chk2 short-source zero-padding, Bionic LP64
+    // &__sF[2] (stderr at +304), and AArch64 struct __va_list vsnprintf decoding.
+    let imports = BionicJniBridge::bionic_imports();
+    let short_src = scratch + 0x300;
+    let pad_dst = scratch + 0x310;
+    bridge.memory_mut().write(short_src, b"/\0").unwrap();
+    bridge.memory_mut().write(pad_dst, &[0xff; 8]).unwrap();
+    assert_eq!(
+        bridge
+            .call(
+                imports["__strncpy_chk2"],
+                &[pad_dst, short_src, 8, u64::MAX, 2],
+                64
+            )
+            .unwrap()
+            .x0,
+        pad_dst
+    );
+    let mut padded = [0u8; 8];
+    bridge.memory().read(pad_dst, &mut padded).unwrap();
+    assert_eq!(padded, [b'/', 0, 0, 0, 0, 0, 0, 0]);
+    assert!(matches!(
+        bridge.call(imports["__strncpy_chk2"], &[pad_dst, short_src, 8, u64::MAX, 1], 64),
+        Err(BridgeError::Aborted { .. })
+    ));
+    assert!(matches!(
+        bridge.call(imports["__strncpy_chk2"], &[pad_dst, short_src, 8, 7, 2], 64),
+        Err(BridgeError::Aborted { .. })
+    ));
+    // Bionic LP64 &__sF[2] = STDIO_SF_ADDR + 304 must write to guest stderr capture.
+    bridge.clear_output();
+    let sf_addr = imports["__sF"];
+    let err_msg = scratch + 0x330;
+    bridge.memory_mut().write(err_msg, b"lp64-err").unwrap();
+    assert_eq!(
+        bridge
+            .call(imports["fwrite"], &[err_msg, 1, 8, sf_addr + 304], 64)
+            .unwrap()
+            .x0,
+        8
+    );
+    assert_eq!(bridge.stderr(), b"lp64-err");
+    // AArch64 PCS struct __va_list { __stack, __gr_top, __vr_top, __gr_offs=-56, __vr_offs=0 }.
+    let gr_save = scratch + 0x380;
+    let va_struct = scratch + 0x3c0;
+    let fmt_va = scratch + 0x400;
+    let str_arg = scratch + 0x420;
+    let out_va = scratch + 0x440;
+    bridge.memory_mut().write(fmt_va, b"tag=%s:%d\0").unwrap();
+    bridge.memory_mut().write(str_arg, b"ok\0").unwrap();
+    bridge.memory_mut().write_u64(gr_save - 56, str_arg).unwrap();
+    bridge.memory_mut().write_u64(gr_save - 48, 77).unwrap();
+    bridge.memory_mut().write_u64(va_struct, gr_save).unwrap(); // __stack
+    bridge.memory_mut().write_u64(va_struct + 8, gr_save).unwrap(); // __gr_top
+    bridge.memory_mut().write_u64(va_struct + 16, gr_save).unwrap(); // __vr_top
+    bridge
+        .memory_mut()
+        .write_u32(va_struct + 24, (-56i32) as u32)
+        .unwrap(); // __gr_offs
+    bridge.memory_mut().write_u32(va_struct + 28, 0).unwrap(); // __vr_offs
+    assert_eq!(
+        bridge
+            .call(imports["vsnprintf"], &[out_va, 32, fmt_va, va_struct], 100)
+            .unwrap()
+            .x0,
+        9
+    );
+    let mut formatted = [0u8; 10];
+    bridge.memory().read(out_va, &mut formatted).unwrap();
+    assert_eq!(&formatted, b"tag=ok:77\0");
+
+    // 2. Real libroblox.so JNI_OnLoad(JAVA_VM_ADDR, 0) inside DbtEngine (sandboxed, zero host exec).
+    let roblox_apk_path =
+        std::path::Path::new(r"c:\Users\Admin\Downloads\Roblox-Silicate-2.750.2046-arm64.apk");
+    if roblox_apk_path.exists() {
+        let apk = std::fs::read(roblox_apk_path).expect("read roblox apk");
+        let eocd_pos = apk
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("EOCD");
+        let cd_size =
+            u32::from_le_bytes(apk[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+        let cd_off =
+            u32::from_le_bytes(apk[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let target = b"lib/arm64-v8a/libroblox.so";
+        let mut p = cd_off;
+        let mut found = None;
+        while p + 46 <= cd_off + cd_size {
+            if &apk[p..p + 4] != b"PK\x01\x02" {
+                break;
+            }
+            let method = u16::from_le_bytes(apk[p + 10..p + 12].try_into().unwrap());
+            let comp_sz = u32::from_le_bytes(apk[p + 20..p + 24].try_into().unwrap()) as usize;
+            let uncomp_sz = u32::from_le_bytes(apk[p + 24..p + 28].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(apk[p + 28..p + 30].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(apk[p + 30..p + 32].try_into().unwrap()) as usize;
+            let comm_len = u16::from_le_bytes(apk[p + 32..p + 34].try_into().unwrap()) as usize;
+            let lfh_off = u32::from_le_bytes(apk[p + 42..p + 46].try_into().unwrap()) as usize;
+            if &apk[p + 46..p + 46 + name_len] == target {
+                found = Some((method, comp_sz, uncomp_sz, lfh_off));
+                break;
+            }
+            p += 46 + name_len + extra_len + comm_len;
+        }
+        let (method, comp_sz, uncomp_sz, lfh_off) = found.expect("libroblox.so entry");
+        let ln = u16::from_le_bytes(apk[lfh_off + 26..lfh_off + 28].try_into().unwrap()) as usize;
+        let le = u16::from_le_bytes(apk[lfh_off + 28..lfh_off + 30].try_into().unwrap()) as usize;
+        let data_start = lfh_off + 30 + ln + le;
+        let raw = &apk[data_start..data_start + comp_sz];
+        let so = match method {
+            0 => raw.to_vec(),
+            8 => a64_runtime::deflate::inflate_raw(raw, uncomp_sz).expect("inflate libroblox.so"),
+            other => panic!("unexpected zip method {other}"),
+        };
+        let mut rbx_bridge = BionicJniBridge::link(&[("libroblox.so", &so)]).unwrap();
+        rbx_bridge.set_auto_resolve_jni_metadata(true);
+        rbx_bridge.set_defer_background_pthreads(true);
+        rbx_bridge.set_allow_static_pthread_initializers(true);
+        rbx_bridge.set_libm_aapcs64(true);
+        rbx_bridge.seed_test_rng(0x5242_5831);
+        rbx_bridge
+            .vfs_add_writable_file("/dev/urandom", &[0x5a; 64])
+            .unwrap();
+        let init_entries = rbx_bridge.init_array_entries();
+        let mut ran_ctors = 0usize;
+        for (idx, &ctor_va) in init_entries.iter().enumerate() {
+            if rbx_bridge.call(ctor_va, &[], 4_000_000).is_ok() {
+                if let Some(code) = rbx_bridge.exit_status() {
+                    panic!("ctor [{idx}] {ctor_va:#x} called exit({code})");
+                }
+                ran_ctors += 1;
+            }
+        }
+        assert!(
+            ran_ctors >= 2360,
+            "expected >=2360/2376 libroblox.so ctors to complete, got {ran_ctors}"
+        );
+        let (rbx_ver, rbx_out) = rbx_bridge
+            .call_jni_onload(128_000_000)
+            .expect("libroblox.so JNI_OnLoad must succeed cleanly")
+            .expect("libroblox.so exports JNI_OnLoad");
+        println!(
+            "libroblox.so ctors={ran_ctors}/{} JNI_OnLoad OK: version={rbx_ver:#x} insns={} traps={} global_refs={} logcat={:?}",
+            init_entries.len(),
+            rbx_out.instructions,
+            rbx_out.trap_calls,
+            rbx_bridge.global_ref_count(),
+            rbx_bridge.logcat()
+        );
+        assert_eq!(rbx_ver, JNI_VERSION_1_6);
+        assert!(rbx_out.instructions > 50_000_000);
+        assert!(rbx_bridge.global_ref_count() >= 20);
+        assert!(
+            rbx_bridge
+                .logcat()
+                .iter()
+                .any(|(_, tag, _)| tag == "JNIMain")
+        );
     }
 }

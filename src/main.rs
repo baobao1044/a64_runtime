@@ -364,30 +364,41 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         gl.write_framebuffer_bmp(out, w, h)?;
         println!("bmp_written={}", out.display());
     }
+    {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
     gl.present_rgba8_frame(&canvas, w, h)?;
 
     let mut queue = InputEventQueue::new(64)?;
     let mut frame_idx: u64 = 1;
+    let mut exit_requested = false;
     loop {
         let _ = gl.pump_window_events(&mut queue)?;
-        while let Some(ev) = queue.poll() {
-            if ui.handle_event(ev)?.exit_requested {
-                return Ok(());
-            }
-        }
-        if gl.close_requested() {
-            break;
-        }
         if let Some((nw, nh)) = gl.handle_window_resize()? {
             w = nw;
             h = nh;
             ui.resize(w, h);
+        }
+        while let Some(ev) = queue.poll() {
+            if ui.handle_event(ev)?.exit_requested {
+                exit_requested = true;
+                break;
+            }
+        }
+        if exit_requested || gl.close_requested() {
+            break;
         }
         let phase = (frame_idx as f32) * 0.14;
         ui.render_frame(phase, &mut canvas);
         gl.present_rgba8_frame(&canvas, w, h)?;
         frame_idx = frame_idx.wrapping_add(1);
         std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    if let Some(out) = &bmp_out {
+        ui.render_frame(0.0, &mut canvas);
+        gl.render_rgba8_frame(&canvas, w, h)?;
+        gl.write_framebuffer_bmp(out, w, h)?;
     }
     Ok(())
 }

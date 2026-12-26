@@ -9,11 +9,11 @@ Binary: `target\release\a64_runtime.exe` (built with `cargo build --offline --lo
 | `a64_runtime` | Runs Milestone 1 AArch64 -> x86-64 countdown loop self-check |
 | `a64_runtime apk-run-ui <file.apk> [out.bmp] [fuel] [--headless]` | Boots a live `ProbeSession` (`Application.onCreate` -> `Activity.onCreate` -> `onStart` -> `onResume`), builds `UiBox` scene from live visible `ui_tree` (or splash status dashboard), and renders via ANGLE D3D11 / software. `--headless` uses hidden `HWND`, writes `out.bmp` (`512x384`), and exits `0`; without `--headless`, opens a visible Win32 window (`ESC` or close button exits; mouse clicks dispatch live `OnClickListener`/`performClick` into `Vm`, and keyboard input types live text into `EditText`/`UrlBar`). Default `fuel=600000`, max `1000000`, APK cap `512 MiB`. |
 | `a64_runtime apk-run-probe <file.apk> [out.svg] [fuel]` | Executes launcher Activity across multi-DEX units, inflates layout XML on `setContentView`, optionally emits SVG. Default `fuel=4096`, max `1000000`, APK cap `512 MiB`. |
-| `a64_runtime apk-smoke <file.apk>` | Bounded APK ZIP & DEX smoke inspection (`<=256 MiB`) |
-| `a64_runtime apk-inventory <file.apk>` | Metadata inventory: DEX names, native ABIs, compression stats (`<=256 MiB`) |
-| `a64_runtime apk-manifest <file.apk>` | Parses binary `AndroidManifest.xml`, resolves launcher & `<activity-alias>` (`<=256 MiB`) |
-| `a64_runtime apk-resource-label <file.apk>` | Resolves application label via `resources.arsc` (`<=256 MiB`) |
-| `a64_runtime apk-verify-v3 <file.apk> <sdk>` | Verifies APK Signature Scheme v3 against modeled Android SDK (`<=256 MiB`) |
+| `a64_runtime apk-smoke <file.apk>` | Bounded APK ZIP & DEX smoke inspection (`<=512 MiB`) |
+| `a64_runtime apk-inventory <file.apk>` | Metadata inventory: DEX names, native ABIs, compression stats (`<=512 MiB`) |
+| `a64_runtime apk-manifest <file.apk>` | Parses binary `AndroidManifest.xml`, resolves launcher & `<activity-alias>` (`<=512 MiB`) |
+| `a64_runtime apk-resource-label <file.apk>` | Resolves application label via `resources.arsc` (`<=512 MiB`) |
+| `a64_runtime apk-verify-v3 <file.apk> <sdk>` | Verifies APK Signature Scheme v3 against modeled Android SDK (`<=512 MiB`) |
 | `a64_runtime apk-lifecycle <file.apk>` | Bounded launcher constructor / `onCreate` smoke on owned fixtures |
 | `a64_runtime apk-preview <file.apk> <out.svg>` | Emits guest-driven `TextView` preview SVG (refuses existing output) |
 | `a64_runtime apk-preview-verified <file.apk> <out.svg>` | Same as `apk-preview` with signature verification |

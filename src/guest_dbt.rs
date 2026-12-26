@@ -168,6 +168,13 @@ pub enum FpCvtKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysRegKind {
+    CntfrqEl0,
+    CntvctEl0,
+    CtrEl0,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbtOp {
     Base(Instruction),
     MovN {
@@ -203,6 +210,16 @@ pub enum DbtOp {
         rn: u8,
         rm: u8,
         amount: u8,
+    },
+    AddSubExt {
+        width: Width,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        option: u8,
+        amount: u8,
+        sub: bool,
+        set_flags: bool,
     },
     LogicalReg {
         width: Width,
@@ -355,6 +372,15 @@ pub enum DbtOp {
         load: bool,
         pre_index: bool,
     },
+    VecLoadStoreRegOffset {
+        rt: u8,
+        rn: u8,
+        rm: u8,
+        extend: IndexExtend,
+        shift: u8,
+        elem_size: u8,
+        load: bool,
+    },
     LoadStoreRegOffset {
         rt: u8,
         rn: u8,
@@ -387,6 +413,10 @@ pub enum DbtOp {
     },
     Clrex,
     Barrier,
+    ReadSysReg {
+        rt: u8,
+        kind: SysRegKind,
+    },
     FpMovReg {
         double: bool,
         rd: u8,
@@ -573,6 +603,12 @@ pub enum DbtOp {
     },
     VecFpCvt {
         q: bool,
+        double: bool,
+        kind: FpCvtKind,
+        rd: u8,
+        rn: u8,
+    },
+    ScalarSimdFpCvt {
         double: bool,
         kind: FpCvtKind,
         rd: u8,
@@ -891,7 +927,7 @@ fn eval_fp_cvt_round(bits: u64, int_w64: bool, double: bool, unsigned: bool, rmo
             0 => x.round_ties_even(),
             1 => x.ceil(),
             2 => x.floor(),
-            _ => x,
+            _ => x.round(),
         }
         .to_bits()
     } else {
@@ -901,7 +937,7 @@ fn eval_fp_cvt_round(bits: u64, int_w64: bool, double: bool, unsigned: bool, rmo
                 0 => x.round_ties_even(),
                 1 => x.ceil(),
                 2 => x.floor(),
-                _ => x,
+                _ => x.round(),
             }
             .to_bits(),
         )
@@ -1114,6 +1150,14 @@ fn decode_bitmasks(n: u32, imms: u32, immr: u32, is_64: bool) -> Option<u64> {
 }
 
 pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
+    decode_dbt_inner(word, false)
+}
+
+pub fn decode_dbt_ext(word: u32) -> Result<DbtOp, DecodeError> {
+    decode_dbt_inner(word, true)
+}
+
+fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError> {
     if let Ok(base) = guest_decode::decode(word) {
         return Ok(DbtOp::Base(base));
     }
@@ -1184,6 +1228,28 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             DbtOp::AddSxtwX { rd, rn, rm, amount }
         } else {
             DbtOp::AddUxtwX { rd, rn, rm, amount }
+        });
+    }
+
+    // General ADD/ADDS/SUB/SUBS (extended register):
+    // sf op S 01011 opt(2) 1 Rm(5) option(3) imm3(3) Rn(5) Rd(5)
+    if extended_isa && (word & 0x1f20_0000 == 0x0b20_0000) {
+        if (word >> 22) & 3 != 0 {
+            return Err(DecodeError::ReservedEncoding(word));
+        }
+        let amount = ((word >> 10) & 7) as u8;
+        if amount > 4 {
+            return Err(DecodeError::ReservedEncoding(word));
+        }
+        return Ok(DbtOp::AddSubExt {
+            width,
+            rd,
+            rn,
+            rm,
+            option: ((word >> 13) & 7) as u8,
+            amount,
+            sub: word & (1 << 30) != 0,
+            set_flags: word & (1 << 29) != 0,
         });
     }
 
@@ -1426,6 +1492,7 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             (2, 2) => (4u8, true, true, true),
             (3, 0) => (8u8, false, false, true),
             (3, 1) => (8u8, true, false, true),
+            (3, 2) if extended_isa => return Ok(DbtOp::Barrier), // PRFUM architectural prefetch hint
             _ => return Err(DecodeError::Unsupported(word)),
         };
         let imm9_raw = i64::from((word >> 12) & 0x1ff);
@@ -1504,6 +1571,12 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             (2, 2) => (4u8, true, true, true),
             (3, 0) => (8u8, false, false, true),
             (3, 1) => (8u8, true, false, true),
+            (3, 2) => {
+                return match (word >> 13) & 7 {
+                    0b010 | 0b011 | 0b110 | 0b111 => Ok(DbtOp::Barrier), // PRFM (register)
+                    _ => Err(DecodeError::ReservedEncoding(word)),
+                };
+            }
             _ => return Err(DecodeError::Unsupported(word)),
         };
         let extend = match (word >> 13) & 7 {
@@ -1593,6 +1666,31 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             }
             _ => Err(DecodeError::Unsupported(word)),
         };
+    }
+
+    // PRFM (unsigned immediate 0xf980_0000, PC-relative literal 0xd800_0000): prefetch hints.
+    if word & 0xffc0_0000 == 0xf980_0000 || word & 0xff00_0000 == 0xd800_0000 {
+        return Ok(DbtOp::Barrier);
+    }
+
+    // User-space EL0 system register reads: CNTFRQ_EL0, CNTVCT_EL0, CTR_EL0.
+    if word & 0xffff_ffe0 == 0xd53b_e000 {
+        return Ok(DbtOp::ReadSysReg {
+            rt: rd,
+            kind: SysRegKind::CntfrqEl0,
+        });
+    }
+    if word & 0xffff_ffe0 == 0xd53b_e040 {
+        return Ok(DbtOp::ReadSysReg {
+            rt: rd,
+            kind: SysRegKind::CntvctEl0,
+        });
+    }
+    if word & 0xffff_ffe0 == 0xd53b_0020 {
+        return Ok(DbtOp::ReadSysReg {
+            rt: rd,
+            kind: SysRegKind::CtrEl0,
+        });
     }
 
     // Logical (immediate): AND/ORR/EOR/ANDS (TST when Rd=31)
@@ -1723,6 +1821,43 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
             elem_size,
             load,
             pre_index: word & (1 << 11) != 0,
+        });
+    }
+
+    // FP/SIMD LDR/STR register offset (B/H/S/D/Q):
+    // size(2) 111 1 00 opc(2) 1 Rm(5) option(3) S(1) 10 Rn(5) Rt(5)
+    if word & 0x3f20_0c00 == 0x3c20_0800 {
+        let size_code = (word >> 30) & 3;
+        let opc = (word >> 22) & 3;
+        let (scale, load) = match (size_code, opc) {
+            (0, 0) => (0u8, false),
+            (0, 1) => (0u8, true),
+            (0, 2) => (4u8, false),
+            (0, 3) => (4u8, true),
+            (1, 0) => (1u8, false),
+            (1, 1) => (1u8, true),
+            (2, 0) => (2u8, false),
+            (2, 1) => (2u8, true),
+            (3, 0) => (3u8, false),
+            (3, 1) => (3u8, true),
+            _ => return Err(DecodeError::ReservedEncoding(word)),
+        };
+        let extend = match (word >> 13) & 7 {
+            0b010 => IndexExtend::Uxtw,
+            0b011 => IndexExtend::Lsl,
+            0b110 => IndexExtend::Sxtw,
+            0b111 => IndexExtend::Sxtx,
+            _ => return Err(DecodeError::ReservedEncoding(word)),
+        };
+        let shift = if word & (1 << 12) != 0 { scale } else { 0 };
+        return Ok(DbtOp::VecLoadStoreRegOffset {
+            rt: rd,
+            rn,
+            rm,
+            extend,
+            shift,
+            elem_size: 1u8 << scale,
+            load,
         });
     }
 
@@ -2372,6 +2507,34 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
         });
     }
 
+    // AdvSIMD scalar FP<->int SCVTF/UCVTF (Sd,Sn / Dd,Dn): 01 U 11110 0(double) 10000 11101 10 Rn Rd
+    if word & 0xdfbf_fc00 == 0x5e21_d800 {
+        return Ok(DbtOp::ScalarSimdFpCvt {
+            double: word & (1 << 22) != 0,
+            kind: if word & (1 << 29) != 0 {
+                FpCvtKind::Ucvtf
+            } else {
+                FpCvtKind::Scvtf
+            },
+            rd,
+            rn,
+        });
+    }
+
+    // AdvSIMD scalar FP<->int FCVTZS/FCVTZU (Sd,Sn / Dd,Dn): 01 U 11110 1(double) 10000 11011 10 Rn Rd
+    if word & 0xdfbf_fc00 == 0x5ea1_b800 {
+        return Ok(DbtOp::ScalarSimdFpCvt {
+            double: word & (1 << 22) != 0,
+            kind: if word & (1 << 29) != 0 {
+                FpCvtKind::Fcvtzu
+            } else {
+                FpCvtKind::Fcvtzs
+            },
+            rd,
+            rn,
+        });
+    }
+
     // NEON vector FP<->int SCVTF/UCVTF (4S/2D/2S): 0 Q U 01110 0(double) 10000 11101 10 Rn Rd
     if word & 0x9fbf_fc00 == 0x0e21_d800 {
         let q = word & (1 << 30) != 0;
@@ -2753,6 +2916,15 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
                 rd,
                 rn,
             }),
+            // FCVTAS / FCVTAU (ties-away-from-zero): rmode=00, opcode=100 (signed) | 101 (unsigned).
+            (0b00, 0b100 | 0b101) => Ok(DbtOp::FpCvtRound {
+                int_w64,
+                double,
+                unsigned: opcode == 0b101,
+                rmode: 3,
+                rd,
+                rn,
+            }),
             _ => Err(DecodeError::Unsupported(word)),
         };
     }
@@ -2929,6 +3101,17 @@ pub fn step_dbt_with_vec(
     monitor: &mut ExclusiveMonitor,
     vecs: &mut VecRegs,
 ) -> Result<StepOutcome, MachineError> {
+    step_dbt_with_vec_inner(cpu, mem, return_sentinel, monitor, vecs, false)
+}
+
+fn step_dbt_with_vec_inner(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    return_sentinel: u64,
+    monitor: &mut ExclusiveMonitor,
+    vecs: &mut VecRegs,
+    extended_isa: bool,
+) -> Result<StepOutcome, MachineError> {
     if return_sentinel & 3 != 0 {
         return Err(MachineError::InvalidSentinel(return_sentinel));
     }
@@ -2936,7 +3119,7 @@ pub fn step_dbt_with_vec(
     let word = mem
         .fetch_u32(pc)
         .map_err(|error| MachineError::Memory { pc, error })?;
-    let op = decode_dbt(word).map_err(|error| MachineError::Decode { pc, error })?;
+    let op = decode_dbt_inner(word, extended_isa).map_err(|error| MachineError::Decode { pc, error })?;
     let DbtOp::Base(_) = op else {
         let mut next = cpu.clone();
         let pc_fault = |error| MachineError::InvalidPc { pc, error };
@@ -3000,6 +3183,41 @@ pub fn step_dbt_with_vec(
                     wm
                 };
                 next.write(reg(rd, Sp)?, Width::X64, lhs.wrapping_add(extended << amount));
+            }
+            DbtOp::AddSubExt {
+                width,
+                rd,
+                rn,
+                rm,
+                option,
+                amount,
+                sub,
+                set_flags,
+            } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let lhs = cpu.read(reg(rn, Sp)?, width);
+                let raw_m = cpu.read(reg(rm, Zr)?, Width::X64);
+                let ext = match option {
+                    0 => u64::from(raw_m as u8),
+                    1 => u64::from(raw_m as u16),
+                    2 => u64::from(raw_m as u32),
+                    3 => raw_m,
+                    4 => (raw_m as i8 as i64) as u64,
+                    5 => (raw_m as i16 as i64) as u64,
+                    6 => (raw_m as i32 as i64) as u64,
+                    _ => raw_m,
+                };
+                let rhs = (ext << amount) & width_mask(width);
+                let (val, flags) = if sub {
+                    sub_flags(width, lhs, rhs)
+                } else {
+                    add_flags(width, lhs, rhs)
+                };
+                let dst_role = if set_flags { Zr } else { Sp };
+                next.write(reg(rd, dst_role)?, width, val);
+                if set_flags {
+                    next.nzcv = flags;
+                }
             }
             DbtOp::LogicalReg {
                 width,
@@ -3762,6 +3980,15 @@ pub fn step_dbt_with_vec(
             DbtOp::Barrier => {
                 next.advance_pc(4).map_err(pc_fault)?;
             }
+            DbtOp::ReadSysReg { rt, kind } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let val = match kind {
+                    SysRegKind::CntfrqEl0 => 1_000_000_000,
+                    SysRegKind::CntvctEl0 => next.advance_cntvct(1_000),
+                    SysRegKind::CtrEl0 => 0x8444_c004,
+                };
+                next.write(reg(rt, Zr)?, Width::X64, val);
+            }
             DbtOp::FpMovReg { double, rd, rn } => {
                 next.advance_pc(4).map_err(pc_fault)?;
                 let v = vecs.lo[usize::from(rn & 31)];
@@ -4083,6 +4310,91 @@ pub fn step_dbt_with_vec(
                     monitor.valid = false;
                 }
                 next.write(rn_reg, Width::X64, wb_val);
+            }
+            DbtOp::VecLoadStoreRegOffset {
+                rt,
+                rn,
+                rm,
+                extend,
+                shift,
+                elem_size,
+                load,
+            } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let base = cpu.read(reg(rn, Sp)?, Width::X64);
+                let rm_val = cpu.read(reg(rm, Zr)?, Width::X64);
+                let idx_off = match extend {
+                    IndexExtend::Uxtw => u64::from(rm_val as u32).wrapping_shl(u32::from(shift)),
+                    IndexExtend::Lsl => rm_val.wrapping_shl(u32::from(shift)),
+                    IndexExtend::Sxtw => {
+                        ((rm_val as u32 as i32 as i64) as u64).wrapping_shl(u32::from(shift))
+                    }
+                    IndexExtend::Sxtx => rm_val.wrapping_shl(u32::from(shift)),
+                };
+                let addr = match extend {
+                    IndexExtend::Sxtw | IndexExtend::Sxtx => {
+                        base.checked_add_signed(idx_off as i64)
+                    }
+                    IndexExtend::Uxtw | IndexExtend::Lsl => base.checked_add(idx_off),
+                }
+                .ok_or_else(|| mem_fault(MemError::AddressOverflow))?;
+                let vidx = usize::from(rt & 31);
+                match (elem_size, load) {
+                    (1, true) => {
+                        let mut b = [0u8; 1];
+                        mem.read(addr, &mut b).map_err(mem_fault)?;
+                        vecs.lo[vidx] = u64::from(b[0]);
+                        vecs.hi[vidx] = 0;
+                    }
+                    (1, false) => {
+                        mem.write(addr, &[vecs.lo[vidx] as u8]).map_err(mem_fault)?;
+                        monitor.valid = false;
+                    }
+                    (2, true) => {
+                        let mut b = [0u8; 2];
+                        mem.read(addr, &mut b).map_err(mem_fault)?;
+                        vecs.lo[vidx] = u64::from(u16::from_le_bytes(b));
+                        vecs.hi[vidx] = 0;
+                    }
+                    (2, false) => {
+                        mem.write(addr, &(vecs.lo[vidx] as u16).to_le_bytes())
+                            .map_err(mem_fault)?;
+                        monitor.valid = false;
+                    }
+                    (4, true) => {
+                        let v = mem.read_u32(addr).map_err(mem_fault)?;
+                        vecs.lo[vidx] = u64::from(v);
+                        vecs.hi[vidx] = 0;
+                    }
+                    (4, false) => {
+                        mem.write_u32(addr, vecs.lo[vidx] as u32)
+                            .map_err(mem_fault)?;
+                        monitor.valid = false;
+                    }
+                    (8, true) => {
+                        let v = mem.read_u64(addr).map_err(mem_fault)?;
+                        vecs.lo[vidx] = v;
+                        vecs.hi[vidx] = 0;
+                    }
+                    (8, false) => {
+                        mem.write_u64(addr, vecs.lo[vidx]).map_err(mem_fault)?;
+                        monitor.valid = false;
+                    }
+                    (16, true) => {
+                        let mut b = [0u8; 16];
+                        mem.read(addr, &mut b).map_err(mem_fault)?;
+                        vecs.lo[vidx] = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                        vecs.hi[vidx] = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                    }
+                    (16, false) => {
+                        let mut b = [0u8; 16];
+                        b[0..8].copy_from_slice(&vecs.lo[vidx].to_le_bytes());
+                        b[8..16].copy_from_slice(&vecs.hi[vidx].to_le_bytes());
+                        mem.write(addr, &b).map_err(mem_fault)?;
+                        monitor.valid = false;
+                    }
+                    _ => unreachable!(),
+                }
             }
             DbtOp::VecLoadStoreIdx {
                 rt,
@@ -4590,6 +4902,22 @@ pub fn step_dbt_with_vec(
                     vecs.lo[di] = lo;
                     vecs.hi[di] = hi;
                 }
+            }
+            DbtOp::ScalarSimdFpCvt {
+                double,
+                kind,
+                rd,
+                rn,
+            } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let ni = usize::from(rn & 31);
+                let di = usize::from(rd & 31);
+                vecs.lo[di] = if double {
+                    eval_fp_cvt(vecs.lo[ni], true, true, kind)
+                } else {
+                    eval_fp_cvt(vecs.lo[ni] & 0xffff_ffff, false, false, kind) & 0xffff_ffff
+                };
+                vecs.hi[di] = 0;
             }
             DbtOp::VecReduce {
                 q,
@@ -5529,6 +5857,28 @@ pub fn run_dbt_ref_with_vec(
     budget: u64,
     vecs: &mut VecRegs,
 ) -> Result<guest_machine::RunReport, MachineError> {
+    run_dbt_ref_with_vec_mode(cpu, mem, return_sentinel, budget, vecs, false)
+}
+
+/// Reference interpreter loop with opt-in extended ARMv8-A ISA (`AddSubExt`, `PRFUM`) enabled.
+pub fn run_dbt_ref_with_vec_ext(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    return_sentinel: u64,
+    budget: u64,
+    vecs: &mut VecRegs,
+) -> Result<guest_machine::RunReport, MachineError> {
+    run_dbt_ref_with_vec_mode(cpu, mem, return_sentinel, budget, vecs, true)
+}
+
+fn run_dbt_ref_with_vec_mode(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    return_sentinel: u64,
+    budget: u64,
+    vecs: &mut VecRegs,
+    extended_isa: bool,
+) -> Result<guest_machine::RunReport, MachineError> {
     if return_sentinel & 3 != 0 {
         return Err(MachineError::InvalidSentinel(return_sentinel));
     }
@@ -5538,7 +5888,7 @@ pub fn run_dbt_ref_with_vec(
     let x0 = reg(0, Reg31Role::Zero)?;
     let mut monitor = ExclusiveMonitor::default();
     for retired in 1..=budget {
-        if step_dbt_with_vec(cpu, mem, return_sentinel, &mut monitor, vecs)?
+        if step_dbt_with_vec_inner(cpu, mem, return_sentinel, &mut monitor, vecs, extended_isa)?
             == StepOutcome::Returned
         {
             return Ok(guest_machine::RunReport {
@@ -5554,12 +5904,17 @@ pub fn run_dbt_ref_with_vec(
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-pub struct DbtEngine;
+pub struct DbtEngine {
+    extended_isa: bool,
+}
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 impl DbtEngine {
     pub fn new() -> Self {
-        Self
+        Self { extended_isa: false }
+    }
+    pub fn set_extended_isa(&mut self, enable: bool) {
+        self.extended_isa = enable;
     }
     pub fn clear(&mut self) {}
     pub fn run(
@@ -5601,7 +5956,7 @@ impl DbtEngine {
         budget: u64,
         vecs: &mut VecRegs,
     ) -> Result<DbtReport, MachineError> {
-        let r = run_dbt_ref_with_vec(cpu, mem, return_sentinel, budget, vecs)?;
+        let r = run_dbt_ref_with_vec_mode(cpu, mem, return_sentinel, budget, vecs, self.extended_isa)?;
         Ok(DbtReport {
             instructions: r.instructions,
             x0: r.x0,
@@ -5664,9 +6019,24 @@ impl DbtEngine {
                 });
             }
             let outcome = if let Some(vecs) = vecs.as_deref_mut() {
-                step_dbt_with_vec(cpu, mem, return_sentinel, &mut monitor, vecs)?
+                step_dbt_with_vec_inner(
+                    cpu,
+                    mem,
+                    return_sentinel,
+                    &mut monitor,
+                    vecs,
+                    self.extended_isa,
+                )?
             } else {
-                step_dbt_with_monitor(cpu, mem, return_sentinel, &mut monitor)?
+                let mut tmp = VecRegs::default();
+                step_dbt_with_vec_inner(
+                    cpu,
+                    mem,
+                    return_sentinel,
+                    &mut monitor,
+                    &mut tmp,
+                    self.extended_isa,
+                )?
             };
             if outcome == StepOutcome::Returned {
                 return Ok(DbtStop::Returned(DbtReport {
@@ -5743,6 +6113,7 @@ mod win64 {
         fp_cvt_fn: unsafe extern "system" fn(u64, u32) -> u64,
         fp_aux_fn: unsafe extern "system" fn(u64, u64, u32) -> u64,
         fp_fma_fn: unsafe extern "system" fn(*mut DbtContext, u32, u32) -> u64,
+        cntvct: u64,
     }
 
     const OFF_REGS: i32 = offset_of!(DbtContext, regs) as i32;
@@ -5771,6 +6142,7 @@ mod win64 {
     const OFF_FP_CVT_FN: i32 = offset_of!(DbtContext, fp_cvt_fn) as i32;
     const OFF_FP_AUX_FN: i32 = offset_of!(DbtContext, fp_aux_fn) as i32;
     const OFF_FP_FMA_FN: i32 = offset_of!(DbtContext, fp_fma_fn) as i32;
+    const OFF_CNTVCT: i32 = offset_of!(DbtContext, cntvct) as i32;
 
     unsafe extern "system" fn fp_aux_helper(a: u64, b: u64, flags: u32) -> u64 {
         let double = flags & 1 != 0;
@@ -8294,6 +8666,29 @@ mod win64 {
             }
         }
 
+        fn emit_scalar_simd_fp_cvt(&mut self, double: bool, kind: FpCvtKind, rd: u8, rn: u8) {
+            let off_n = fp_off(rn);
+            let off_d = fp_off(rd);
+            let kind_id = match kind {
+                FpCvtKind::Scvtf => 0u32,
+                FpCvtKind::Ucvtf => 1,
+                FpCvtKind::Fcvtzs => 2,
+                FpCvtKind::Fcvtzu => 3,
+            };
+            let flags = u32::from(double) | (u32::from(double) << 1) | (kind_id << 2);
+            self.emit_load_r12_rax(off_n, double);
+            self.push(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+            self.push(&[0xba]); // mov edx, flags
+            self.push(&flags.to_le_bytes());
+            self.push(&[0x41, 0xff, 0x94, 0x24]); // call [r12 + OFF_FP_CVT_FN]
+            self.push(&Self::disp(OFF_FP_CVT_FN));
+            if !double {
+                self.push(&[0x89, 0xc0]); // mov eax, eax (zero high 32 bits)
+            }
+            self.emit_store_r12_rax(off_d);
+            self.emit_zero_vec_hi(rd);
+        }
+
         fn emit_vec_fp_cvt(&mut self, q: bool, double: bool, kind: FpCvtKind, rd: u8, rn: u8) {
             let off_n = fp_off(rn);
             let off_d = fp_off(rd);
@@ -9034,6 +9429,189 @@ mod win64 {
             self.emit_store_reg_rax(rn, true);
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn emit_vec_mem_reg_offset(
+            &mut self,
+            rt: u8,
+            rn: u8,
+            rm: u8,
+            extend: IndexExtend,
+            shift: u8,
+            elem_size: u8,
+            load: bool,
+            fault_pc: u64,
+            refund: u64,
+        ) {
+            self.emit_load_reg_rax(rn, true, true);
+            match extend {
+                IndexExtend::Uxtw => {
+                    self.emit_load_reg_rdx(rm, false, false);
+                }
+                IndexExtend::Lsl | IndexExtend::Sxtx => {
+                    self.emit_load_reg_rdx(rm, false, true);
+                }
+                IndexExtend::Sxtw => {
+                    self.emit_load_reg_rdx(rm, false, false);
+                    self.push(&[0x48, 0x63, 0xd2]); // movsxd rdx, edx
+                }
+            }
+            if shift != 0 {
+                self.push(&[0x48, 0xc1, 0xe2, shift]); // shl rdx, shift
+            }
+            self.push(&[0x48, 0x01, 0xd0]); // add rax, rdx
+            match extend {
+                IndexExtend::Uxtw | IndexExtend::Lsl => {
+                    let ovf = self.emit_jcc_placeholder(0x2); // jc fault
+                    let ok = self.emit_jmp_placeholder();
+                    let fault_here = self.code.len();
+                    self.patch_rel32_local(ovf, fault_here);
+                    self.emit_mem_fault_exit(fault_pc, refund);
+                    let cont = self.code.len();
+                    self.patch_rel32_local(ok, cont);
+                }
+                IndexExtend::Sxtw | IndexExtend::Sxtx => {
+                    self.push(&[0x41, 0x0f, 0x92, 0xc0]); // setc r8b
+                    self.push(&[0x48, 0x85, 0xd2]); // test rdx, rdx
+                    let neg = self.emit_jcc_placeholder(0x8); // js neg
+                    self.push(&[0x45, 0x84, 0xc0]); // test r8b, r8b
+                    let ovf_pos = self.emit_jcc_placeholder(0x5); // jne fault
+                    let ok_pos = self.emit_jmp_placeholder();
+                    let neg_here = self.code.len();
+                    self.patch_rel32_local(neg, neg_here);
+                    self.push(&[0x45, 0x84, 0xc0]); // test r8b, r8b
+                    let ovf_neg = self.emit_jcc_placeholder(0x4); // je fault
+                    let ok_here = self.code.len();
+                    self.patch_rel32_local(ok_pos, ok_here);
+                    let skip_fault = self.emit_jmp_placeholder();
+                    let fault_here = self.code.len();
+                    self.patch_rel32_local(ovf_pos, fault_here);
+                    self.patch_rel32_local(ovf_neg, fault_here);
+                    self.emit_mem_fault_exit(fault_pc, refund);
+                    let cont = self.code.len();
+                    self.patch_rel32_local(skip_fault, cont);
+                }
+            }
+            self.push(&[0x48, 0x89, 0xc1]); // mov rcx, rax (ea)
+            let off_rt = fp_off(rt);
+            self.push(&[0x48, 0x89, 0xca]); // mov rdx, rcx
+            self.push(&[0x49, 0x2b, 0x94, 0x24]); // sub rdx, [r12 + OFF_RW_BASE]
+            self.push(&Self::disp(OFF_RW_BASE));
+            self.push(&[0x4d, 0x8b, 0x84, 0x24]); // mov r8, [r12 + OFF_RW_LEN]
+            self.push(&Self::disp(OFF_RW_LEN));
+            self.push(&[0x49, 0x83, 0xe8, elem_size]); // sub r8, elem_size
+            let miss_len = self.emit_jcc_placeholder(0x2); // jb slow
+            self.push(&[0x4c, 0x39, 0xc2]); // cmp rdx, r8
+            let miss_hi = self.emit_jcc_placeholder(0x7); // ja slow
+            self.push(&[0x49, 0x03, 0x94, 0x24]); // add rdx, [r12 + OFF_RW_PTR]
+            self.push(&Self::disp(OFF_RW_PTR));
+            match (elem_size, load) {
+                (1, true) => {
+                    self.push(&[0x0f, 0xb6, 0x02]); // movzx eax, byte ptr [rdx]
+                    self.emit_store_r12_rax(off_rt);
+                }
+                (1, false) => {
+                    self.emit_load_r12_rax(off_rt, false);
+                    self.push(&[0x88, 0x02]); // mov [rdx], al
+                }
+                (2, true) => {
+                    self.push(&[0x0f, 0xb7, 0x02]); // movzx eax, word ptr [rdx]
+                    self.emit_store_r12_rax(off_rt);
+                }
+                (2, false) => {
+                    self.emit_load_r12_rax(off_rt, false);
+                    self.push(&[0x66, 0x89, 0x02]); // mov [rdx], ax
+                }
+                (4, true) => {
+                    self.push(&[0x8b, 0x02]); // mov eax, [rdx]
+                    self.emit_store_r12_rax(off_rt);
+                }
+                (4, false) => {
+                    self.emit_load_r12_rax(off_rt, false);
+                    self.push(&[0x89, 0x02]); // mov [rdx], eax
+                }
+                (8, true) => {
+                    self.push(&[0x48, 0x8b, 0x02]); // mov rax, [rdx]
+                    self.emit_store_r12_rax(off_rt);
+                }
+                (8, false) => {
+                    self.emit_load_r12_rax(off_rt, true);
+                    self.push(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+                }
+                (16, true) => {
+                    self.push(&[0xf3, 0x0f, 0x6f, 0x02]); // movdqu xmm0, [rdx]
+                    self.push(&[0xf3, 0x41, 0x0f, 0x7f, 0x84, 0x24]); // movdqu [r12 + off_rt], xmm0
+                    self.push(&Self::disp(off_rt));
+                }
+                (16, false) => {
+                    self.push(&[0xf3, 0x41, 0x0f, 0x6f, 0x84, 0x24]); // movdqu xmm0, [r12 + off_rt]
+                    self.push(&Self::disp(off_rt));
+                    self.push(&[0xf3, 0x0f, 0x7f, 0x02]); // movdqu [rdx], xmm0
+                }
+                _ => unreachable!(),
+            }
+            let done_fast = self.emit_jmp_placeholder();
+
+            let slow_here = self.code.len();
+            self.patch_rel32_local(miss_len, slow_here);
+            self.patch_rel32_local(miss_hi, slow_here);
+            if elem_size == 16 {
+                if !load {
+                    self.emit_load_r12_rax(off_rt, true);
+                    self.emit_store_r12_rax(OFF_SCRATCH);
+                    self.emit_load_r12_rax(off_rt + 8, true);
+                    self.emit_store_r12_rax(OFF_SCRATCH2);
+                }
+                self.push(&[0x48, 0x89, 0xca]); // mov rdx, rcx
+                self.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+                self.push(&[0x41, 0xb8]); // mov r8d, 8
+                self.push(&8u32.to_le_bytes());
+                let fn_off = if load {
+                    OFF_LOAD_PAIR_FN
+                } else {
+                    OFF_STORE_PAIR_FN
+                };
+                self.push(&[0x41, 0xff, 0x94, 0x24]);
+                self.push(&Self::disp(fn_off));
+            } else {
+                self.push(&[0x48, 0x89, 0xca]); // mov rdx, rcx
+                self.push(&[0x4c, 0x89, 0xe1]); // mov rcx, r12
+                self.push(&[0x41, 0xb8]); // mov r8d, elem_size
+                self.push(&u32::from(elem_size).to_le_bytes());
+                if load {
+                    self.push(&[0x41, 0xff, 0x94, 0x24]);
+                    self.push(&Self::disp(OFF_LOAD_FN));
+                } else {
+                    self.emit_load_r12_rax(off_rt, elem_size == 8);
+                    self.push(&[0x49, 0x89, 0xc1]); // mov r9, rax
+                    self.push(&[0x41, 0xff, 0x94, 0x24]);
+                    self.push(&Self::disp(OFF_STORE_FN));
+                }
+            }
+            self.push(&[0x85, 0xc0]); // test eax, eax
+            let ok_slow = self.emit_jcc_placeholder(0x4); // je ok_slow
+            self.emit_mem_fault_exit(fault_pc, refund);
+            let ok_here = self.code.len();
+            self.patch_rel32_local(ok_slow, ok_here);
+            if load {
+                self.emit_load_r12_rax(OFF_SCRATCH, elem_size >= 8);
+                self.emit_store_r12_rax(off_rt);
+                if elem_size == 16 {
+                    self.emit_load_r12_rax(OFF_SCRATCH2, true);
+                    self.emit_store_r12_rax(off_rt + 8);
+                }
+            }
+            let done_here = self.code.len();
+            self.patch_rel32_local(done_fast, done_here);
+            if load && elem_size <= 8 {
+                self.emit_zero_vec_hi(rt);
+            }
+            if !load {
+                self.push(&[0x41, 0xc7, 0x84, 0x24]); // mov dword ptr [r12 + OFF_EXCL_VALID], 0
+                self.push(&Self::disp(OFF_EXCL_VALID));
+                self.push(&0u32.to_le_bytes());
+            }
+        }
+
         fn emit_fp_cvt_round(
             &mut self,
             int_w64: bool,
@@ -9551,6 +10129,7 @@ mod win64 {
         mem: &mut GuestMemory,
         return_sentinel: u64,
         allow_traps: bool,
+        extended_isa: bool,
         monitor: &mut ExclusiveMonitor,
         vecs: &mut VecRegs,
     ) -> Result<TrapStep, MachineError> {
@@ -9566,7 +10145,7 @@ mod win64 {
                 return Ok(TrapStep::Trap(imm));
             }
         }
-        match step_dbt_with_vec(cpu, mem, return_sentinel, monitor, vecs)? {
+        match step_dbt_with_vec_inner(cpu, mem, return_sentinel, monitor, vecs, extended_isa)? {
             StepOutcome::Continue => Ok(TrapStep::Continue),
             StepOutcome::Returned => Ok(TrapStep::Returned),
         }
@@ -9587,6 +10166,7 @@ mod win64 {
         waiting: HashMap<u64, Vec<(usize, usize)>>,
         compiled_blocks: u64,
         chained_links: u64,
+        extended_isa: bool,
     }
 
     impl Default for DbtEngine {
@@ -9628,6 +10208,14 @@ mod win64 {
                 waiting: HashMap::new(),
                 compiled_blocks: 0,
                 chained_links: 0,
+                extended_isa: false,
+            }
+        }
+
+        pub fn set_extended_isa(&mut self, enable: bool) {
+            if self.extended_isa != enable {
+                self.clear();
+                self.extended_isa = enable;
             }
         }
 
@@ -9708,7 +10296,7 @@ mod win64 {
             let mut terminated = false;
             for _ in 0..MAX_BLOCK_OPS {
                 let Ok(word) = mem.fetch_u32(pc) else { break };
-                let op = match decode_dbt(word) {
+                let op = match decode_dbt_inner(word, self.extended_isa) {
                     Ok(op) => BlockOp::Op(op),
                     Err(_) if allow_traps => {
                         let Some(imm) = decode_brk(word) else { break };
@@ -9901,6 +10489,39 @@ mod win64 {
                         em.emit_shift_rdx(true, ShiftKind::Lsl, amount);
                         em.push(&[0x48, 0x01, 0xd0]); // add rax, rdx; do not pack guest flags.
                         em.emit_store_reg_rax(rd, true);
+                    }
+                    BlockOp::Op(DbtOp::AddSubExt {
+                        width,
+                        rd,
+                        rn,
+                        rm,
+                        option,
+                        amount,
+                        sub,
+                        set_flags,
+                    }) => {
+                        let w64 = width == Width::X64;
+                        em.emit_load_reg_rax(rn, true, w64);
+                        em.emit_load_reg_rdx(rm, false, true);
+                        match option {
+                            0 => em.push(&[0x0f, 0xb6, 0xd2]),       // movzx edx, dl
+                            1 => em.push(&[0x0f, 0xb7, 0xd2]),       // movzx edx, dx
+                            2 => em.push(&[0x89, 0xd2]),             // mov edx, edx
+                            4 => em.push(&[0x48, 0x0f, 0xbe, 0xd2]), // movsx rdx, dl
+                            5 => em.push(&[0x48, 0x0f, 0xbf, 0xd2]), // movsx rdx, dx
+                            6 => em.push(&[0x48, 0x63, 0xd2]),       // movsxd rdx, edx
+                            _ => {}                                  // 3 (UXTX) | 7 (SXTX)
+                        }
+                        em.emit_shift_rdx(w64, ShiftKind::Lsl, amount);
+                        if w64 {
+                            em.push(&[0x48, if sub { 0x29 } else { 0x01 }, 0xd0]);
+                        } else {
+                            em.push(&[if sub { 0x29 } else { 0x01 }, 0xd0]);
+                        }
+                        if set_flags {
+                            em.emit_pack_flags(sub);
+                        }
+                        em.emit_store_reg_rax(rd, !set_flags);
                     }
                     BlockOp::Op(DbtOp::LogicalReg {
                         width,
@@ -10203,6 +10824,19 @@ mod win64 {
                         em.emit_load_r12_rax(OFF_WB_SCRATCH, true);
                         em.emit_store_reg_rax(rn, true);
                     }
+                    BlockOp::Op(DbtOp::VecLoadStoreRegOffset {
+                        rt,
+                        rn,
+                        rm,
+                        extend,
+                        shift,
+                        elem_size,
+                        load,
+                    }) => {
+                        em.emit_vec_mem_reg_offset(
+                            rt, rn, rm, extend, shift, elem_size, load, opc_pc, refund,
+                        );
+                    }
                     BlockOp::Op(DbtOp::VecLoadStoreIdx {
                         rt,
                         rn,
@@ -10252,6 +10886,29 @@ mod win64 {
                         em.push(&0u32.to_le_bytes());
                     }
                     BlockOp::Op(DbtOp::Barrier) => {}
+                    BlockOp::Op(DbtOp::ReadSysReg { rt, kind }) => match kind {
+                        SysRegKind::CntfrqEl0 | SysRegKind::CtrEl0 => {
+                            if rt != 31 {
+                                let val = match kind {
+                                    SysRegKind::CntfrqEl0 => 1_000_000_000u64,
+                                    SysRegKind::CtrEl0 => 0x8444_c004u64,
+                                    SysRegKind::CntvctEl0 => unreachable!(),
+                                };
+                                em.push(&[0x48, 0xb8]);
+                                em.push(&val.to_le_bytes());
+                                em.emit_store_reg_rax(rt, false);
+                            }
+                        }
+                        SysRegKind::CntvctEl0 => {
+                            em.emit_load_r12_rax(OFF_CNTVCT, true);
+                            em.push(&[0x48, 0x05]); // add rax, 1000
+                            em.push(&1_000u32.to_le_bytes());
+                            em.emit_store_r12_rax(OFF_CNTVCT);
+                            if rt != 31 {
+                                em.emit_store_reg_rax(rt, false);
+                            }
+                        }
+                    },
                     BlockOp::Op(DbtOp::FpMovReg { double, rd, rn }) => {
                         em.emit_load_r12_rax(fp_off(rn), double);
                         em.emit_store_r12_rax(fp_off(rd));
@@ -10499,6 +11156,14 @@ mod win64 {
                         rn,
                     }) => {
                         em.emit_vec_fp_cvt(q, double, kind, rd, rn);
+                    }
+                    BlockOp::Op(DbtOp::ScalarSimdFpCvt {
+                        double,
+                        kind,
+                        rd,
+                        rn,
+                    }) => {
+                        em.emit_scalar_simd_fp_cvt(double, kind, rd, rn);
                     }
                     BlockOp::Op(DbtOp::VecReduce {
                         q,
@@ -10997,6 +11662,7 @@ mod win64 {
                         fp_cvt_fn: fp_cvt_helper,
                         fp_aux_fn: fp_aux_helper,
                         fp_fma_fn: fp_fma_helper,
+                        cntvct: cpu.raw_cntvct(),
                     };
                     let before_fuel = remaining;
                     type Tramp = unsafe extern "system" fn(*mut DbtContext, *const u8);
@@ -11013,6 +11679,7 @@ mod win64 {
 
                     cpu.set_raw_regs(ctx.regs);
                     cpu.set_raw_sp(ctx.sp);
+                    cpu.set_raw_cntvct(ctx.cntvct);
                     cpu.nzcv = unpack_nzcv(ctx.nzcv);
                     let _ = cpu.set_pc(ctx.pc);
                     monitor = ExclusiveMonitor {
@@ -11045,12 +11712,13 @@ mod win64 {
                             } else {
                                 // Cached EXIT_TRAP block encountered in `DbtEngine::run`:
                                 // replay `step_dbt` so `DecodeError::Unsupported` is returned.
-                                let _ = step_dbt_with_vec(
+                                let _ = step_dbt_with_vec_inner(
                                     cpu,
                                     mem,
                                     return_sentinel,
                                     &mut monitor,
                                     vecs,
+                                    self.extended_isa,
                                 )?;
                                 continue;
                             }
@@ -11065,6 +11733,7 @@ mod win64 {
                                     mem,
                                     return_sentinel,
                                     allow_traps,
+                                    self.extended_isa,
                                     &mut monitor,
                                     vecs,
                                 )?;
@@ -11098,8 +11767,14 @@ mod win64 {
                         EXIT_MEM_FAULT | EXIT_PC_FAULT => {
                             // Replay faulting instruction via interpreter to produce exact error
                             // (or handle taken B.cond/CBNZ at u64::MAX - 3).
-                            let _ =
-                                step_dbt_with_vec(cpu, mem, return_sentinel, &mut monitor, vecs)?;
+                            let _ = step_dbt_with_vec_inner(
+                                cpu,
+                                mem,
+                                return_sentinel,
+                                &mut monitor,
+                                vecs,
+                                self.extended_isa,
+                            )?;
                             report.instructions += 1;
                             report.interpreter_steps += 1;
                             remaining = remaining.saturating_sub(1);
@@ -11113,6 +11788,7 @@ mod win64 {
                         mem,
                         return_sentinel,
                         allow_traps,
+                        self.extended_isa,
                         &mut monitor,
                         vecs,
                     )?;

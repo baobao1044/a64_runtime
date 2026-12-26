@@ -113,6 +113,7 @@ pub struct CpuState {
     sp: u64,
     pc: u64,
     thread_pointer: u64,
+    cntvct: u64,
     pub nzcv: Nzcv,
 }
 
@@ -180,6 +181,19 @@ impl CpuState {
 
     pub(crate) fn set_raw_sp(&mut self, sp: u64) {
         self.sp = sp;
+    }
+
+    pub(crate) fn raw_cntvct(&self) -> u64 {
+        self.cntvct
+    }
+
+    pub(crate) fn set_raw_cntvct(&mut self, v: u64) {
+        self.cntvct = v;
+    }
+
+    pub fn advance_cntvct(&mut self, ticks: u64) -> u64 {
+        self.cntvct = self.cntvct.wrapping_add(ticks);
+        self.cntvct
     }
 
     pub(crate) fn set_raw_regs(&mut self, regs: [u64; 31]) {

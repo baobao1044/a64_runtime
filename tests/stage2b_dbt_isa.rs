@@ -7,8 +7,8 @@ use a64_runtime::{
     guest_dbt::{
         BitOp, CondSelectOp, DbtEngine, DbtOp, FpArithOp, FpCvtKind, FpRegs, FpUnaryOp,
         IndexExtend, LogicOp, PairMode, ShiftKind, VecCmpOp, VecElemSize, VecLogicOp, VecPermuteOp,
-        VecPostIndex, VecReduceOp, VecRegs, VecShiftOp, decode_dbt, run_dbt_ref,
-        run_dbt_ref_with_fp, run_dbt_ref_with_vec,
+        VecPostIndex, VecReduceOp, VecRegs, VecShiftOp, decode_dbt, decode_dbt_ext, run_dbt_ref,
+        run_dbt_ref_with_fp, run_dbt_ref_with_vec, run_dbt_ref_with_vec_ext,
     },
     guest_decode::{DecodeError, Instruction as BaseIns},
     guest_machine::MachineError,
@@ -5546,3 +5546,171 @@ fn wave18_smulh_umulh_and_neon_ushl_sshl_match_ref() {
     assert_eq!(dvec.hi[7], 0);
     assert_eq!(dvec.hi[3], u64::MAX); // negative i64 >> 64 == -1
 }
+
+#[test]
+fn wave21_vec_load_store_reg_offset_parity_and_reserved_rejection() {
+    // Reject reserved option=000 and unallocated (size != 0, opc >= 2).
+    assert!(matches!(
+        decode_dbt(0x3ce9_0940),
+        Err(DecodeError::ReservedEncoding(_))
+    ));
+    assert!(matches!(
+        decode_dbt(0x7ce9_6940),
+        Err(DecodeError::ReservedEncoding(_))
+    ));
+
+    // Exact BoringSSL ChaCha20 sample 0x3ce9_6940 (LDR Q0, [X10, X9]) + STR Q, LDR/STR D/S/H/B
+    // with LSL, UXTW, SXTW (negative index!), and SXTX.
+    let words = [
+        0x3ce9_6940, // LDR Q0, [X10, X9]             (16B, LSL #0)
+        0x3ca8_7940, // STR Q0, [X10, X8, LSL #4]     (16B, LSL #4 -> +16)
+        0xfc6b_d981, // LDR D1, [X12, W11, SXTW #3]   (8B, SXTW #3, W11=-1 -> X12-8)
+        0xbc69_5942, // LDR S2, [X10, W9, UXTW #2]    (4B, UXTW #2)
+        0x7c69_7943, // LDR H3, [X10, X9, LSL #1]     (2B, LSL #1)
+        0x3c69_6944, // LDR B4, [X10, X9]             (1B, LSL #0)
+        0xbc28_7942, // STR S2, [X10, X8, LSL #2]     (4B store)
+        RET,
+    ];
+    let mut init_mem = [0u8; 64];
+    for (i, slot) in init_mem.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(7).wrapping_add(0x21);
+    }
+    let mut rvec = VecRegs::default();
+    for r in 1..=4 {
+        rvec.hi[r] = u64::MAX; // must be zeroed on B/H/S/D loads!
+    }
+    let mut dvec = rvec;
+    let (mut rcpu, mut rmem) = setup(&words, &init_mem, Nzcv::default());
+    let (mut dcpu, mut dmem) = setup(&words, &init_mem, Nzcv::default());
+
+    for cpu in [&mut rcpu, &mut dcpu] {
+        cpu.write(x(10), Width::X64, DATA);
+        cpu.write(x(12), Width::X64, DATA + 24);
+        cpu.write(x(8), Width::X64, 1);
+        cpu.write(x(9), Width::X64, 3);
+        cpu.write(x(11), Width::X64, 0x1_0000_0000u64 | ((-1i32 as u32) as u64));
+    }
+    let mut engine = DbtEngine::new();
+    run_dbt_ref_with_vec(&mut rcpu, &mut rmem, EXIT, 32, &mut rvec).unwrap();
+    let d = engine
+        .run_with_vec(&mut dcpu, &mut dmem, EXIT, 32, &mut dvec)
+        .unwrap();
+    assert_eq!(d.interpreter_steps, 0);
+    assert_eq!(dvec, rvec);
+    assert_eq!(dcpu, rcpu);
+    for r in 1..=4 {
+        assert_eq!(dvec.hi[r], 0, "high 64 bits of V{r} must zero on sub-128b load");
+    }
+    let mut r_out = [0u8; 64];
+    let mut d_out = [0u8; 64];
+    rmem.read(DATA, &mut r_out).unwrap();
+    dmem.read(DATA, &mut d_out).unwrap();
+    assert_eq!(d_out, r_out);
+}
+
+#[test]
+fn wave21_add_sub_ext_and_prfm_parity_and_reserved_rejection() {
+    // Default strict decode_dbt preserves wave2/wave50/wave52 negative controls, while
+    // decode_dbt_ext enables general ADD/ADDS/SUB/SUBS (extended register) and PRFUM.
+    assert_eq!(decode_dbt(0xcb28_c128), Err(DecodeError::Unsupported(0xcb28_c128)));
+    assert_eq!(decode_dbt(0xf880_0120), Err(DecodeError::Unsupported(0xf880_0120)));
+    assert!(decode_dbt_ext(0xcb28_c128).is_ok());
+    assert!(decode_dbt_ext(0xf880_0120).is_ok());
+    // Reject opt != 00 and imm3 > 4 on ADD/SUB (extended register), plus invalid PRFM reg option.
+    assert!(matches!(
+        decode_dbt_ext(0x8b68_c128),
+        Err(DecodeError::ReservedEncoding(_))
+    ));
+    assert!(matches!(
+        decode_dbt_ext(0xcb28_d528),
+        Err(DecodeError::ReservedEncoding(_))
+    ));
+    assert!(matches!(
+        decode_dbt_ext(0xf8a8_0940),
+        Err(DecodeError::ReservedEncoding(_))
+    ));
+
+    let enc_add_sub_ext =
+        |w64: bool, sub: bool, s: bool, rm: u32, opt: u32, amt: u32, rn: u32, rd: u32| -> u32 {
+            ((w64 as u32) << 31)
+                | ((sub as u32) << 30)
+                | ((s as u32) << 29)
+                | 0x0b20_0000
+                | (rm << 16)
+                | (opt << 13)
+                | (amt << 10)
+                | (rn << 5)
+                | rd
+        };
+
+    let words = [
+        0xcb28_c128,                                       // SUB X8, X9, W8, SXTW #0 (BoringSSL sample)
+        enc_add_sub_ext(true, false, false, 1, 0, 2, 9, 2), // ADD X2, X9, W1, UXTB #2
+        enc_add_sub_ext(true, true, false, 1, 1, 3, 9, 3),  // SUB X3, X9, W1, UXTH #3
+        enc_add_sub_ext(true, false, true, 1, 4, 1, 9, 4),  // ADDS X4, X9, W1, SXTB #1
+        enc_add_sub_ext(true, true, true, 1, 5, 4, 9, 5),   // SUBS X5, X9, W1, SXTH #4
+        enc_add_sub_ext(true, true, true, 8, 6, 0, 8, 31),  // CMP X8, W8, SXTW #0 (Rd=31 -> XZR, SP untouched!)
+        enc_add_sub_ext(true, false, false, 1, 2, 4, 31, 31), // ADD SP, SP, W1, UXTW #4 (Rn=31, Rd=31 -> SP)
+        enc_add_sub_ext(false, false, false, 1, 4, 2, 9, 6),  // ADD W6, W9, W1, SXTB #2
+        enc_add_sub_ext(false, true, true, 1, 0, 1, 9, 7),    // SUBS W7, W9, W1, UXTB #1
+        enc_add_sub_ext(true, false, false, 31, 6, 3, 9, 10), // ADD X10, X9, WZR, SXTW #3 (Rm=31 -> ZR)
+        0xf980_0120,                                       // PRFM PLDL1KEEP, [X9]
+        0xf880_0120,                                       // PRFUM PLDL1KEEP, [X9]
+        0xf8a8_6920,                                       // PRFM PLDL1KEEP, [X9, X8]
+        0xd800_0000,                                       // PRFM PLDL1KEEP, #0
+        0xd53b_e00b,                                       // MRS X11, CNTFRQ_EL0
+        0xd53b_e04c,                                       // MRS X12, CNTVCT_EL0 (+1000)
+        0xd53b_e05f,                                       // MRS XZR, CNTVCT_EL0 (+1000, discard)
+        0xd53b_e04d,                                       // MRS X13, CNTVCT_EL0 (+1000 -> 3000)
+        0xd53b_002e,                                       // MRS X14, CTR_EL0
+        0x5e61_d841,                                       // SCVTF D1, D2 (jemalloc sample)
+        0x7e61_d842,                                       // UCVTF D2, D2
+        0x5e21_d863,                                       // SCVTF S3, S3
+        0x5ee1_b824,                                       // FCVTZS D4, D1
+        0x7ea1_b865,                                       // FCVTZU S5, S3
+        0x9e64_00c1,                                       // FCVTAS X1, D6 (-2.5 -> -3)
+        0x9e65_00e2,                                       // FCVTAU X2, D7 (2.5 -> 3)
+        RET,
+    ];
+    let (mut rcpu, mut rmem) = setup(&words, &[0u8; 64], Nzcv::default());
+    let (mut dcpu, mut dmem) = setup(&words, &[0u8; 64], Nzcv::default());
+    let mut rvec = VecRegs::default();
+    rvec.lo[2] = (-42i64) as u64;
+    rvec.lo[3] = 0xdead_beef_0000_0019;
+    rvec.lo[6] = (-2.5f64).to_bits();
+    rvec.lo[7] = (2.5f64).to_bits();
+    for r in 1..=5 {
+        rvec.hi[r] = u64::MAX;
+    }
+    let mut dvec = rvec;
+    for cpu in [&mut rcpu, &mut dcpu] {
+        cpu.write(x(1), Width::X64, 0xdead_beef_ffff_ff85); // dl=-123 (0x85), dx=-123, edx=-123
+        cpu.write(x(8), Width::X64, 0x7777_7777_ffff_fff0); // W8 = -16
+        cpu.write(x(9), Width::X64, 0x0000_0001_0000_0100);
+        cpu.write(Reg::new(31, Reg31Role::StackPointer).unwrap(), Width::X64, DATA + 32);
+    }
+    let mut engine = DbtEngine::new();
+    engine.set_extended_isa(true);
+    run_dbt_ref_with_vec_ext(&mut rcpu, &mut rmem, EXIT, 64, &mut rvec).unwrap();
+    let d = engine
+        .run_with_vec(&mut dcpu, &mut dmem, EXIT, 64, &mut dvec)
+        .unwrap();
+    assert_eq!(d.interpreter_steps, 0);
+    assert_eq!(dcpu, rcpu);
+    assert_eq!(dvec, rvec);
+    assert_eq!(dvec.lo[1], (-42.0f64).to_bits());
+    assert_eq!(dvec.lo[4], (-42i64) as u64);
+    assert_eq!(dvec.lo[5], 25);
+    assert_eq!(dcpu.read(x(1), Width::X64), (-3i64) as u64);
+    assert_eq!(dcpu.read(x(2), Width::X64), 3);
+    for r in 1..=5 {
+        assert_eq!(dvec.hi[r], 0);
+    }
+    // SUB X8, 0x1_0000_0100, (-16) == 0x1_0000_0110
+    assert_eq!(dcpu.read(x(8), Width::X64), 0x0000_0001_0000_0110);
+    assert_eq!(dcpu.read(x(11), Width::X64), 1_000_000_000);
+    assert_eq!(dcpu.read(x(12), Width::X64), 1_000);
+    assert_eq!(dcpu.read(x(13), Width::X64), 3_000);
+    assert_eq!(dcpu.read(x(14), Width::X64), 0x8444_c004);
+}
+

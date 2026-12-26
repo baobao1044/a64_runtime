@@ -28,6 +28,9 @@ pub const TRAP_PAGE_LEN: usize = 8192;
 pub const JNI_ENV_ADDR: u64 = 0x2000_0000;
 pub const JNI_TABLE_ADDR: u64 = 0x2000_1000;
 pub const JNI_TABLE_SLOTS: usize = 256;
+pub const JAVA_VM_ADDR: u64 = 0x2000_4000;
+pub const JAVA_VM_TABLE_ADDR: u64 = 0x2000_5000;
+pub const JAVA_VM_TABLE_SLOTS: usize = 8;
 pub const RUNTIME_DATA_ADDR: u64 = 0x2000_2000;
 pub const RUNTIME_DATA_LEN: usize = 4096;
 pub const ERRNO_ADDR: u64 = RUNTIME_DATA_ADDR;
@@ -39,13 +42,14 @@ const DL_PHDR_NAME_ADDR: u64 = RUNTIME_DATA_ADDR + 0x280;
 const DL_PHDR_NAME_LEN: usize = 128;
 pub const STACK_CHK_GUARD_ADDR: u64 = RUNTIME_DATA_ADDR + 0x300;
 const STACK_CHK_GUARD_CANARY: u64 = 0x5a3c_9e17_2b4d_8f01;
-pub const STDIO_SF_ADDR: u64 = RUNTIME_DATA_ADDR + 0x310;
 const STATIC_TM_ADDR: u64 = RUNTIME_DATA_ADDR + 0x340;
 const STATIC_STRERROR_ADDR: u64 = RUNTIME_DATA_ADDR + 0x380;
 const EMPTY_ENVIRON_ADDR: u64 = RUNTIME_DATA_ADDR + 0x3c0;
 pub const STDIN_PTR_ADDR: u64 = RUNTIME_DATA_ADDR + 0x3d0;
 pub const STDOUT_PTR_ADDR: u64 = RUNTIME_DATA_ADDR + 0x3d8;
 pub const STDERR_PTR_ADDR: u64 = RUNTIME_DATA_ADDR + 0x3e0;
+pub const STDIO_SF_ADDR: u64 = RUNTIME_DATA_ADDR + 0x500;
+const BIONIC_LP64_SFILE_STRIDE: u64 = 152;
 pub const NDK_CONST_ADDR: u64 = 0x2000_3000;
 pub const NDK_CONST_LEN: usize = 4096;
 const IN6ADDR_ANY_ADDR: u64 = NDK_CONST_ADDR;
@@ -70,8 +74,8 @@ const ASTATUS_ERR_HANDLE: u64 = 0x4F00_0002;
 pub const ENOTTY: i32 = 25;
 const STDIO_HANDLE_BASE: u64 = 0x4E00_0001;
 const MAX_STDIO_STREAMS: usize = 32;
-const ENV_BUF_ADDR: u64 = RUNTIME_DATA_ADDR + 0x400;
-const ENV_BUF_LEN: usize = RUNTIME_DATA_LEN - 0x400;
+const ENV_BUF_ADDR: u64 = RUNTIME_DATA_ADDR + 0x700;
+const ENV_BUF_LEN: usize = RUNTIME_DATA_LEN - 0x700;
 pub const STACK_BASE: u64 = 0x6000_0000;
 pub const STACK_SIZE: usize = 64 * 1024;
 pub const STACK_TOP: u64 = STACK_BASE + STACK_SIZE as u64;
@@ -81,7 +85,7 @@ pub const HEAP_SPAN: u64 = 0x0010_0000;
 pub const BRK_BASE: u64 = HEAP_BASE + HEAP_SPAN;
 pub const BRK_MAX_SPAN: u64 = 256 * 1024;
 pub const MMAP_BASE: u64 = BRK_BASE + BRK_MAX_SPAN;
-pub const MMAP_SPAN: u64 = 2 * 1024 * 1024;
+pub const MMAP_SPAN: u64 = 64 * 1024 * 1024;
 
 // Linux AArch64 errno constants
 pub const EPERM: i32 = 1;
@@ -276,6 +280,7 @@ pub const PROT_EXEC: u64 = 4;
 pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
+pub const MAP_NORESERVE: u64 = 0x4000;
 
 pub const DEFAULT_PID: u64 = 1000;
 pub const DEFAULT_PPID: u64 = 1;
@@ -283,33 +288,139 @@ pub const DEFAULT_TID: u64 = 1000;
 pub const DEFAULT_UID: u64 = 10_000;
 pub const DEFAULT_GID: u64 = 10_000;
 
+pub const JNI_VERSION_1_1: u32 = 0x0001_0001;
+pub const JNI_VERSION_1_2: u32 = 0x0001_0002;
+pub const JNI_VERSION_1_4: u32 = 0x0001_0004;
 pub const JNI_VERSION_1_6: u32 = 0x0001_0006;
+
+pub const JNI_OK: i32 = 0;
+pub const JNI_ERR: i32 = -1;
+pub const JNI_EDETACHED: i32 = -2;
+pub const JNI_EVERSION: i32 = -3;
+
+pub const JAVA_VM_SLOT_DESTROY_JAVA_VM: usize = 3;
+pub const JAVA_VM_SLOT_ATTACH_CURRENT_THREAD: usize = 4;
+pub const JAVA_VM_SLOT_DETACH_CURRENT_THREAD: usize = 5;
+pub const JAVA_VM_SLOT_GET_ENV: usize = 6;
+pub const JAVA_VM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON: usize = 7;
 
 pub const JNI_SLOT_GET_VERSION: usize = 4;
 pub const JNI_SLOT_FIND_CLASS: usize = 6;
+pub const JNI_SLOT_THROW: usize = 13;
 pub const JNI_SLOT_THROW_NEW: usize = 14;
+pub const JNI_SLOT_EXCEPTION_OCCURRED: usize = 15;
+pub const JNI_SLOT_EXCEPTION_DESCRIBE: usize = 16;
 pub const JNI_SLOT_EXCEPTION_CLEAR: usize = 17;
+pub const JNI_SLOT_PUSH_LOCAL_FRAME: usize = 19;
+pub const JNI_SLOT_POP_LOCAL_FRAME: usize = 20;
+pub const JNI_SLOT_NEW_GLOBAL_REF: usize = 21;
+pub const JNI_SLOT_DELETE_GLOBAL_REF: usize = 22;
+pub const JNI_SLOT_DELETE_LOCAL_REF: usize = 23;
+pub const JNI_SLOT_IS_SAME_OBJECT: usize = 24;
+pub const JNI_SLOT_NEW_LOCAL_REF: usize = 25;
+pub const JNI_SLOT_ENSURE_LOCAL_CAPACITY: usize = 26;
+pub const JNI_SLOT_GET_OBJECT_CLASS: usize = 31;
 pub const JNI_SLOT_GET_METHOD_ID: usize = 33;
+pub const JNI_SLOT_CALL_OBJECT_METHOD: usize = 34;
+pub const JNI_SLOT_CALL_OBJECT_METHOD_V: usize = 35;
+pub const JNI_SLOT_CALL_OBJECT_METHOD_A: usize = 36;
+pub const JNI_SLOT_CALL_BOOLEAN_METHOD: usize = 37;
+pub const JNI_SLOT_CALL_BOOLEAN_METHOD_V: usize = 38;
+pub const JNI_SLOT_CALL_BOOLEAN_METHOD_A: usize = 39;
 pub const JNI_SLOT_CALL_INT_METHOD: usize = 49;
+pub const JNI_SLOT_CALL_INT_METHOD_V: usize = 50;
+pub const JNI_SLOT_CALL_INT_METHOD_A: usize = 51;
+pub const JNI_SLOT_CALL_LONG_METHOD: usize = 52;
+pub const JNI_SLOT_CALL_LONG_METHOD_V: usize = 53;
+pub const JNI_SLOT_CALL_LONG_METHOD_A: usize = 54;
+pub const JNI_SLOT_CALL_VOID_METHOD: usize = 61;
+pub const JNI_SLOT_CALL_VOID_METHOD_V: usize = 62;
+pub const JNI_SLOT_CALL_VOID_METHOD_A: usize = 63;
+pub const JNI_SLOT_GET_FIELD_ID: usize = 94;
+pub const JNI_SLOT_GET_OBJECT_FIELD: usize = 95;
+pub const JNI_SLOT_GET_BOOLEAN_FIELD: usize = 96;
+pub const JNI_SLOT_GET_BYTE_FIELD: usize = 97;
+pub const JNI_SLOT_GET_CHAR_FIELD: usize = 98;
+pub const JNI_SLOT_GET_SHORT_FIELD: usize = 99;
+pub const JNI_SLOT_GET_INT_FIELD: usize = 100;
+pub const JNI_SLOT_GET_LONG_FIELD: usize = 101;
+pub const JNI_SLOT_GET_FLOAT_FIELD: usize = 102;
+pub const JNI_SLOT_GET_DOUBLE_FIELD: usize = 103;
+pub const JNI_SLOT_SET_OBJECT_FIELD: usize = 104;
+pub const JNI_SLOT_SET_BOOLEAN_FIELD: usize = 105;
+pub const JNI_SLOT_SET_BYTE_FIELD: usize = 106;
+pub const JNI_SLOT_SET_CHAR_FIELD: usize = 107;
+pub const JNI_SLOT_SET_SHORT_FIELD: usize = 108;
+pub const JNI_SLOT_SET_INT_FIELD: usize = 109;
+pub const JNI_SLOT_SET_LONG_FIELD: usize = 110;
+pub const JNI_SLOT_SET_FLOAT_FIELD: usize = 111;
+pub const JNI_SLOT_SET_DOUBLE_FIELD: usize = 112;
 pub const JNI_SLOT_GET_STATIC_METHOD_ID: usize = 113;
+pub const JNI_SLOT_CALL_STATIC_OBJECT_METHOD: usize = 114;
+pub const JNI_SLOT_CALL_STATIC_OBJECT_METHOD_V: usize = 115;
+pub const JNI_SLOT_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+pub const JNI_SLOT_CALL_STATIC_BOOLEAN_METHOD: usize = 117;
+pub const JNI_SLOT_CALL_STATIC_BOOLEAN_METHOD_V: usize = 118;
+pub const JNI_SLOT_CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
 pub const JNI_SLOT_CALL_STATIC_INT_METHOD: usize = 129;
+pub const JNI_SLOT_CALL_STATIC_INT_METHOD_V: usize = 130;
+pub const JNI_SLOT_CALL_STATIC_INT_METHOD_A: usize = 131;
+pub const JNI_SLOT_CALL_STATIC_LONG_METHOD: usize = 132;
+pub const JNI_SLOT_CALL_STATIC_LONG_METHOD_V: usize = 133;
+pub const JNI_SLOT_CALL_STATIC_LONG_METHOD_A: usize = 134;
+pub const JNI_SLOT_CALL_STATIC_VOID_METHOD: usize = 141;
+pub const JNI_SLOT_CALL_STATIC_VOID_METHOD_V: usize = 142;
+pub const JNI_SLOT_CALL_STATIC_VOID_METHOD_A: usize = 143;
+pub const JNI_SLOT_GET_STATIC_FIELD_ID: usize = 144;
+pub const JNI_SLOT_GET_STATIC_OBJECT_FIELD: usize = 145;
+pub const JNI_SLOT_GET_STATIC_BOOLEAN_FIELD: usize = 146;
+pub const JNI_SLOT_GET_STATIC_BYTE_FIELD: usize = 147;
+pub const JNI_SLOT_GET_STATIC_CHAR_FIELD: usize = 148;
+pub const JNI_SLOT_GET_STATIC_SHORT_FIELD: usize = 149;
+pub const JNI_SLOT_GET_STATIC_INT_FIELD: usize = 150;
+pub const JNI_SLOT_GET_STATIC_LONG_FIELD: usize = 151;
+pub const JNI_SLOT_GET_STATIC_FLOAT_FIELD: usize = 152;
+pub const JNI_SLOT_GET_STATIC_DOUBLE_FIELD: usize = 153;
+pub const JNI_SLOT_SET_STATIC_OBJECT_FIELD: usize = 154;
+pub const JNI_SLOT_SET_STATIC_BOOLEAN_FIELD: usize = 155;
+pub const JNI_SLOT_SET_STATIC_BYTE_FIELD: usize = 156;
+pub const JNI_SLOT_SET_STATIC_CHAR_FIELD: usize = 157;
+pub const JNI_SLOT_SET_STATIC_SHORT_FIELD: usize = 158;
+pub const JNI_SLOT_SET_STATIC_INT_FIELD: usize = 159;
+pub const JNI_SLOT_SET_STATIC_LONG_FIELD: usize = 160;
+pub const JNI_SLOT_SET_STATIC_FLOAT_FIELD: usize = 161;
+pub const JNI_SLOT_SET_STATIC_DOUBLE_FIELD: usize = 162;
+pub const JNI_SLOT_NEW_STRING: usize = 163;
+pub const JNI_SLOT_GET_STRING_LENGTH: usize = 164;
+pub const JNI_SLOT_GET_STRING_CHARS: usize = 165;
+pub const JNI_SLOT_RELEASE_STRING_CHARS: usize = 166;
 pub const JNI_SLOT_NEW_STRING_UTF: usize = 167;
+pub const JNI_SLOT_GET_STRING_UTF_LENGTH: usize = 168;
 pub const JNI_SLOT_GET_STRING_UTF_CHARS: usize = 169;
 pub const JNI_SLOT_RELEASE_STRING_UTF_CHARS: usize = 170;
 pub const JNI_SLOT_REGISTER_NATIVES: usize = 215;
+pub const JNI_SLOT_UNREGISTER_NATIVES: usize = 216;
+pub const JNI_SLOT_GET_JAVA_VM: usize = 219;
+pub const JNI_SLOT_GET_STRING_REGION: usize = 220;
+pub const JNI_SLOT_GET_STRING_UTF_REGION: usize = 221;
 pub const JNI_SLOT_EXCEPTION_CHECK: usize = 228;
+pub const JNI_SLOT_GET_OBJECT_REF_TYPE: usize = 232;
 
 const PAGE: u64 = 4096;
 const MAX_STRLEN_BYTES: usize = 4096;
-const MAX_MEMSET_BYTES: usize = 4096;
+const MAX_MEMSET_BYTES: usize = 8 * 1024 * 1024;
 const MAX_JSTRINGS: usize = 256;
 const MAX_MUTEXES: usize = 256;
 const MAX_CONDS: usize = 256;
 const MAX_TSD_KEYS: usize = 128;
-const MAX_REGISTER_NATIVES: usize = 64;
+const MAX_REGISTER_NATIVES: usize = 512;
 const MAX_WRITE_BYTES: usize = 4096;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
-const MAX_MMAP_SINGLE_BYTES: u64 = 1024 * 1024;
+const MAX_MMAP_SINGLE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JARRAYS: usize = 256;
+const MAX_JARRAY_BYTES: usize = 256 * 1024;
+const MAX_JARRAY_ELEMS: usize = 65_536;
+const MAX_JOBJECTS: usize = 1024;
 const MAX_VFS_PATH_BYTES: usize = 256;
 const MAX_VFS_FILES: usize = 64;
 const MAX_VFS_FILE_BYTES: usize = 64 * 1024;
@@ -331,7 +442,7 @@ const SEM_MAGIC_ACTIVE: u32 = 0x5345_4D41;
 const SEM_MAGIC_DESTROYED: u32 = 0xDEAD_5345;
 const MAX_LOG_ENTRIES: usize = 128;
 const MAX_LOG_MSG_BYTES: usize = 1024;
-const MAX_ATEXIT_ENTRIES: usize = 64;
+const MAX_ATEXIT_ENTRIES: usize = 4096;
 const MAX_THREADS: usize = 8;
 const THREAD_STACK_BYTES: u64 = 4096;
 // Private guest VA, outside the guest mmap/brk windows. Only actual TLS
@@ -351,6 +462,11 @@ const DEFAULT_AT_RANDOM: [u8; 16] = [
 const JSTRING_HANDLE_BASE: u64 = 0x4000_0001;
 const JCLASS_HANDLE_BASE: u64 = 0x4100_0001;
 const JMETHOD_HANDLE_BASE: u64 = 0x4200_0001;
+const JFIELD_HANDLE_BASE: u64 = 0x4300_0001;
+const JTHROWABLE_HANDLE_BASE: u64 = 0x4400_0001;
+const JARRAY_HANDLE_BASE: u64 = 0x4500_0001;
+const JOBJECT_HANDLE_BASE: u64 = 0x4600_0001;
+const JDIRECT_BUF_HANDLE_BASE: u64 = 0x4700_0001;
 const MUTEX_MAGIC_UNLOCKED: u32 = 0x504D_5458;
 const MUTEX_MAGIC_LOCKED: u32 = 0x504D_544C;
 const MUTEX_MAGIC_DESTROYED: u32 = 0xDEAD_4D58;
@@ -916,10 +1032,67 @@ pub enum TrapId {
     LibmRemainder = 539,
     LibmIlogbf = 540,
     LibmPowl = 541,
+    // Wave 21: Guest JavaVM* (JNIInvokeInterface) & JNI_OnLoad / extended JNINativeInterface traps
+    JavaVmUnimplemented = 542,
+    JavaVmDestroyJavaVm = 543,
+    JavaVmAttachCurrentThread = 544,
+    JavaVmDetachCurrentThread = 545,
+    JavaVmGetEnv = 546,
+    JavaVmAttachCurrentThreadAsDaemon = 547,
+    JniGetJavaVm = 548,
+    JniExceptionOccurred = 549,
+    JniExceptionDescribe = 550,
+    JniPushLocalFrame = 551,
+    JniPopLocalFrame = 552,
+    JniNewGlobalRef = 553,
+    JniDeleteGlobalRef = 554,
+    JniDeleteLocalRef = 555,
+    JniIsSameObject = 556,
+    JniNewLocalRef = 557,
+    JniEnsureLocalCapacity = 558,
+    JniGetObjectClass = 559,
+    JniCallVoidMethod = 560,
+    JniCallStaticVoidMethod = 561,
+    JniGetFieldId = 562,
+    JniGetField = 563,
+    JniGetStaticFieldId = 564,
+    JniGetStaticField = 565,
+    JniGetStringUtfLength = 566,
+    JniUnregisterNatives = 567,
+    JniGetObjectRefType = 568,
+    JniThrow = 569,
+    JniSetField = 570,
+    JniSetStaticField = 571,
+    JniNewString = 572,
+    JniGetStringLength = 573,
+    JniGetStringChars = 574,
+    JniReleaseStringChars = 575,
+    JniGetStringRegion = 576,
+    JniGetStringUtfRegion = 577,
+    JniGetSuperclass = 578,
+    JniIsAssignableFrom = 579,
+    JniNewObject = 580,
+    JniIsInstanceOf = 581,
+    JniGetArrayLength = 582,
+    JniNewObjectArray = 583,
+    JniGetObjectArrayElement = 584,
+    JniSetObjectArrayElement = 585,
+    JniNewPrimArray1 = 586,
+    JniNewPrimArray2 = 587,
+    JniNewPrimArray4 = 588,
+    JniNewPrimArray8 = 589,
+    JniGetPrimArrayElements = 590,
+    JniReleasePrimArrayElements = 591,
+    JniGetPrimArrayRegion = 592,
+    JniSetPrimArrayRegion = 593,
+    JniMonitorOp = 594,
+    JniNewDirectByteBuffer = 595,
+    JniGetDirectBufferAddress = 596,
+    JniGetDirectBufferCapacity = 597,
 }
 
 impl TrapId {
-    const ALL: [Self; 541] = [
+    const ALL: [Self; 597] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1461,6 +1634,62 @@ impl TrapId {
         Self::LibmRemainder,
         Self::LibmIlogbf,
         Self::LibmPowl,
+        Self::JavaVmUnimplemented,
+        Self::JavaVmDestroyJavaVm,
+        Self::JavaVmAttachCurrentThread,
+        Self::JavaVmDetachCurrentThread,
+        Self::JavaVmGetEnv,
+        Self::JavaVmAttachCurrentThreadAsDaemon,
+        Self::JniGetJavaVm,
+        Self::JniExceptionOccurred,
+        Self::JniExceptionDescribe,
+        Self::JniPushLocalFrame,
+        Self::JniPopLocalFrame,
+        Self::JniNewGlobalRef,
+        Self::JniDeleteGlobalRef,
+        Self::JniDeleteLocalRef,
+        Self::JniIsSameObject,
+        Self::JniNewLocalRef,
+        Self::JniEnsureLocalCapacity,
+        Self::JniGetObjectClass,
+        Self::JniCallVoidMethod,
+        Self::JniCallStaticVoidMethod,
+        Self::JniGetFieldId,
+        Self::JniGetField,
+        Self::JniGetStaticFieldId,
+        Self::JniGetStaticField,
+        Self::JniGetStringUtfLength,
+        Self::JniUnregisterNatives,
+        Self::JniGetObjectRefType,
+        Self::JniThrow,
+        Self::JniSetField,
+        Self::JniSetStaticField,
+        Self::JniNewString,
+        Self::JniGetStringLength,
+        Self::JniGetStringChars,
+        Self::JniReleaseStringChars,
+        Self::JniGetStringRegion,
+        Self::JniGetStringUtfRegion,
+        Self::JniGetSuperclass,
+        Self::JniIsAssignableFrom,
+        Self::JniNewObject,
+        Self::JniIsInstanceOf,
+        Self::JniGetArrayLength,
+        Self::JniNewObjectArray,
+        Self::JniGetObjectArrayElement,
+        Self::JniSetObjectArrayElement,
+        Self::JniNewPrimArray1,
+        Self::JniNewPrimArray2,
+        Self::JniNewPrimArray4,
+        Self::JniNewPrimArray8,
+        Self::JniGetPrimArrayElements,
+        Self::JniReleasePrimArrayElements,
+        Self::JniGetPrimArrayRegion,
+        Self::JniSetPrimArrayRegion,
+        Self::JniMonitorOp,
+        Self::JniNewDirectByteBuffer,
+        Self::JniGetDirectBufferAddress,
+        Self::JniGetDirectBufferCapacity,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -2006,6 +2235,62 @@ impl TrapId {
             539 => Some(Self::LibmRemainder),
             540 => Some(Self::LibmIlogbf),
             541 => Some(Self::LibmPowl),
+            542 => Some(Self::JavaVmUnimplemented),
+            543 => Some(Self::JavaVmDestroyJavaVm),
+            544 => Some(Self::JavaVmAttachCurrentThread),
+            545 => Some(Self::JavaVmDetachCurrentThread),
+            546 => Some(Self::JavaVmGetEnv),
+            547 => Some(Self::JavaVmAttachCurrentThreadAsDaemon),
+            548 => Some(Self::JniGetJavaVm),
+            549 => Some(Self::JniExceptionOccurred),
+            550 => Some(Self::JniExceptionDescribe),
+            551 => Some(Self::JniPushLocalFrame),
+            552 => Some(Self::JniPopLocalFrame),
+            553 => Some(Self::JniNewGlobalRef),
+            554 => Some(Self::JniDeleteGlobalRef),
+            555 => Some(Self::JniDeleteLocalRef),
+            556 => Some(Self::JniIsSameObject),
+            557 => Some(Self::JniNewLocalRef),
+            558 => Some(Self::JniEnsureLocalCapacity),
+            559 => Some(Self::JniGetObjectClass),
+            560 => Some(Self::JniCallVoidMethod),
+            561 => Some(Self::JniCallStaticVoidMethod),
+            562 => Some(Self::JniGetFieldId),
+            563 => Some(Self::JniGetField),
+            564 => Some(Self::JniGetStaticFieldId),
+            565 => Some(Self::JniGetStaticField),
+            566 => Some(Self::JniGetStringUtfLength),
+            567 => Some(Self::JniUnregisterNatives),
+            568 => Some(Self::JniGetObjectRefType),
+            569 => Some(Self::JniThrow),
+            570 => Some(Self::JniSetField),
+            571 => Some(Self::JniSetStaticField),
+            572 => Some(Self::JniNewString),
+            573 => Some(Self::JniGetStringLength),
+            574 => Some(Self::JniGetStringChars),
+            575 => Some(Self::JniReleaseStringChars),
+            576 => Some(Self::JniGetStringRegion),
+            577 => Some(Self::JniGetStringUtfRegion),
+            578 => Some(Self::JniGetSuperclass),
+            579 => Some(Self::JniIsAssignableFrom),
+            580 => Some(Self::JniNewObject),
+            581 => Some(Self::JniIsInstanceOf),
+            582 => Some(Self::JniGetArrayLength),
+            583 => Some(Self::JniNewObjectArray),
+            584 => Some(Self::JniGetObjectArrayElement),
+            585 => Some(Self::JniSetObjectArrayElement),
+            586 => Some(Self::JniNewPrimArray1),
+            587 => Some(Self::JniNewPrimArray2),
+            588 => Some(Self::JniNewPrimArray4),
+            589 => Some(Self::JniNewPrimArray8),
+            590 => Some(Self::JniGetPrimArrayElements),
+            591 => Some(Self::JniReleasePrimArrayElements),
+            592 => Some(Self::JniGetPrimArrayRegion),
+            593 => Some(Self::JniSetPrimArrayRegion),
+            594 => Some(Self::JniMonitorOp),
+            595 => Some(Self::JniNewDirectByteBuffer),
+            596 => Some(Self::JniGetDirectBufferAddress),
+            597 => Some(Self::JniGetDirectBufferCapacity),
             _ => None,
         }
     }
@@ -2029,10 +2314,14 @@ pub enum BridgeError {
     Pc(PcError),
     UnexpectedTrap { pc: u64, imm: u16 },
     UnimplementedJniSlot,
+    UnimplementedJavaVmSlot,
     InvalidJniEnv(u64),
+    InvalidJavaVm(u64),
+    InvalidJniOnLoadVersion(u32),
     InvalidJString(u64),
     InvalidJClass(u64),
     InvalidMethodId(u64),
+    InvalidFieldId(u64),
     InvalidReleaseChars { jstr: u64, ptr: u64 },
     InvalidUtf8,
     StringLimit,
@@ -2053,10 +2342,16 @@ impl fmt::Display for BridgeError {
                 write!(f, "unexpected guest BRK #{imm} at {pc:#x}")
             }
             Self::UnimplementedJniSlot => f.write_str("called unmodeled JNINativeInterface slot"),
+            Self::UnimplementedJavaVmSlot => f.write_str("called unmodeled JNIInvokeInterface slot"),
             Self::InvalidJniEnv(p) => write!(f, "invalid JNIEnv pointer {p:#x}"),
+            Self::InvalidJavaVm(p) => write!(f, "invalid JavaVM pointer {p:#x}"),
+            Self::InvalidJniOnLoadVersion(v) => {
+                write!(f, "JNI_OnLoad returned unsupported JNI version {v:#x}")
+            }
             Self::InvalidJString(h) => write!(f, "invalid jstring handle {h:#x}"),
             Self::InvalidJClass(h) => write!(f, "invalid jclass handle {h:#x}"),
             Self::InvalidMethodId(h) => write!(f, "invalid jmethodID handle {h:#x}"),
+            Self::InvalidFieldId(h) => write!(f, "invalid jfieldID handle {h:#x}"),
             Self::InvalidReleaseChars { jstr, ptr } => {
                 write!(
                     f,
@@ -2113,10 +2408,22 @@ pub struct BridgeOutcome {
     pub live_alloc_count: usize,
 }
 
+#[derive(Debug, Clone)]
+enum JArrayData {
+    Objects(Vec<u64>),
+    Prim {
+        len: usize,
+        elem_size: usize,
+        bytes: Vec<u8>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MutexState {
     locked: bool,
     owner_tid: u64,
+    recursive: bool,
+    count: u32,
 }
 
 /// Host callback invoked by guest `CallIntMethod` / `CallStaticIntMethod`.
@@ -2501,6 +2808,7 @@ pub struct BionicJniBridge {
     arena: GuestArena,
     engine: DbtEngine,
     gles_float_abi: GlesFloatAbi,
+    libm_aapcs64: bool,
     sinf_aapcs64: bool,
     fmodf_aapcs64: bool,
     uniform_1f_aapcs64: bool,
@@ -2516,12 +2824,30 @@ pub struct BionicJniBridge {
     jstrings: BTreeMap<u64, String>,
     next_jstring: u64,
     utf_pins: Vec<(u64, u64)>,
+    utf16_pins: Vec<(u64, u64)>,
+    jarrays: BTreeMap<u64, JArrayData>,
+    next_jarray: u64,
+    array_pins: Vec<(u64, u64)>,
+    jobjects: BTreeMap<u64, u64>,
+    next_jobject: u64,
+    jdirect_bufs: BTreeMap<u64, (u64, u64)>,
+    next_jdirect_buf: u64,
     jclasses: BTreeMap<u64, String>,
     jclass_by_name: BTreeMap<String, u64>,
     next_jclass: u64,
     jmethods: BTreeMap<u64, JniMethodEntry>,
     jmethod_lookup: BTreeMap<(u64, String, String, bool), u64>,
     next_jmethod: u64,
+    jfields: BTreeMap<u64, (u64, bool)>,
+    jfield_lookup: BTreeMap<(u64, String, String, bool), u64>,
+    jfield_values: BTreeMap<(u64, u64), u64>,
+    next_jfield: u64,
+    global_refs: BTreeMap<u64, usize>,
+    jvm_thread_attached: bool,
+    auto_resolve_jni_metadata: bool,
+    defer_background_pthreads: bool,
+    allow_static_pthread_initializers: bool,
+    deferred_threads: Vec<(u64, u64, u64)>,
     pending_exception: Option<(String, String)>,
     registered_natives: BTreeMap<(String, String, String), u64>,
     alloc_sizes: BTreeMap<u64, u64>,
@@ -2532,6 +2858,7 @@ pub struct BionicJniBridge {
     next_thread_id: u64,
     thread_name: String,
     tsd_keys: BTreeSet<u32>,
+    tsd_destructors: BTreeMap<u32, u64>,
     // Values belong to the current logical guest pthread, not to ELF PT_TLS.
     tsd_values: BTreeMap<u32, u64>,
     next_tls_key: u32,
@@ -2781,6 +3108,31 @@ fn is_writable_vfs_prefix(norm_path: &str) -> bool {
     norm_path.starts_with("/data/")
         || norm_path.starts_with("/tmp/")
         || norm_path.starts_with("/cache/")
+}
+
+fn read_aarch64_va_list_args(mem: &GuestMemory, va_list_ptr: u64) -> Option<[u64; 6]> {
+    if va_list_ptr == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    mem.read(va_list_ptr, &mut raw).ok()?;
+    let mut stack = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let gr_top = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mut gr_offs = i32::from_le_bytes(raw[24..28].try_into().unwrap());
+    let mut out = [0u64; 6];
+    for slot in &mut out {
+        let addr = if gr_offs < 0 {
+            let a = gr_top.wrapping_add(gr_offs as i64 as u64);
+            gr_offs = gr_offs.saturating_add(8);
+            a
+        } else {
+            let a = stack;
+            stack = stack.wrapping_add(8);
+            a
+        };
+        *slot = mem.read_u64(addr).unwrap_or(0);
+    }
+    Some(out)
 }
 
 fn format_android_log(mem: &GuestMemory, fmt: &str, args: &[u64]) -> String {
@@ -5408,24 +5760,106 @@ impl BionicJniBridge {
             .memory
             .map(TRAP_BASE, TRAP_PAGE_LEN, Perms::EXECUTE, &trap_code)?;
 
-        // 2. Map JNINativeInterface table, JNIEnv struct (Perms::READ), and runtime state page (RW).
+        // 2. Map JNINativeInterface table, JNIEnv struct, JNIInvokeInterface table, JavaVM struct (Perms::READ), and runtime state page (RW).
         let unimpl = TrapId::JniUnimplemented.stub_addr();
         let mut table = Vec::with_capacity(JNI_TABLE_SLOTS * 8);
         for slot in 0..JNI_TABLE_SLOTS {
             let target = match slot {
                 JNI_SLOT_GET_VERSION => TrapId::JniGetVersion.stub_addr(),
                 JNI_SLOT_FIND_CLASS => TrapId::JniFindClass.stub_addr(),
+                10 => TrapId::JniGetSuperclass.stub_addr(),
+                11 => TrapId::JniIsAssignableFrom.stub_addr(),
+                JNI_SLOT_THROW => TrapId::JniThrow.stub_addr(),
                 JNI_SLOT_THROW_NEW => TrapId::JniThrowNew.stub_addr(),
+                JNI_SLOT_EXCEPTION_OCCURRED => TrapId::JniExceptionOccurred.stub_addr(),
+                JNI_SLOT_EXCEPTION_DESCRIBE => TrapId::JniExceptionDescribe.stub_addr(),
                 JNI_SLOT_EXCEPTION_CLEAR => TrapId::JniExceptionClear.stub_addr(),
+                JNI_SLOT_PUSH_LOCAL_FRAME => TrapId::JniPushLocalFrame.stub_addr(),
+                JNI_SLOT_POP_LOCAL_FRAME => TrapId::JniPopLocalFrame.stub_addr(),
+                JNI_SLOT_NEW_GLOBAL_REF | 226 => TrapId::JniNewGlobalRef.stub_addr(),
+                JNI_SLOT_DELETE_GLOBAL_REF | 227 => TrapId::JniDeleteGlobalRef.stub_addr(),
+                JNI_SLOT_DELETE_LOCAL_REF => TrapId::JniDeleteLocalRef.stub_addr(),
+                JNI_SLOT_IS_SAME_OBJECT => TrapId::JniIsSameObject.stub_addr(),
+                JNI_SLOT_NEW_LOCAL_REF => TrapId::JniNewLocalRef.stub_addr(),
+                JNI_SLOT_ENSURE_LOCAL_CAPACITY => TrapId::JniEnsureLocalCapacity.stub_addr(),
+                27..=30 => TrapId::JniNewObject.stub_addr(),
+                JNI_SLOT_GET_OBJECT_CLASS => TrapId::JniGetObjectClass.stub_addr(),
+                32 => TrapId::JniIsInstanceOf.stub_addr(),
                 JNI_SLOT_GET_METHOD_ID => TrapId::JniGetMethodId.stub_addr(),
-                JNI_SLOT_CALL_INT_METHOD => TrapId::JniCallIntMethod.stub_addr(),
+                34..=60 | 64..=90 => TrapId::JniCallIntMethod.stub_addr(),
+                61..=63 | 91..=93 => TrapId::JniCallVoidMethod.stub_addr(),
+                JNI_SLOT_GET_FIELD_ID => TrapId::JniGetFieldId.stub_addr(),
+                JNI_SLOT_GET_OBJECT_FIELD
+                | JNI_SLOT_GET_BOOLEAN_FIELD
+                | JNI_SLOT_GET_BYTE_FIELD
+                | JNI_SLOT_GET_CHAR_FIELD
+                | JNI_SLOT_GET_SHORT_FIELD
+                | JNI_SLOT_GET_INT_FIELD
+                | JNI_SLOT_GET_LONG_FIELD
+                | JNI_SLOT_GET_FLOAT_FIELD
+                | JNI_SLOT_GET_DOUBLE_FIELD => TrapId::JniGetField.stub_addr(),
+                JNI_SLOT_SET_OBJECT_FIELD
+                | JNI_SLOT_SET_BOOLEAN_FIELD
+                | JNI_SLOT_SET_BYTE_FIELD
+                | JNI_SLOT_SET_CHAR_FIELD
+                | JNI_SLOT_SET_SHORT_FIELD
+                | JNI_SLOT_SET_INT_FIELD
+                | JNI_SLOT_SET_LONG_FIELD
+                | JNI_SLOT_SET_FLOAT_FIELD
+                | JNI_SLOT_SET_DOUBLE_FIELD => TrapId::JniSetField.stub_addr(),
                 JNI_SLOT_GET_STATIC_METHOD_ID => TrapId::JniGetStaticMethodId.stub_addr(),
-                JNI_SLOT_CALL_STATIC_INT_METHOD => TrapId::JniCallStaticIntMethod.stub_addr(),
+                114..=140 => TrapId::JniCallStaticIntMethod.stub_addr(),
+                141..=143 => TrapId::JniCallStaticVoidMethod.stub_addr(),
+                JNI_SLOT_GET_STATIC_FIELD_ID => TrapId::JniGetStaticFieldId.stub_addr(),
+                JNI_SLOT_GET_STATIC_OBJECT_FIELD
+                | JNI_SLOT_GET_STATIC_BOOLEAN_FIELD
+                | JNI_SLOT_GET_STATIC_BYTE_FIELD
+                | JNI_SLOT_GET_STATIC_CHAR_FIELD
+                | JNI_SLOT_GET_STATIC_SHORT_FIELD
+                | JNI_SLOT_GET_STATIC_INT_FIELD
+                | JNI_SLOT_GET_STATIC_LONG_FIELD
+                | JNI_SLOT_GET_STATIC_FLOAT_FIELD
+                | JNI_SLOT_GET_STATIC_DOUBLE_FIELD => TrapId::JniGetStaticField.stub_addr(),
+                JNI_SLOT_SET_STATIC_OBJECT_FIELD
+                | JNI_SLOT_SET_STATIC_BOOLEAN_FIELD
+                | JNI_SLOT_SET_STATIC_BYTE_FIELD
+                | JNI_SLOT_SET_STATIC_CHAR_FIELD
+                | JNI_SLOT_SET_STATIC_SHORT_FIELD
+                | JNI_SLOT_SET_STATIC_INT_FIELD
+                | JNI_SLOT_SET_STATIC_LONG_FIELD
+                | JNI_SLOT_SET_STATIC_FLOAT_FIELD
+                | JNI_SLOT_SET_STATIC_DOUBLE_FIELD => TrapId::JniSetStaticField.stub_addr(),
+                JNI_SLOT_NEW_STRING => TrapId::JniNewString.stub_addr(),
+                JNI_SLOT_GET_STRING_LENGTH => TrapId::JniGetStringLength.stub_addr(),
+                JNI_SLOT_GET_STRING_CHARS | 224 => TrapId::JniGetStringChars.stub_addr(),
+                JNI_SLOT_RELEASE_STRING_CHARS | 225 => TrapId::JniReleaseStringChars.stub_addr(),
                 JNI_SLOT_NEW_STRING_UTF => TrapId::JniNewStringUtf.stub_addr(),
+                JNI_SLOT_GET_STRING_UTF_LENGTH => TrapId::JniGetStringUtfLength.stub_addr(),
                 JNI_SLOT_GET_STRING_UTF_CHARS => TrapId::JniGetStringUtfChars.stub_addr(),
                 JNI_SLOT_RELEASE_STRING_UTF_CHARS => TrapId::JniReleaseStringUtfChars.stub_addr(),
+                171 => TrapId::JniGetArrayLength.stub_addr(),
+                172 => TrapId::JniNewObjectArray.stub_addr(),
+                173 => TrapId::JniGetObjectArrayElement.stub_addr(),
+                174 => TrapId::JniSetObjectArrayElement.stub_addr(),
+                175 | 176 => TrapId::JniNewPrimArray1.stub_addr(),
+                177 | 178 => TrapId::JniNewPrimArray2.stub_addr(),
+                179 | 181 => TrapId::JniNewPrimArray4.stub_addr(),
+                180 | 182 => TrapId::JniNewPrimArray8.stub_addr(),
+                183..=190 | 222 => TrapId::JniGetPrimArrayElements.stub_addr(),
+                191..=198 | 223 => TrapId::JniReleasePrimArrayElements.stub_addr(),
+                199..=206 => TrapId::JniGetPrimArrayRegion.stub_addr(),
+                207..=214 => TrapId::JniSetPrimArrayRegion.stub_addr(),
                 JNI_SLOT_REGISTER_NATIVES => TrapId::JniRegisterNatives.stub_addr(),
+                JNI_SLOT_UNREGISTER_NATIVES => TrapId::JniUnregisterNatives.stub_addr(),
+                217 | 218 => TrapId::JniMonitorOp.stub_addr(),
+                JNI_SLOT_GET_JAVA_VM => TrapId::JniGetJavaVm.stub_addr(),
+                JNI_SLOT_GET_STRING_REGION => TrapId::JniGetStringRegion.stub_addr(),
+                JNI_SLOT_GET_STRING_UTF_REGION => TrapId::JniGetStringUtfRegion.stub_addr(),
                 JNI_SLOT_EXCEPTION_CHECK => TrapId::JniExceptionCheck.stub_addr(),
+                229 => TrapId::JniNewDirectByteBuffer.stub_addr(),
+                230 => TrapId::JniGetDirectBufferAddress.stub_addr(),
+                231 => TrapId::JniGetDirectBufferCapacity.stub_addr(),
+                JNI_SLOT_GET_OBJECT_REF_TYPE => TrapId::JniGetObjectRefType.stub_addr(),
                 _ => unimpl,
             };
             table.extend_from_slice(&target.to_le_bytes());
@@ -5435,7 +5869,30 @@ impl BionicJniBridge {
             .map(JNI_TABLE_ADDR, table.len(), Perms::READ, &table)?;
         image
             .memory
-            .map(JNI_ENV_ADDR, 8, Perms::READ, &JNI_TABLE_ADDR.to_le_bytes())?;
+            .map(JNI_ENV_ADDR, 8, Perms::READ_WRITE, &JNI_TABLE_ADDR.to_le_bytes())?;
+
+        let jvm_unimpl = TrapId::JavaVmUnimplemented.stub_addr();
+        let mut jvm_table = Vec::with_capacity(JAVA_VM_TABLE_SLOTS * 8);
+        for slot in 0..JAVA_VM_TABLE_SLOTS {
+            let target = match slot {
+                0..=2 => 0,
+                JAVA_VM_SLOT_DESTROY_JAVA_VM => TrapId::JavaVmDestroyJavaVm.stub_addr(),
+                JAVA_VM_SLOT_ATTACH_CURRENT_THREAD => TrapId::JavaVmAttachCurrentThread.stub_addr(),
+                JAVA_VM_SLOT_DETACH_CURRENT_THREAD => TrapId::JavaVmDetachCurrentThread.stub_addr(),
+                JAVA_VM_SLOT_GET_ENV => TrapId::JavaVmGetEnv.stub_addr(),
+                JAVA_VM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON => {
+                    TrapId::JavaVmAttachCurrentThreadAsDaemon.stub_addr()
+                }
+                _ => jvm_unimpl,
+            };
+            jvm_table.extend_from_slice(&target.to_le_bytes());
+        }
+        image
+            .memory
+            .map(JAVA_VM_TABLE_ADDR, jvm_table.len(), Perms::READ, &jvm_table)?;
+        image
+            .memory
+            .map(JAVA_VM_ADDR, 8, Perms::READ_WRITE, &JAVA_VM_TABLE_ADDR.to_le_bytes())?;
         image
             .memory
             .map(RUNTIME_DATA_ADDR, RUNTIME_DATA_LEN, Perms::READ_WRITE, &[])?;
@@ -5446,6 +5903,12 @@ impl BionicJniBridge {
         image.memory.write_u32(STDIO_SF_ADDR, 0)?;
         image.memory.write_u32(STDIO_SF_ADDR + 16, 1)?;
         image.memory.write_u32(STDIO_SF_ADDR + 32, 2)?;
+        image
+            .memory
+            .write_u32(STDIO_SF_ADDR + BIONIC_LP64_SFILE_STRIDE, 1)?;
+        image
+            .memory
+            .write_u32(STDIO_SF_ADDR + BIONIC_LP64_SFILE_STRIDE * 2, 2)?;
         image.memory.write_u64(STDIN_PTR_ADDR, STDIO_SF_ADDR)?;
         image
             .memory
@@ -5514,8 +5977,13 @@ impl BionicJniBridge {
 
         Ok(Self {
             arena,
-            engine: DbtEngine::new(),
+            engine: {
+                let mut e = DbtEngine::new();
+                e.set_extended_isa(true);
+                e
+            },
             gles_float_abi: GlesFloatAbi::Legacy,
+            libm_aapcs64: false,
             sinf_aapcs64: false,
             fmodf_aapcs64: false,
             uniform_1f_aapcs64,
@@ -5531,12 +5999,30 @@ impl BionicJniBridge {
             jstrings: BTreeMap::new(),
             next_jstring: JSTRING_HANDLE_BASE,
             utf_pins: Vec::new(),
+            utf16_pins: Vec::new(),
+            jarrays: BTreeMap::new(),
+            next_jarray: JARRAY_HANDLE_BASE,
+            array_pins: Vec::new(),
+            jobjects: BTreeMap::new(),
+            next_jobject: JOBJECT_HANDLE_BASE,
+            jdirect_bufs: BTreeMap::new(),
+            next_jdirect_buf: JDIRECT_BUF_HANDLE_BASE,
             jclasses: BTreeMap::new(),
             jclass_by_name: BTreeMap::new(),
             next_jclass: JCLASS_HANDLE_BASE,
             jmethods: BTreeMap::new(),
             jmethod_lookup: BTreeMap::new(),
             next_jmethod: JMETHOD_HANDLE_BASE,
+            jfields: BTreeMap::new(),
+            jfield_lookup: BTreeMap::new(),
+            jfield_values: BTreeMap::new(),
+            next_jfield: JFIELD_HANDLE_BASE,
+            global_refs: BTreeMap::new(),
+            jvm_thread_attached: true,
+            auto_resolve_jni_metadata: false,
+            defer_background_pthreads: false,
+            allow_static_pthread_initializers: false,
+            deferred_threads: Vec::new(),
             pending_exception: None,
             registered_natives: BTreeMap::new(),
             alloc_sizes: BTreeMap::new(),
@@ -5547,6 +6033,7 @@ impl BionicJniBridge {
             next_thread_id: DEFAULT_TID + 1,
             thread_name: "main".to_owned(),
             tsd_keys: BTreeSet::new(),
+            tsd_destructors: BTreeMap::new(),
             tsd_values: BTreeMap::new(),
             next_tls_key: 1,
             pid: DEFAULT_PID,
@@ -5615,6 +6102,24 @@ impl BionicJniBridge {
                 ),
                 (
                     STDIO_SF_ADDR + 32,
+                    StdioStream {
+                        fd: 2,
+                        eof: false,
+                        err: false,
+                        owned_fd: false,
+                    },
+                ),
+                (
+                    STDIO_SF_ADDR + BIONIC_LP64_SFILE_STRIDE,
+                    StdioStream {
+                        fd: 1,
+                        eof: false,
+                        err: false,
+                        owned_fd: false,
+                    },
+                ),
+                (
+                    STDIO_SF_ADDR + BIONIC_LP64_SFILE_STRIDE * 2,
                     StdioStream {
                         fd: 2,
                         eof: false,
@@ -5819,6 +6324,220 @@ impl BionicJniBridge {
         self.pending_exception
             .as_ref()
             .map(|(c, m)| (c.as_str(), m.as_str()))
+    }
+
+    pub fn clear_pending_exception(&mut self) {
+        self.pending_exception = None;
+    }
+
+    pub fn is_jvm_thread_attached(&self) -> bool {
+        self.jvm_thread_attached
+    }
+
+    /// Enable or disable permissive JNI metadata resolution (`FindClass`, `GetMethodID`,
+    /// `GetStaticMethodID`, `GetFieldID`, `GetStaticFieldID`) for guest DSO `JNI_OnLoad`
+    /// and Dalvik-attached JNI libraries. Disabled (`false`) by default so unit tests
+    /// verify strict `NoClassDefFoundError` / `NoSuchMethodError` semantics unless enabled.
+    pub fn set_auto_resolve_jni_metadata(&mut self, enabled: bool) {
+        self.auto_resolve_jni_metadata = enabled;
+    }
+
+    fn alloc_prim_jarray(&mut self, len: usize, elem_size: usize) -> Option<u64> {
+        let byte_len = len.checked_mul(elem_size)?;
+        if byte_len > MAX_JARRAY_BYTES || self.jarrays.len() >= MAX_JARRAYS {
+            return None;
+        }
+        let h = self.next_jarray;
+        self.next_jarray = self.next_jarray.saturating_add(1);
+        self.jarrays.insert(
+            h,
+            JArrayData::Prim {
+                len,
+                elem_size,
+                bytes: vec![0u8; byte_len],
+            },
+        );
+        Some(h)
+    }
+
+    fn auto_resolve_return_handle(&mut self, ret_desc: &str) -> i32 {
+        let h = match ret_desc {
+            "Ljava/lang/String;" => self.alloc_jstring("").unwrap_or(0),
+            "Ljava/lang/Class;" => self.register_class("java/lang/Object"),
+            "[Z" | "[B" => self.alloc_prim_jarray(0, 1).unwrap_or(0),
+            "[C" | "[S" => self.alloc_prim_jarray(0, 2).unwrap_or(0),
+            "[I" | "[F" => self.alloc_prim_jarray(0, 4).unwrap_or(0),
+            "[J" | "[D" => self.alloc_prim_jarray(0, 8).unwrap_or(0),
+            d if d.starts_with('[') => {
+                if self.jarrays.len() < MAX_JARRAYS {
+                    let ah = self.next_jarray;
+                    self.next_jarray = self.next_jarray.saturating_add(1);
+                    self.jarrays.insert(ah, JArrayData::Objects(Vec::new()));
+                    ah
+                } else {
+                    0
+                }
+            }
+            d @ ("Ljava/lang/Object;" | "Ljava/lang/ClassLoader;") => {
+                let cls_h = self.register_class(&d[1..d.len() - 1]);
+                if self.jobjects.len() < MAX_JOBJECTS {
+                    let oh = self.next_jobject;
+                    self.next_jobject = self.next_jobject.saturating_add(1);
+                    self.jobjects.insert(oh, cls_h);
+                    oh
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        h as i32
+    }
+
+    /// Queue `pthread_create` worker entries (including validated `pthread_attr_t*`) into
+    /// a deferred background thread queue instead of running child loops synchronously
+    /// on the caller stack. Disabled (`false`) by default so cooperative pthread unit tests
+    /// keep strict synchronous run-to-completion and `attr != NULL -> ENOTSUP` semantics.
+    pub fn set_defer_background_pthreads(&mut self, enabled: bool) {
+        self.defer_background_pthreads = enabled;
+    }
+
+    /// Allow lazy initialization of Bionic static `PTHREAD_MUTEX_INITIALIZER` (`0` normal,
+    /// `0x4000` recursive, `0x8000` errorcheck), `PTHREAD_COND_INITIALIZER` (`0`), and
+    /// `PTHREAD_RWLOCK_INITIALIZER` (`0`) in C/C++ DSOs without weakening default strict
+    /// uninitialized-mutex unit tests (`false` by default; destroyed magic words always fail).
+    pub fn set_allow_static_pthread_initializers(&mut self, enabled: bool) {
+        self.allow_static_pthread_initializers = enabled;
+    }
+
+    pub fn set_libm_aapcs64(&mut self, enabled: bool) {
+        self.libm_aapcs64 = enabled;
+    }
+
+    fn ensure_static_mutex(&mut self, addr: u64) {
+        if !self.allow_static_pthread_initializers
+            || addr == 0
+            || !addr.is_multiple_of(4)
+            || self.mutexes.contains_key(&addr)
+            || self.mutexes.len() >= MAX_MUTEXES
+        {
+            return;
+        }
+        if let Ok(raw) = self.arena.memory().read_u32(addr)
+            && matches!(raw, 0 | 0x4000 | 0x8000)
+            && self
+                .arena
+                .memory_mut()
+                .write_u32(addr, MUTEX_MAGIC_UNLOCKED)
+                .is_ok()
+        {
+            self.mutexes.insert(
+                addr,
+                MutexState {
+                    locked: false,
+                    owner_tid: 0,
+                    recursive: raw == 0x4000,
+                    count: 0,
+                },
+            );
+        }
+    }
+
+    fn ensure_static_cond(&mut self, addr: u64) {
+        if !self.allow_static_pthread_initializers
+            || addr == 0
+            || !addr.is_multiple_of(4)
+            || self.conds.contains_key(&addr)
+            || self.conds.len() >= MAX_CONDS
+        {
+            return;
+        }
+        if let Ok(0) = self.arena.memory().read_u32(addr)
+            && self
+                .arena
+                .memory_mut()
+                .write_u32(addr, COND_MAGIC_INIT)
+                .is_ok()
+        {
+            self.conds.insert(addr, true);
+        }
+    }
+
+    fn ensure_static_rwlock(&mut self, addr: u64) {
+        if !self.allow_static_pthread_initializers
+            || addr == 0
+            || !addr.is_multiple_of(4)
+            || self.rwlocks.contains_key(&addr)
+            || self.rwlocks.len() >= MAX_RWLOCKS
+        {
+            return;
+        }
+        if let Ok(0) = self.arena.memory().read_u32(addr)
+            && self
+                .arena
+                .memory_mut()
+                .write_u32(addr, RWLOCK_MAGIC_UNLOCKED)
+                .is_ok()
+        {
+            self.rwlocks.insert(
+                addr,
+                RwLockState {
+                    readers: 0,
+                    writer_tid: 0,
+                },
+            );
+        }
+    }
+
+    pub fn deferred_thread_count(&self) -> usize {
+        self.deferred_threads.len()
+    }
+
+    pub fn alloc_jstring(&mut self, text: &str) -> Result<u64, BridgeError> {
+        if self.jstrings.len() >= MAX_JSTRINGS {
+            return Err(BridgeError::StringLimit);
+        }
+        let handle = self.next_jstring;
+        self.next_jstring = self
+            .next_jstring
+            .checked_add(1)
+            .ok_or(BridgeError::StringLimit)?;
+        self.jstrings.insert(handle, text.to_owned());
+        Ok(handle)
+    }
+
+    pub fn read_jstring(&self, handle: u64) -> Option<&str> {
+        self.jstrings.get(&handle).map(String::as_str)
+    }
+
+    pub fn global_ref_count(&self) -> usize {
+        self.global_refs.values().copied().sum()
+    }
+
+    pub fn registered_natives_map(&self) -> &BTreeMap<(String, String, String), u64> {
+        &self.registered_natives
+    }
+
+    /// Execute exported `JNI_OnLoad(JavaVM*, void*)` (if present in the linked DSOs)
+    /// inside `DbtEngine` with `X0 = JAVA_VM_ADDR`, `X1 = 0`, validating the returned
+    /// JNI version (`1.1`, `1.2`, `1.4`, or `1.6`).
+    pub fn call_jni_onload(
+        &mut self,
+        budget: u64,
+    ) -> Result<Option<(u32, BridgeOutcome)>, BridgeError> {
+        let Some(&onload_va) = self.exports.get("JNI_OnLoad") else {
+            return Ok(None);
+        };
+        self.jvm_thread_attached = true;
+        let outcome = self.call(onload_va, &[JAVA_VM_ADDR, 0], budget)?;
+        let version = outcome.x0 as u32;
+        if !matches!(
+            version,
+            JNI_VERSION_1_1 | JNI_VERSION_1_2 | JNI_VERSION_1_4 | JNI_VERSION_1_6
+        ) {
+            return Err(BridgeError::InvalidJniOnLoadVersion(version));
+        }
+        Ok(Some((version, outcome)))
     }
 
     pub fn lookup_registered_native(&self, class_name: &str, name: &str, sig: &str) -> Option<u64> {
@@ -6216,24 +6935,49 @@ impl BionicJniBridge {
             cpu.write(x(i as u8), Width::X64, val);
         }
 
+        const MAX_BRIDGE_CALL_BUDGET: u64 = 128_000_000;
+        if budget > MAX_BRIDGE_CALL_BUDGET {
+            return Err(BridgeError::Machine(MachineError::ExcessiveBudget(budget)));
+        }
         let mut remaining = budget;
         let mut total_instructions = 0u64;
         let mut trap_calls = 0u64;
-        // One FP/SIMD bank per guest call, shared by its successive trap slices.
-        let mut vecs = (self.sinf_aapcs64
-            || self.fmodf_aapcs64
-            || self.uniform_1f_aapcs64
-            || self.gles_float_abi != GlesFloatAbi::Legacy)
-            .then(VecRegs::default);
+        // One FP/SIMD bank per guest call, shared across all trap slices so callee-saved
+        // D8..D15 and Q0..Q31 survive Bionic/JNI traps; `expose_fp` below still restricts
+        // which modeled traps read/write FP argument registers.
+        let mut vecs = VecRegs::default();
 
         loop {
+            let slice_budget = remaining.min(crate::guest_machine::MAX_STEPS);
             let mem = self.arena.memory_mut();
-            let stop = if let Some(vecs) = vecs.as_mut() {
-                self.engine
-                    .run_with_traps_with_vec(&mut cpu, mem, RETURN_SENTINEL, remaining, vecs)?
-            } else {
-                self.engine
-                    .run_with_traps(&mut cpu, mem, RETURN_SENTINEL, remaining)?
+            let run_res = self.engine.run_with_traps_with_vec(
+                &mut cpu,
+                mem,
+                RETURN_SENTINEL,
+                slice_budget,
+                &mut vecs,
+            );
+            let stop = match run_res {
+                Ok(s) => s,
+                Err(MachineError::BudgetExhausted { retired, pc })
+                    if remaining > slice_budget && slice_budget > 0 =>
+                {
+                    #[cfg(test)]
+                    {
+                        self.dbt_test_steps.0 += retired;
+                    }
+                    total_instructions = total_instructions.saturating_add(retired);
+                    remaining = remaining.saturating_sub(retired);
+                    let _ = pc;
+                    continue;
+                }
+                Err(MachineError::BudgetExhausted { retired, pc }) => {
+                    return Err(BridgeError::Machine(MachineError::BudgetExhausted {
+                        retired: total_instructions.saturating_add(retired),
+                        pc,
+                    }));
+                }
+                Err(e) => return Err(BridgeError::Machine(e)),
             };
             #[cfg(test)]
             {
@@ -6267,13 +7011,14 @@ impl BionicJniBridge {
                     // Persistent storage is not permission for unrelated
                     // modeled traps to switch from their legacy GPR ABI.
                     let expose_fp = self.gles_float_abi != GlesFloatAbi::Legacy
+                        || self.libm_aapcs64
                         || (self.sinf_aapcs64 && trap_id == TrapId::LibmSinf)
                         || (self.fmodf_aapcs64 && trap_id == TrapId::LibmFmodf)
                         || (self.uniform_1f_aapcs64 && trap_id == TrapId::GlUniform1f);
                     let ret = self.dispatch_trap(
                         trap_id,
                         &mut cpu,
-                        if expose_fp { vecs.as_mut() } else { None },
+                        if expose_fp { Some(&mut vecs) } else { None },
                         &mut remaining,
                         &mut total_instructions,
                         &mut trap_calls,
@@ -6302,6 +7047,216 @@ impl BionicJniBridge {
                 }
             }
         }
+    }
+
+    fn try_dispatch_libm_aapcs64(
+        &mut self,
+        trap: TrapId,
+        a0: u64,
+        a1: u64,
+        vecs: Option<&mut VecRegs>,
+    ) -> Result<Option<u64>, BridgeError> {
+        let Some(regs) = vecs else {
+            return Ok(None);
+        };
+        let d0 = f64::from_bits(regs.lo[0]);
+        let d1 = f64::from_bits(regs.lo[1]);
+        let s0 = f32::from_bits(regs.lo[0] as u32);
+        let s1 = f32::from_bits(regs.lo[1] as u32);
+        let set_d0 = |r: &mut VecRegs, v: f64| {
+            r.lo[0] = v.to_bits();
+            r.hi[0] = 0;
+        };
+        let set_s0 = |r: &mut VecRegs, v: f32| {
+            r.lo[0] = u64::from(v.to_bits());
+            r.hi[0] = 0;
+        };
+        match trap {
+            TrapId::LibmSqrt => set_d0(regs, d0.sqrt()),
+            TrapId::LibmFloor => set_d0(regs, d0.floor()),
+            TrapId::LibmCeil => set_d0(regs, d0.ceil()),
+            TrapId::LibmFabs => set_d0(regs, d0.abs()),
+            TrapId::LibmSin => set_d0(regs, d0.sin()),
+            TrapId::LibmCos => set_d0(regs, d0.cos()),
+            TrapId::LibmPow | TrapId::LibmPowl => set_d0(regs, d0.powf(d1)),
+            TrapId::LibmExp => set_d0(regs, d0.exp()),
+            TrapId::LibmLog => set_d0(regs, d0.ln()),
+            TrapId::LibmAcos => set_d0(regs, d0.acos()),
+            TrapId::LibmAsin => set_d0(regs, d0.asin()),
+            TrapId::LibmAtan => set_d0(regs, d0.atan()),
+            TrapId::LibmAtan2 => set_d0(regs, d0.atan2(d1)),
+            TrapId::LibmCbrt => set_d0(regs, d0.cbrt()),
+            TrapId::LibmExp2 => set_d0(regs, d0.exp2()),
+            TrapId::LibmExpm1 => set_d0(regs, d0.exp_m1()),
+            TrapId::LibmFmod => set_d0(regs, d0 % d1),
+            TrapId::LibmLdexp | TrapId::LibmScalbn => set_d0(regs, d0 * 2.0f64.powi(a0 as i32)),
+            TrapId::LibmLog10 => set_d0(regs, d0.log10()),
+            TrapId::LibmLog2 => set_d0(regs, d0.log2()),
+            TrapId::LibmRound | TrapId::LibmRoundl => set_d0(regs, d0.round()),
+            TrapId::LibmSinh => set_d0(regs, d0.sinh()),
+            TrapId::LibmCosh => set_d0(regs, d0.cosh()),
+            TrapId::LibmTan => set_d0(regs, d0.tan()),
+            TrapId::LibmTanh => set_d0(regs, d0.tanh()),
+            TrapId::LibmLog1p => set_d0(regs, d0.ln_1p()),
+            TrapId::LibmAcosh => set_d0(regs, d0.acosh()),
+            TrapId::LibmAsinh => set_d0(regs, d0.asinh()),
+            TrapId::LibmAtanh => set_d0(regs, d0.atanh()),
+            TrapId::LibmErf => set_d0(regs, compute_erf_f64(d0)),
+            TrapId::LibmHypot => set_d0(regs, d0.hypot(d1)),
+            TrapId::LibmRemainder => {
+                let r = if d0.is_nan() || d1.is_nan() || d0.is_infinite() || d1 == 0.0 {
+                    f64::NAN
+                } else {
+                    d0 - (d0 / d1).round_ties_even() * d1
+                };
+                set_d0(regs, r);
+            }
+            TrapId::LibmNextafter => {
+                let r = if d0.is_nan() || d1.is_nan() {
+                    f64::NAN
+                } else if d0 == d1 {
+                    d1
+                } else if d0 < d1 {
+                    d0.next_up()
+                } else {
+                    d0.next_down()
+                };
+                set_d0(regs, r);
+            }
+            TrapId::LibmNan => set_d0(regs, f64::NAN),
+            TrapId::LibmFrexp => {
+                let (m, exp) = if d0 == 0.0 || !d0.is_finite() {
+                    (d0, 0i32)
+                } else {
+                    let e = d0.abs().log2().floor() as i32 + 1;
+                    (d0 / 2.0f64.powi(e), e)
+                };
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u32(a0, exp as u32)?;
+                }
+                set_d0(regs, m);
+            }
+            TrapId::LibmModf => {
+                let ip = d0.trunc();
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u64(a0, ip.to_bits())?;
+                }
+                set_d0(regs, d0 - ip);
+            }
+            TrapId::LibmSincos => {
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u64(a0, d0.sin().to_bits())?;
+                }
+                if a1 != 0 {
+                    self.arena.memory_mut().write_u64(a1, d0.cos().to_bits())?;
+                }
+                return Ok(Some(0));
+            }
+            TrapId::LibmIlogb => {
+                let res = if d0 == 0.0 {
+                    i64::from(i32::MIN) as u64
+                } else if !d0.is_finite() {
+                    u64::from(i32::MAX as u32)
+                } else {
+                    i64::from(d0.abs().log2().floor() as i32) as u64
+                };
+                return Ok(Some(res));
+            }
+            TrapId::LibmLlroundl => return Ok(Some((d0.round() as i64) as u64)),
+            TrapId::LibmAcosf => set_s0(regs, s0.acos()),
+            TrapId::LibmAsinf => set_s0(regs, s0.asin()),
+            TrapId::LibmAtanf => set_s0(regs, s0.atan()),
+            TrapId::LibmAtan2f => set_s0(regs, s0.atan2(s1)),
+            TrapId::LibmCbrtf => set_s0(regs, s0.cbrt()),
+            TrapId::LibmCosf => set_s0(regs, s0.cos()),
+            TrapId::LibmCoshf => set_s0(regs, s0.cosh()),
+            TrapId::LibmExpf => set_s0(regs, s0.exp()),
+            TrapId::LibmExp2f => set_s0(regs, s0.exp2()),
+            TrapId::LibmExpm1f => set_s0(regs, s0.exp_m1()),
+            TrapId::LibmFmodf => set_s0(regs, s0 % s1),
+            TrapId::LibmHypotf => set_s0(regs, s0.hypot(s1)),
+            TrapId::LibmLdexpf => set_s0(regs, s0 * 2.0f32.powi(a0 as i32)),
+            TrapId::LibmLogf => set_s0(regs, s0.ln()),
+            TrapId::LibmLog10f => set_s0(regs, s0.log10()),
+            TrapId::LibmLog2f => set_s0(regs, s0.log2()),
+            TrapId::LibmLog1pf => set_s0(regs, s0.ln_1p()),
+            TrapId::LibmPowf => set_s0(regs, s0.powf(s1)),
+            TrapId::LibmRemainderf => {
+                let r = s0 - (s0 / s1).round_ties_even() * s1;
+                set_s0(regs, r);
+            }
+            TrapId::LibmSinf => set_s0(regs, s0.sin()),
+            TrapId::LibmSinhf => set_s0(regs, s0.sinh()),
+            TrapId::LibmTanf => set_s0(regs, s0.tan()),
+            TrapId::LibmTanhf => set_s0(regs, s0.tanh()),
+            TrapId::LibmAcoshf => set_s0(regs, s0.acosh()),
+            TrapId::LibmAsinhf => set_s0(regs, s0.asinh()),
+            TrapId::LibmAtanhf => set_s0(regs, s0.atanh()),
+            TrapId::LibmErff => set_s0(regs, compute_erf_f64(s0 as f64) as f32),
+            TrapId::LibmErfcf => set_s0(regs, (1.0 - compute_erf_f64(s0 as f64)) as f32),
+            TrapId::LibmNanf => set_s0(regs, f32::NAN),
+            TrapId::LibmNextafterf => {
+                let r = if s0.is_nan() || s1.is_nan() {
+                    f32::NAN
+                } else if s0 == s1 {
+                    s1
+                } else if s0 < s1 {
+                    s0.next_up()
+                } else {
+                    s0.next_down()
+                };
+                set_s0(regs, r);
+            }
+            TrapId::LibmRemquof => {
+                let q = (s0 / s1).round_ties_even();
+                let r = s0 - q * s1;
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u32(a0, (q as i32) as u32)?;
+                }
+                set_s0(regs, r);
+            }
+            TrapId::LibmFrexpf => {
+                let (m, exp) = if s0 == 0.0 || !s0.is_finite() {
+                    (s0, 0i32)
+                } else {
+                    let e = s0.abs().log2().floor() as i32 + 1;
+                    (s0 / 2.0f32.powi(e), e)
+                };
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u32(a0, exp as u32)?;
+                }
+                set_s0(regs, m);
+            }
+            TrapId::LibmModff => {
+                let ip = s0.trunc();
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u32(a0, ip.to_bits())?;
+                }
+                set_s0(regs, s0 - ip);
+            }
+            TrapId::LibmSincosf => {
+                if a0 != 0 {
+                    self.arena.memory_mut().write_u32(a0, s0.sin().to_bits())?;
+                }
+                if a1 != 0 {
+                    self.arena.memory_mut().write_u32(a1, s0.cos().to_bits())?;
+                }
+                return Ok(Some(0));
+            }
+            TrapId::LibmFinitef => return Ok(Some(u64::from(s0.is_finite()))),
+            TrapId::LibmIlogbf => {
+                let res = if s0 == 0.0 {
+                    i64::from(i32::MIN) as u64
+                } else if !s0.is_finite() {
+                    u64::from(i32::MAX as u32)
+                } else {
+                    i64::from(s0.abs().log2().floor() as i32) as u64
+                };
+                return Ok(Some(res));
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(a0))
     }
 
     /// Bounded Linux AArch64 syscall dispatcher (`X8` = `nr`, `X0..X5` = `args`).
@@ -6398,6 +7353,8 @@ impl BionicJniBridge {
                     Err(_) => -i64::from(EFAULT),
                 }
             }
+            // Advisory THP disable query/set and Android Bionic PR_SET_VMA anonymous VMA naming.
+            41 | 42 | 0x5356_4d41 => 0,
             _ => -i64::from(EINVAL),
         }
     }
@@ -6426,7 +7383,7 @@ impl BionicJniBridge {
         }
         match advice {
             MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED
-            | MADV_FREE => 0,
+            | MADV_FREE | 9..=21 => 0,
             _ => -i64::from(EINVAL),
         }
     }
@@ -6538,10 +7495,12 @@ impl BionicJniBridge {
 
     fn sys_clock_gettime(&mut self, clk_id: u64, tp_ptr: u64) -> i64 {
         let dur = match clk_id {
-            CLOCK_REALTIME => SystemTime::now()
+            CLOCK_REALTIME | 5 => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
-            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => self.start_instant.elapsed(),
+            CLOCK_MONOTONIC | 2 | 3 | CLOCK_MONOTONIC_RAW | 6 | CLOCK_BOOTTIME => {
+                self.start_instant.elapsed()
+            }
             _ => return -i64::from(EINVAL),
         };
         if tp_ptr == 0 {
@@ -6618,12 +7577,12 @@ impl BionicJniBridge {
         if flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 {
             return -i64::from(ENOSYS);
         }
-        if flags & !(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != 0 {
+        if flags & !(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE) != 0 {
             return -i64::from(EINVAL);
         }
-        // Reject file-backed fd or nonzero offset on anonymous mappings.
+        // Reject file-backed fd or nonzero offset on anonymous mappings (Linux ignores fd=-1 or fd=0 on MAP_ANONYMOUS).
         let fd_i32 = fd as i32;
-        if fd_i32 != -1 || offset != 0 {
+        if (fd_i32 != -1 && fd_i32 != 0) || offset != 0 {
             return -i64::from(EINVAL);
         }
         if length == 0 || length > MAX_MMAP_SINGLE_BYTES {
@@ -6650,6 +7609,8 @@ impl BionicJniBridge {
             if end > max_end {
                 return -i64::from(ENOMEM);
             }
+            // POSIX MAP_FIXED replaces any existing mmap sub-range at [addr, addr + aligned_len).
+            let _ = self.sys_munmap(addr, aligned_len);
             addr
         } else {
             let Some(end) = self.mmap_cursor.checked_add(aligned_len) else {
@@ -6699,21 +7660,105 @@ impl BionicJniBridge {
         let Ok(len_usize) = usize::try_from(aligned_len) else {
             return -i64::from(EINVAL);
         };
-        let Some(region) = self.mmap_regions.get(&addr).copied() else {
+        let Some(req_end) = addr.checked_add(aligned_len) else {
             return -i64::from(EINVAL);
         };
-        if region.len != len_usize {
-            return -i64::from(EINVAL);
-        }
-        if self
-            .arena
-            .memory_mut()
-            .unmap_exact(addr, len_usize)
-            .is_err()
+        if let Some(region) = self.mmap_regions.get(&addr).copied()
+            && region.len == len_usize
         {
+            if self
+                .arena
+                .memory_mut()
+                .unmap_exact(addr, len_usize)
+                .is_err()
+            {
+                return -i64::from(EINVAL);
+            }
+            self.mmap_regions.remove(&addr);
+            return 0;
+        }
+        // Page-aligned sub-range or multi-region unmap across contiguous mmap_regions.
+        let overlaps: Vec<(u64, MmapRegion)> = self
+            .mmap_regions
+            .iter()
+            .filter_map(|(&b, &r)| {
+                let r_end = b.checked_add(r.len as u64)?;
+                (b < req_end && r_end > addr).then_some((b, r))
+            })
+            .collect();
+        if overlaps.is_empty() {
             return -i64::from(EINVAL);
         }
-        self.mmap_regions.remove(&addr);
+        if overlaps[0].0 > addr {
+            return -i64::from(EINVAL);
+        }
+        let last = overlaps[overlaps.len() - 1];
+        if last.0 + (last.1.len as u64) < req_end {
+            return -i64::from(EINVAL);
+        }
+        for pair in overlaps.windows(2) {
+            if pair[0].0 + (pair[0].1.len as u64) != pair[1].0 {
+                return -i64::from(EINVAL);
+            }
+        }
+        for (r_base, region) in overlaps {
+            let r_end = r_base + region.len as u64;
+            let mut saved = vec![0u8; region.len];
+            let had_data = region.perms != Perms::NONE
+                && self.arena.memory().read(r_base, &mut saved).is_ok();
+            if self
+                .arena
+                .memory_mut()
+                .unmap_exact(r_base, region.len)
+                .is_err()
+            {
+                return -i64::from(EINVAL);
+            }
+            self.mmap_regions.remove(&r_base);
+            if r_base < addr {
+                let head_len = (addr - r_base) as usize;
+                let init = if had_data { &saved[..head_len] } else { &[] };
+                if self
+                    .arena
+                    .memory_mut()
+                    .map(r_base, head_len, region.perms, init)
+                    .is_err()
+                {
+                    return -i64::from(ENOMEM);
+                }
+                self.mmap_regions.insert(
+                    r_base,
+                    MmapRegion {
+                        len: head_len,
+                        perms: region.perms,
+                    },
+                );
+            }
+            if r_end > req_end {
+                let tail_len = (r_end - req_end) as usize;
+                let tail_off = (req_end - r_base) as usize;
+                let init = if had_data {
+                    &saved[tail_off..tail_off + tail_len]
+                } else {
+                    &[]
+                };
+                if self
+                    .arena
+                    .memory_mut()
+                    .map(req_end, tail_len, region.perms, init)
+                    .is_err()
+                {
+                    return -i64::from(ENOMEM);
+                }
+                self.mmap_regions.insert(
+                    req_end,
+                    MmapRegion {
+                        len: tail_len,
+                        perms: region.perms,
+                    },
+                );
+            }
+        }
         0
     }
 
@@ -6731,40 +7776,115 @@ impl BionicJniBridge {
         let Ok(len_usize) = usize::try_from(aligned_len) else {
             return -i64::from(EINVAL);
         };
-        let Some(region) = self.mmap_regions.get(&addr).copied() else {
+        let Some(req_end) = addr.checked_add(aligned_len) else {
             return -i64::from(EINVAL);
         };
-        if region.len != len_usize {
+        let overlaps: Vec<(u64, MmapRegion)> = self
+            .mmap_regions
+            .iter()
+            .filter_map(|(&b, &r)| {
+                let r_end = b.checked_add(r.len as u64)?;
+                (b < req_end && r_end > addr).then_some((b, r))
+            })
+            .collect();
+        if overlaps.is_empty() {
             return -i64::from(EINVAL);
         }
-        if region.perms == new_perms {
+        if overlaps[0].0 > addr {
+            return -i64::from(EINVAL);
+        }
+        let last = overlaps[overlaps.len() - 1];
+        if last.0 + (last.1.len as u64) < req_end {
+            return -i64::from(EINVAL);
+        }
+        for pair in overlaps.windows(2) {
+            if pair[0].0 + (pair[0].1.len as u64) != pair[1].0 {
+                return -i64::from(EINVAL);
+            }
+        }
+        if overlaps.len() == 1 && overlaps[0].1.perms == new_perms {
             return 0;
         }
-        // Snapshot bytes safely; if region wasn't readable, re-map with READ temporarily
-        // is not possible via GuestMemory public API, so fail closed for unreadable source
-        // unless transitioning from/to NONE with empty copy? Actually GuestMemory::read
-        // requires Access::Read. Reject unreadable->readable preservation or preserve zeroes.
-        let mut saved = vec![0u8; len_usize];
-        let had_data = self.arena.memory().read(addr, &mut saved).is_ok();
-        if !had_data && region.perms != Perms::NONE {
-            return -i64::from(EACCES);
+        let mut mid_buf = vec![0u8; len_usize];
+        for (r_base, region) in overlaps {
+            let r_end = r_base + region.len as u64;
+            let mut saved = vec![0u8; region.len];
+            let had_data = if region.perms != Perms::NONE {
+                if self.arena.memory().read(r_base, &mut saved).is_err() {
+                    return -i64::from(EACCES);
+                }
+                true
+            } else {
+                false
+            };
+            if self
+                .arena
+                .memory_mut()
+                .unmap_exact(r_base, region.len)
+                .is_err()
+            {
+                return -i64::from(EINVAL);
+            }
+            self.mmap_regions.remove(&r_base);
+            if r_base < addr {
+                let head_len = (addr - r_base) as usize;
+                let init = if had_data { &saved[..head_len] } else { &[] };
+                if self
+                    .arena
+                    .memory_mut()
+                    .map(r_base, head_len, region.perms, init)
+                    .is_err()
+                {
+                    return -i64::from(ENOMEM);
+                }
+                self.mmap_regions.insert(
+                    r_base,
+                    MmapRegion {
+                        len: head_len,
+                        perms: region.perms,
+                    },
+                );
+            }
+            if had_data {
+                let ov_start = r_base.max(addr);
+                let ov_end = r_end.min(req_end);
+                let src_off = (ov_start - r_base) as usize;
+                let dst_off = (ov_start - addr) as usize;
+                let ov_len = (ov_end - ov_start) as usize;
+                mid_buf[dst_off..dst_off + ov_len]
+                    .copy_from_slice(&saved[src_off..src_off + ov_len]);
+            }
+            if r_end > req_end {
+                let tail_len = (r_end - req_end) as usize;
+                let tail_off = (req_end - r_base) as usize;
+                let init = if had_data {
+                    &saved[tail_off..tail_off + tail_len]
+                } else {
+                    &[]
+                };
+                if self
+                    .arena
+                    .memory_mut()
+                    .map(req_end, tail_len, region.perms, init)
+                    .is_err()
+                {
+                    return -i64::from(ENOMEM);
+                }
+                self.mmap_regions.insert(
+                    req_end,
+                    MmapRegion {
+                        len: tail_len,
+                        perms: region.perms,
+                    },
+                );
+            }
         }
         if self
             .arena
             .memory_mut()
-            .unmap_exact(addr, len_usize)
+            .map(addr, len_usize, new_perms, &mid_buf)
             .is_err()
         {
-            return -i64::from(EINVAL);
-        }
-        let init = if had_data { saved.as_slice() } else { &[] };
-        if self
-            .arena
-            .memory_mut()
-            .map(addr, len_usize, new_perms, init)
-            .is_err()
-        {
-            self.mmap_regions.remove(&addr);
             return -i64::from(ENOMEM);
         }
         self.mmap_regions.insert(
@@ -8066,7 +9186,7 @@ impl BionicJniBridge {
         &mut self,
         trap: TrapId,
         cpu: &mut CpuState,
-        vecs: Option<&mut VecRegs>,
+        mut vecs: Option<&mut VecRegs>,
         remaining: &mut u64,
         total_instructions: &mut u64,
         trap_calls: &mut u64,
@@ -8074,6 +9194,12 @@ impl BionicJniBridge {
         let a0 = cpu.read(x(0), Width::X64);
         let a1 = cpu.read(x(1), Width::X64);
         let a2 = cpu.read(x(2), Width::X64);
+
+        if self.libm_aapcs64
+            && let Some(ret) = self.try_dispatch_libm_aapcs64(trap, a0, a1, vecs.as_deref_mut())?
+        {
+            return Ok(ret);
+        }
 
         match trap {
             TrapId::Malloc => self.arena_malloc(a0),
@@ -8123,24 +9249,42 @@ impl BionicJniBridge {
                 Ok(new_ptr)
             }
             TrapId::Memcpy => {
-                let dst = guest_c_abi::guest_memcpy(self.arena.memory_mut(), a0, a1, a2)?;
-                Ok(dst)
+                if a2 <= MAX_MEMCPY_BYTES as u64 {
+                    let dst = guest_c_abi::guest_memcpy(self.arena.memory_mut(), a0, a1, a2)?;
+                    Ok(dst)
+                } else {
+                    if a2 > MAX_MEMSET_BYTES as u64 {
+                        return Err(BridgeError::CAbi(GuestCAbiError::CopyLimit { count: a2 }));
+                    }
+                    let src_end = a1
+                        .checked_add(a2)
+                        .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
+                    let dst_end = a0
+                        .checked_add(a2)
+                        .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
+                    if a0 < src_end && a1 < dst_end {
+                        return Err(BridgeError::CAbi(GuestCAbiError::Overlap));
+                    }
+                    let mut buf = vec![0u8; a2 as usize];
+                    self.arena.memory().read(a1, &mut buf)?;
+                    self.arena.memory_mut().write(a0, &buf)?;
+                    Ok(a0)
+                }
             }
             TrapId::Memmove => {
                 if a2 == 0 {
                     return Ok(a0);
                 }
-                if a2 > MAX_MEMCPY_BYTES as u64 {
+                if a2 > MAX_MEMSET_BYTES as u64 {
                     return Err(BridgeError::CAbi(GuestCAbiError::CopyLimit { count: a2 }));
                 }
                 a1.checked_add(a2)
                     .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
                 a0.checked_add(a2)
                     .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
-                let mut scratch = [0u8; MAX_MEMCPY_BYTES];
-                let n = a2 as usize;
-                self.arena.memory().read(a1, &mut scratch[..n])?;
-                self.arena.memory_mut().write(a0, &scratch[..n])?;
+                let mut buf = vec![0u8; a2 as usize];
+                self.arena.memory().read(a1, &mut buf)?;
+                self.arena.memory_mut().write(a0, &buf)?;
                 Ok(a0)
             }
             TrapId::Memcmp => {
@@ -8170,8 +9314,8 @@ impl BionicJniBridge {
                     return Err(BridgeError::InvalidArgument("memset exceeds bounded cap"));
                 }
                 let byte = (a1 & 0xff) as u8;
-                let buf = [byte; MAX_MEMSET_BYTES];
-                self.arena.memory_mut().write(a0, &buf[..a2 as usize])?;
+                let buf = vec![byte; a2 as usize];
+                self.arena.memory_mut().write(a0, &buf)?;
                 Ok(a0)
             }
             TrapId::Strlen => guest_strlen(self.arena.memory(), a0),
@@ -8179,7 +9323,10 @@ impl BionicJniBridge {
             TrapId::Strchr => guest_strchr(self.arena.memory(), a0, (a1 & 0xff) as u8),
             TrapId::Strstr => guest_strstr(self.arena.memory(), a0, a1),
             TrapId::Abort => Err(BridgeError::Aborted {
-                msg: "guest called abort()".to_owned(),
+                msg: format!(
+                    "guest called abort() (lr={:#x})",
+                    cpu.read(x(30), Width::X64)
+                ),
             }),
             TrapId::Assert2 => {
                 let file = read_guest_cstr(self.arena.memory(), a0)
@@ -8331,6 +9478,34 @@ impl BionicJniBridge {
                 {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                if self.defer_background_pthreads {
+                    let mut detached = false;
+                    if attr_ptr != 0 {
+                        if !attr_ptr.is_multiple_of(8) {
+                            return Ok(u64::from(EINVAL as u32));
+                        }
+                        detached = self.arena.memory().read_u32(attr_ptr)? == 1;
+                    }
+                    if self.deferred_threads.len() >= 64 {
+                        return Ok(u64::from(EAGAIN as u32));
+                    }
+                    let tid = self.next_thread_id;
+                    let Some(next_tid) = self.next_thread_id.checked_add(1) else {
+                        return Ok(u64::from(EAGAIN as u32));
+                    };
+                    self.arena.memory_mut().write_u64(a0, tid)?;
+                    self.next_thread_id = next_tid;
+                    self.deferred_threads.push((tid, start_va, arg));
+                    self.threads.insert(
+                        tid,
+                        ThreadRecord {
+                            detached,
+                            joined: false,
+                            ret_val: 0,
+                        },
+                    );
+                    return Ok(0);
+                }
                 if attr_ptr != 0 {
                     return Ok(u64::from(ENOTSUP as u32));
                 }
@@ -8372,12 +9547,55 @@ impl BionicJniBridge {
                 let parent_tp = std::mem::replace(&mut self.tp, child_tls.map(|block| block.tp));
                 let parent_tsd = std::mem::take(&mut self.tsd_values);
                 self.running_children += 1;
-                let res = self.call_with_sp(
+                let mut res = self.call_with_sp(
                     start_va,
                     &[arg],
                     stack_base + THREAD_STACK_BYTES,
                     *remaining,
                 );
+                let mut dtor_insns = 0u64;
+                let mut dtor_traps = 0u64;
+                if let Ok(ref main_out) = res {
+                    let mut rem_dtor = remaining.saturating_sub(main_out.instructions);
+                    for _ in 0..4 {
+                        let batch: Vec<(u32, u64, u64)> = self
+                            .tsd_values
+                            .iter()
+                            .filter_map(|(&k, &v)| {
+                                if v != 0 && self.tsd_keys.contains(&k) {
+                                    self.tsd_destructors.get(&k).map(|&fn_va| (k, v, fn_va))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        for (k, v, fn_va) in batch {
+                            self.tsd_values.remove(&k);
+                            match self.call_with_sp(
+                                fn_va,
+                                &[v],
+                                stack_base + THREAD_STACK_BYTES,
+                                rem_dtor,
+                            ) {
+                                Ok(dout) => {
+                                    dtor_insns = dtor_insns.saturating_add(dout.instructions);
+                                    dtor_traps = dtor_traps.saturating_add(dout.trap_calls);
+                                    rem_dtor = rem_dtor.saturating_sub(dout.instructions);
+                                }
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
                 self.running_children -= 1;
                 self.tid = parent_tid;
                 self.tp = parent_tp;
@@ -8389,9 +9607,12 @@ impl BionicJniBridge {
                 // parent joins. Join retains only an opaque scalar result.
                 self.free_child_resources(stack_base, child_tls)?;
                 let outcome = res?;
-                *total_instructions = total_instructions.saturating_add(outcome.instructions);
-                *remaining = remaining.saturating_sub(outcome.instructions);
-                *trap_calls = trap_calls.saturating_add(outcome.trap_calls);
+                let used_insns = outcome.instructions.saturating_add(dtor_insns);
+                *total_instructions = total_instructions.saturating_add(used_insns);
+                *remaining = remaining.saturating_sub(used_insns);
+                *trap_calls = trap_calls
+                    .saturating_add(outcome.trap_calls)
+                    .saturating_add(dtor_traps);
                 self.threads.insert(
                     tid,
                     ThreadRecord {
@@ -8586,6 +9807,7 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_rwlock(a0);
                 let Some(st) = self.rwlocks.get_mut(&a0) else {
                     return Ok(u64::from(EINVAL as u32));
                 };
@@ -8602,6 +9824,7 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_rwlock(a0);
                 let Some(st) = self.rwlocks.get_mut(&a0) else {
                     return Ok(u64::from(EINVAL as u32));
                 };
@@ -8641,6 +9864,7 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_rwlock(a0);
                 let Some(st) = self.rwlocks.get(&a0).copied() else {
                     return Ok(u64::from(EINVAL as u32));
                 };
@@ -8796,6 +10020,7 @@ impl BionicJniBridge {
             TrapId::PthreadKeyDelete => {
                 let key = a0 as u32;
                 if self.tsd_keys.remove(&key) {
+                    self.tsd_destructors.remove(&key);
                     self.tsd_values.remove(&key);
                     Ok(0)
                 } else {
@@ -9150,7 +10375,27 @@ impl BionicJniBridge {
                         msg: "buffer overflow detected (__memcpy_chk)".to_owned(),
                     });
                 }
-                guest_c_abi::guest_memcpy(self.arena.memory_mut(), a0, a1, a2).map_err(Into::into)
+                if a2 <= MAX_MEMCPY_BYTES as u64 {
+                    guest_c_abi::guest_memcpy(self.arena.memory_mut(), a0, a1, a2)
+                        .map_err(Into::into)
+                } else {
+                    if a2 > MAX_MEMSET_BYTES as u64 {
+                        return Err(BridgeError::CAbi(GuestCAbiError::CopyLimit { count: a2 }));
+                    }
+                    let src_end = a1
+                        .checked_add(a2)
+                        .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
+                    let dst_end = a0
+                        .checked_add(a2)
+                        .ok_or(BridgeError::CAbi(GuestCAbiError::AddressOverflow))?;
+                    if a0 < src_end && a1 < dst_end {
+                        return Err(BridgeError::CAbi(GuestCAbiError::Overlap));
+                    }
+                    let mut buf = vec![0u8; a2 as usize];
+                    self.arena.memory().read(a1, &mut buf)?;
+                    self.arena.memory_mut().write(a0, &buf)?;
+                    Ok(a0)
+                }
             }
             TrapId::MemsetChk => {
                 let dstlen = cpu.read(x(3), Width::X64);
@@ -9166,8 +10411,8 @@ impl BionicJniBridge {
                     return Err(BridgeError::InvalidArgument("memset exceeds bounded cap"));
                 }
                 let byte = (a1 & 0xff) as u8;
-                let buf = [byte; MAX_MEMSET_BYTES];
-                self.arena.memory_mut().write(a0, &buf[..a2 as usize])?;
+                let buf = vec![byte; a2 as usize];
+                self.arena.memory_mut().write(a0, &buf)?;
                 Ok(a0)
             }
             TrapId::AndroidLogWrite => {
@@ -10165,14 +11410,20 @@ impl BionicJniBridge {
             TrapId::LibmTanhf => Ok(u64::from(f32::from_bits(a0 as u32).tanh().to_bits())),
             TrapId::LibmFinitef => Ok(u64::from(f32::from_bits(a0 as u32).is_finite())),
             TrapId::PthreadMutexTrylock => {
+                self.ensure_static_mutex(a0);
                 let Some(state) = self.mutexes.get_mut(&a0) else {
                     return Ok(u64::from(EINVAL as u32));
                 };
                 if state.locked {
+                    if state.recursive && state.owner_tid == self.tid {
+                        state.count = state.count.saturating_add(1);
+                        return Ok(0);
+                    }
                     return Ok(u64::from(EBUSY as u32));
                 }
                 state.locked = true;
                 state.owner_tid = self.tid;
+                state.count = 1;
                 self.arena.memory_mut().write_u32(a0, MUTEX_MAGIC_LOCKED)?;
                 Ok(0)
             }
@@ -10301,7 +11552,7 @@ impl BionicJniBridge {
             TrapId::StrncpyChk2 => {
                 let dstlen = cpu.read(x(3), Width::X64);
                 let srclen = cpu.read(x(4), Width::X64);
-                if a2 > dstlen || a2 > srclen {
+                if a2 > dstlen {
                     return Err(BridgeError::Aborted {
                         msg: format!(
                             "__strncpy_chk2 overflow: n={a2} dstlen={dstlen} srclen={srclen}"
@@ -10311,11 +11562,21 @@ impl BionicJniBridge {
                 if a2 > MAX_STRLEN_BYTES as u64 {
                     return Err(BridgeError::StringLimit);
                 }
+                let slen = guest_strnlen(self.arena.memory(), a1, a2)?;
+                let actual_src_read = if slen < a2 { slen + 1 } else { a2 };
+                if actual_src_read > srclen {
+                    return Err(BridgeError::Aborted {
+                        msg: format!(
+                            "__strncpy_chk2 overflow: n={a2} dstlen={dstlen} srclen={srclen}"
+                        ),
+                    });
+                }
                 let n = a2 as usize;
-                let src = read_guest_cstr_bytes(self.arena.memory(), a1)?;
+                let copy_n = slen as usize;
                 let mut out = vec![0u8; n];
-                let copy_n = src.len().min(n);
-                out[..copy_n].copy_from_slice(&src[..copy_n]);
+                if copy_n > 0 {
+                    self.arena.memory().read(a1, &mut out[..copy_n])?;
+                }
                 self.arena.memory_mut().write(a0, &out)?;
                 Ok(a0)
             }
@@ -10487,6 +11748,7 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::PthreadCondTimedwait => {
+                self.ensure_static_cond(a0);
                 if !self.conds.contains_key(&a0) {
                     return Ok(u64::from(EINVAL as u32));
                 }
@@ -12572,7 +13834,14 @@ impl BionicJniBridge {
             TrapId::VsnprintfChk => {
                 let size = a1 as usize;
                 let fmt_ptr = cpu.read(x(4), Width::X64);
-                let text = read_guest_cstr(self.arena.memory(), fmt_ptr).unwrap_or_default();
+                let va_ptr = cpu.read(x(5), Width::X64);
+                let fmt = read_guest_cstr(self.arena.memory(), fmt_ptr).unwrap_or_default();
+                let text = if let Some(args) = read_aarch64_va_list_args(self.arena.memory(), va_ptr)
+                {
+                    format_android_log(self.arena.memory(), &fmt, &args)
+                } else {
+                    fmt
+                };
                 if a0 != 0 && size > 0 {
                     let copy_n = text.len().min(size - 1);
                     let mut out = text.as_bytes()[..copy_n].to_vec();
@@ -12583,7 +13852,14 @@ impl BionicJniBridge {
             }
             TrapId::VsnprintfPlain => {
                 let size = a1 as usize;
-                let text = read_guest_cstr(self.arena.memory(), a2).unwrap_or_default();
+                let va_ptr = cpu.read(x(3), Width::X64);
+                let fmt = read_guest_cstr(self.arena.memory(), a2).unwrap_or_default();
+                let text = if let Some(args) = read_aarch64_va_list_args(self.arena.memory(), va_ptr)
+                {
+                    format_android_log(self.arena.memory(), &fmt, &args)
+                } else {
+                    fmt
+                };
                 if a0 != 0 && size > 0 {
                     let copy_n = text.len().min(size - 1);
                     let mut out = text.as_bytes()[..copy_n].to_vec();
@@ -12595,7 +13871,14 @@ impl BionicJniBridge {
             TrapId::VsprintfChk => {
                 let slen = a2;
                 let fmt_ptr = cpu.read(x(3), Width::X64);
-                let text = read_guest_cstr(self.arena.memory(), fmt_ptr).unwrap_or_default();
+                let va_ptr = cpu.read(x(4), Width::X64);
+                let fmt = read_guest_cstr(self.arena.memory(), fmt_ptr).unwrap_or_default();
+                let text = if let Some(args) = read_aarch64_va_list_args(self.arena.memory(), va_ptr)
+                {
+                    format_android_log(self.arena.memory(), &fmt, &args)
+                } else {
+                    fmt
+                };
                 if (text.len() as u64) >= slen {
                     return Err(BridgeError::Aborted {
                         msg: "__vsprintf_chk overflow".to_owned(),
@@ -13414,8 +14697,18 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                let mut recursive = false;
                 if a1 != 0 {
-                    return Ok(u64::from(ENOTSUP as u32));
+                    if !a1.is_multiple_of(4) {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    }
+                    let Ok(attr_val) = self.arena.memory().read_u32(a1) else {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    };
+                    if attr_val > 2 {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    }
+                    recursive = (attr_val & 3) == 1;
                 }
                 if !self.mutexes.contains_key(&a0) && self.mutexes.len() >= MAX_MUTEXES {
                     return Ok(u64::from(ENOMEM as u32));
@@ -13428,6 +14721,8 @@ impl BionicJniBridge {
                     MutexState {
                         locked: false,
                         owner_tid: 0,
+                        recursive,
+                        count: 0,
                     },
                 );
                 Ok(0)
@@ -13436,16 +14731,22 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_mutex(a0);
                 let Some(state) = self.mutexes.get_mut(&a0) else {
                     // Fail closed on uninitialized or destroyed mutexes.
                     return Ok(u64::from(EINVAL as u32));
                 };
                 if state.locked {
+                    if state.recursive && state.owner_tid == self.tid {
+                        state.count = state.count.saturating_add(1);
+                        return Ok(0);
+                    }
                     // Single-threaded bridge cannot block; report EDEADLK instead of hanging.
                     return Ok(u64::from(EDEADLK as u32));
                 }
                 state.locked = true;
                 state.owner_tid = self.tid;
+                state.count = 1;
                 self.arena.memory_mut().write_u32(a0, MUTEX_MAGIC_LOCKED)?;
                 Ok(0)
             }
@@ -13459,8 +14760,13 @@ impl BionicJniBridge {
                 if !state.locked || state.owner_tid != self.tid {
                     return Ok(u64::from(EPERM as u32));
                 }
+                if state.count > 1 {
+                    state.count -= 1;
+                    return Ok(0);
+                }
                 state.locked = false;
                 state.owner_tid = 0;
+                state.count = 0;
                 self.arena
                     .memory_mut()
                     .write_u32(a0, MUTEX_MAGIC_UNLOCKED)?;
@@ -13470,6 +14776,7 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_mutex(a0);
                 let Some(state) = self.mutexes.get(&a0).copied() else {
                     return Ok(u64::from(EINVAL as u32));
                 };
@@ -13487,7 +14794,15 @@ impl BionicJniBridge {
                     return Ok(u64::from(EINVAL as u32));
                 }
                 if a1 != 0 {
-                    return Ok(u64::from(ENOTSUP as u32));
+                    if !a1.is_multiple_of(4) {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    }
+                    let Ok(attr_val) = self.arena.memory().read_u32(a1) else {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    };
+                    if attr_val > 7 {
+                        return Ok(u64::from(ENOTSUP as u32));
+                    }
                 }
                 if !self.conds.contains_key(&a0) && self.conds.len() >= MAX_CONDS {
                     return Ok(u64::from(ENOMEM as u32));
@@ -13500,6 +14815,7 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) || a1 == 0 || !a1.is_multiple_of(4) {
                     return Ok(u64::from(EINVAL as u32));
                 }
+                self.ensure_static_cond(a0);
                 if !self.conds.contains_key(&a0) {
                     return Ok(u64::from(EINVAL as u32));
                 }
@@ -13513,13 +14829,21 @@ impl BionicJniBridge {
                 Ok(u64::from(EDEADLK as u32))
             }
             TrapId::PthreadCondSignal | TrapId::PthreadCondBroadcast => {
-                if a0 == 0 || !a0.is_multiple_of(4) || !self.conds.contains_key(&a0) {
+                if a0 == 0 || !a0.is_multiple_of(4) {
+                    return Ok(u64::from(EINVAL as u32));
+                }
+                self.ensure_static_cond(a0);
+                if !self.conds.contains_key(&a0) {
                     return Ok(u64::from(EINVAL as u32));
                 }
                 Ok(0)
             }
             TrapId::PthreadCondDestroy => {
-                if a0 == 0 || !a0.is_multiple_of(4) || !self.conds.contains_key(&a0) {
+                if a0 == 0 || !a0.is_multiple_of(4) {
+                    return Ok(u64::from(EINVAL as u32));
+                }
+                self.ensure_static_cond(a0);
+                if !self.conds.contains_key(&a0) {
                     return Ok(u64::from(EINVAL as u32));
                 }
                 self.conds.remove(&a0);
@@ -13567,10 +14891,6 @@ impl BionicJniBridge {
                 if a0 == 0 || !a0.is_multiple_of(4) || (a1 != 0 && !a1.is_multiple_of(4)) {
                     return Ok(u64::from(EINVAL as u32));
                 }
-                if a1 != 0 {
-                    // This synchronous bridge does not run TSD destructors.
-                    return Ok(u64::from(ENOTSUP as u32));
-                }
                 if self.tsd_keys.len() >= MAX_TSD_KEYS {
                     return Ok(u64::from(EAGAIN as u32));
                 }
@@ -13581,6 +14901,9 @@ impl BionicJniBridge {
                 self.arena.memory_mut().write_u32(a0, key)?;
                 self.next_tls_key = next;
                 self.tsd_keys.insert(key);
+                if a1 != 0 {
+                    self.tsd_destructors.insert(key, a1);
+                }
                 Ok(0)
             }
             TrapId::PthreadGetSpecific => {
@@ -13681,12 +15004,31 @@ impl BionicJniBridge {
                 let name = read_guest_cstr(self.arena.memory(), a1)?;
                 match self.jclass_by_name.get(&name).copied() {
                     Some(h) => Ok(h),
+                    None if self.auto_resolve_jni_metadata
+                        && !name.is_empty()
+                        && !name.contains(' ') =>
+                    {
+                        Ok(self.register_class(&name))
+                    }
                     None => {
                         self.pending_exception =
                             Some(("java/lang/NoClassDefFoundError".to_owned(), name));
                         Ok(0)
                     }
                 }
+            }
+            TrapId::JniThrow => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                if self.pending_exception.is_none() {
+                    self.pending_exception =
+                        Some(("java/lang/Throwable".to_owned(), "JNI Throw".to_owned()));
+                }
+                Ok(0)
             }
             TrapId::JniThrowNew => {
                 if a0 != JNI_ENV_ADDR {
@@ -13699,6 +15041,28 @@ impl BionicJniBridge {
                     .clone();
                 let msg = read_guest_cstr(self.arena.memory(), a2)?;
                 self.pending_exception = Some((class_name, msg));
+                Ok(0)
+            }
+            TrapId::JniExceptionOccurred => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(if self.pending_exception.is_some() {
+                    JTHROWABLE_HANDLE_BASE
+                } else {
+                    0
+                })
+            }
+            TrapId::JniExceptionDescribe => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if let Some((cls, msg)) = &self.pending_exception
+                    && self.logcat_entries.len() < MAX_LOG_ENTRIES
+                {
+                    self.logcat_entries
+                        .push((6, "JNI".to_owned(), format!("{cls}: {msg}")));
+                }
                 Ok(0)
             }
             TrapId::JniExceptionClear => {
@@ -13714,6 +15078,428 @@ impl BionicJniBridge {
                 }
                 Ok(u64::from(self.pending_exception.is_some()))
             }
+            TrapId::JniPushLocalFrame | TrapId::JniEnsureLocalCapacity => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let cap = a1 as i32;
+                if cap < 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                Ok(0)
+            }
+            TrapId::JniPopLocalFrame | TrapId::JniNewLocalRef => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(a1)
+            }
+            TrapId::JniNewGlobalRef => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 {
+                    return Ok(0);
+                }
+                if self.global_refs.len() >= 4096 && !self.global_refs.contains_key(&a1) {
+                    return Ok(0);
+                }
+                *self.global_refs.entry(a1).or_insert(0) += 1;
+                Ok(a1)
+            }
+            TrapId::JniDeleteGlobalRef => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 != 0
+                    && let Some(cnt) = self.global_refs.get_mut(&a1)
+                {
+                    if *cnt <= 1 {
+                        self.global_refs.remove(&a1);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+                Ok(0)
+            }
+            TrapId::JniDeleteLocalRef => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(0)
+            }
+            TrapId::JniIsSameObject => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(u64::from(a1 == a2))
+            }
+            TrapId::JniGetObjectRefType => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let ty = if a1 == 0 {
+                    0u64 // JNIInvalidRefType
+                } else if self.global_refs.contains_key(&a1) {
+                    2u64 // JNIGlobalRefType
+                } else {
+                    1u64 // JNILocalRefType
+                };
+                Ok(ty)
+            }
+            TrapId::JniGetSuperclass => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 || (!self.jclasses.contains_key(&a1) && !self.auto_resolve_jni_metadata) {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                Ok(0)
+            }
+            TrapId::JniIsAssignableFrom => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 || a2 == 0 {
+                    return Err(BridgeError::InvalidJClass(if a1 == 0 { a1 } else { a2 }));
+                }
+                Ok(1)
+            }
+            TrapId::JniNewObject => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if !self.jclasses.contains_key(&a1) {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                if self.jobjects.len() >= MAX_JOBJECTS {
+                    return Err(BridgeError::InvalidArgument("JNI jobject table full"));
+                }
+                let h = self.next_jobject;
+                self.next_jobject = self.next_jobject.saturating_add(1);
+                self.jobjects.insert(h, a1);
+                Ok(h)
+            }
+            TrapId::JniIsInstanceOf => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a2 == 0 || (!self.jclasses.contains_key(&a2) && !self.auto_resolve_jni_metadata) {
+                    return Err(BridgeError::InvalidJClass(a2));
+                }
+                Ok(u64::from(a1 != 0))
+            }
+            TrapId::JniGetArrayLength => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 && self.auto_resolve_jni_metadata {
+                    return Ok(0);
+                }
+                let len = match self.jarrays.get(&a1) {
+                    Some(JArrayData::Objects(v)) => v.len(),
+                    Some(JArrayData::Prim { len, .. }) => *len,
+                    None => return Err(BridgeError::InvalidArgument("invalid jarray handle")),
+                };
+                Ok(len as u64)
+            }
+            TrapId::JniNewObjectArray => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let len_i32 = a1 as i32;
+                if len_i32 < 0 || len_i32 as usize > MAX_JARRAY_ELEMS {
+                    return Err(BridgeError::InvalidArgument("NewObjectArray length out of bounds"));
+                }
+                if self.jarrays.len() >= MAX_JARRAYS {
+                    return Err(BridgeError::InvalidArgument("JNI jarray table full"));
+                }
+                let init_val = cpu.read(x(3), Width::X64);
+                let h = self.next_jarray;
+                self.next_jarray = self.next_jarray.saturating_add(1);
+                self.jarrays
+                    .insert(h, JArrayData::Objects(vec![init_val; len_i32 as usize]));
+                Ok(h)
+            }
+            TrapId::JniGetObjectArrayElement => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 && self.auto_resolve_jni_metadata {
+                    return Ok(self.auto_resolve_return_handle("Ljava/lang/Object;") as u64);
+                }
+                let Some(JArrayData::Objects(v)) = self.jarrays.get(&a1) else {
+                    return Err(BridgeError::InvalidArgument("invalid jobjectArray handle"));
+                };
+                let idx = a2 as i32;
+                if idx < 0 || idx as usize >= v.len() {
+                    if idx >= 0 && self.auto_resolve_jni_metadata {
+                        return Ok(self.auto_resolve_return_handle("Ljava/lang/Object;") as u64);
+                    }
+                    self.pending_exception = Some((
+                        "java/lang/ArrayIndexOutOfBoundsException".to_owned(),
+                        format!("index={idx}"),
+                    ));
+                    return Ok(0);
+                }
+                Ok(v[idx as usize])
+            }
+            TrapId::JniSetObjectArrayElement => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let val = cpu.read(x(3), Width::X64);
+                let Some(JArrayData::Objects(v)) = self.jarrays.get_mut(&a1) else {
+                    return Err(BridgeError::InvalidArgument("invalid jobjectArray handle"));
+                };
+                let idx = a2 as i32;
+                if idx < 0 || idx as usize >= v.len() {
+                    self.pending_exception = Some((
+                        "java/lang/ArrayIndexOutOfBoundsException".to_owned(),
+                        format!("index={idx}"),
+                    ));
+                    return Ok(0);
+                }
+                v[idx as usize] = val;
+                Ok(0)
+            }
+            TrapId::JniNewPrimArray1
+            | TrapId::JniNewPrimArray2
+            | TrapId::JniNewPrimArray4
+            | TrapId::JniNewPrimArray8 => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let elem_size = match trap {
+                    TrapId::JniNewPrimArray1 => 1usize,
+                    TrapId::JniNewPrimArray2 => 2usize,
+                    TrapId::JniNewPrimArray4 => 4usize,
+                    _ => 8usize,
+                };
+                let len_i32 = a1 as i32;
+                if len_i32 < 0 || len_i32 as usize > MAX_JARRAY_ELEMS {
+                    return Err(BridgeError::InvalidArgument("NewPrimArray length out of bounds"));
+                }
+                let len = len_i32 as usize;
+                let byte_len = len
+                    .checked_mul(elem_size)
+                    .filter(|&n| n <= MAX_JARRAY_BYTES)
+                    .ok_or(BridgeError::InvalidArgument("NewPrimArray byte size exceeds cap"))?;
+                if self.jarrays.len() >= MAX_JARRAYS {
+                    return Err(BridgeError::InvalidArgument("JNI jarray table full"));
+                }
+                let h = self.next_jarray;
+                self.next_jarray = self.next_jarray.saturating_add(1);
+                self.jarrays.insert(
+                    h,
+                    JArrayData::Prim {
+                        len,
+                        elem_size,
+                        bytes: vec![0u8; byte_len],
+                    },
+                );
+                Ok(h)
+            }
+            TrapId::JniGetPrimArrayElements => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let Some(JArrayData::Prim { bytes, .. }) = self.jarrays.get(&a1) else {
+                    return Err(BridgeError::InvalidArgument("invalid primitive jarray handle"));
+                };
+                let raw = if bytes.is_empty() {
+                    vec![0u8; 1]
+                } else {
+                    bytes.clone()
+                };
+                if raw.len() > MAX_ALLOC_BYTES as usize {
+                    return Err(BridgeError::InvalidArgument("array elements exceed arena cap"));
+                }
+                let buf = self.arena_malloc(raw.len() as u64)?;
+                if buf == 0 {
+                    return Ok(0);
+                }
+                if let Err(e) = self.arena.write(buf, &raw) {
+                    let _ = self.arena_free(buf);
+                    return Err(e.into());
+                }
+                if a2 != 0
+                    && let Err(e) = self.arena.write(a2, &[1u8])
+                {
+                    let _ = self.arena_free(buf);
+                    return Err(e.into());
+                }
+                self.array_pins.push((a1, buf));
+                Ok(buf)
+            }
+            TrapId::JniReleasePrimArrayElements => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let mode = cpu.read(x(3), Width::X64) as i32;
+                let byte_len = match self.jarrays.get(&a1) {
+                    Some(JArrayData::Prim { bytes, .. }) => bytes.len(),
+                    _ => return Err(BridgeError::InvalidArgument("invalid primitive jarray handle")),
+                };
+                if a2 == 0 {
+                    return Ok(0);
+                }
+                let pos = self
+                    .array_pins
+                    .iter()
+                    .position(|&(h, p)| h == a1 && p == a2)
+                    .ok_or(BridgeError::InvalidArgument("unpinned Release*ArrayElements pointer"))?;
+                if mode == 0 || mode == 1 {
+                    let mut tmp = vec![0u8; byte_len];
+                    if byte_len > 0 {
+                        self.arena.memory().read(a2, &mut tmp)?;
+                    }
+                    if let Some(JArrayData::Prim { bytes, .. }) = self.jarrays.get_mut(&a1) {
+                        *bytes = tmp;
+                    }
+                }
+                if mode != 1 {
+                    self.array_pins.swap_remove(pos);
+                    self.arena_free(a2)?;
+                }
+                Ok(0)
+            }
+            TrapId::JniGetPrimArrayRegion => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let start = a2 as i32;
+                let len = cpu.read(x(3), Width::X64) as i32;
+                let buf = cpu.read(x(4), Width::X64);
+                let Some(JArrayData::Prim {
+                    len: arr_len,
+                    elem_size,
+                    bytes,
+                }) = self.jarrays.get(&a1)
+                else {
+                    return Err(BridgeError::InvalidArgument("invalid primitive jarray handle"));
+                };
+                if start < 0
+                    || len < 0
+                    || (start as usize)
+                        .checked_add(len as usize)
+                        .is_none_or(|end| end > *arr_len)
+                {
+                    self.pending_exception = Some((
+                        "java/lang/ArrayIndexOutOfBoundsException".to_owned(),
+                        format!("start={start} len={len}"),
+                    ));
+                    return Ok(0);
+                }
+                if len > 0 {
+                    if buf == 0 {
+                        return Err(BridgeError::InvalidArgument("null Get*ArrayRegion buffer"));
+                    }
+                    let off = (start as usize) * (*elem_size);
+                    let n = (len as usize) * (*elem_size);
+                    self.arena.memory_mut().write(buf, &bytes[off..off + n])?;
+                }
+                Ok(0)
+            }
+            TrapId::JniSetPrimArrayRegion => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let start = a2 as i32;
+                let len = cpu.read(x(3), Width::X64) as i32;
+                let buf = cpu.read(x(4), Width::X64);
+                let (arr_len, elem_size) = match self.jarrays.get(&a1) {
+                    Some(JArrayData::Prim { len, elem_size, .. }) => (*len, *elem_size),
+                    _ => return Err(BridgeError::InvalidArgument("invalid primitive jarray handle")),
+                };
+                if start < 0
+                    || len < 0
+                    || (start as usize)
+                        .checked_add(len as usize)
+                        .is_none_or(|end| end > arr_len)
+                {
+                    self.pending_exception = Some((
+                        "java/lang/ArrayIndexOutOfBoundsException".to_owned(),
+                        format!("start={start} len={len}"),
+                    ));
+                    return Ok(0);
+                }
+                if len > 0 {
+                    if buf == 0 {
+                        return Err(BridgeError::InvalidArgument("null Set*ArrayRegion buffer"));
+                    }
+                    let off = (start as usize) * elem_size;
+                    let n = (len as usize) * elem_size;
+                    let mut tmp = vec![0u8; n];
+                    self.arena.memory().read(buf, &mut tmp)?;
+                    if let Some(JArrayData::Prim { bytes, .. }) = self.jarrays.get_mut(&a1) {
+                        bytes[off..off + n].copy_from_slice(&tmp);
+                    }
+                }
+                Ok(0)
+            }
+            TrapId::JniMonitorOp => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                Ok(0)
+            }
+            TrapId::JniNewDirectByteBuffer => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 || (a2 as i64) < 0 {
+                    return Ok(0);
+                }
+                let h = self.next_jdirect_buf;
+                self.next_jdirect_buf = self.next_jdirect_buf.saturating_add(1);
+                self.jdirect_bufs.insert(h, (a1, a2));
+                Ok(h)
+            }
+            TrapId::JniGetDirectBufferAddress => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(self.jdirect_bufs.get(&a1).map_or(0, |&(addr, _)| addr))
+            }
+            TrapId::JniGetDirectBufferCapacity => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                Ok(self
+                    .jdirect_bufs
+                    .get(&a1)
+                    .map_or((-1i64) as u64, |&(_, cap)| cap))
+            }
+            TrapId::JniGetObjectClass => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 {
+                    if self.auto_resolve_jni_metadata {
+                        return Ok(self.register_class("java/lang/Object"));
+                    }
+                    return Err(BridgeError::InvalidArgument(
+                        "GetObjectClass called with null jobject",
+                    ));
+                }
+                if let Some(&cls_h) = self.jobjects.get(&a1) {
+                    return Ok(cls_h);
+                }
+                let cls_name = if self.jclasses.contains_key(&a1) {
+                    "java/lang/Class"
+                } else if self.jstrings.contains_key(&a1) {
+                    "java/lang/String"
+                } else if a1 == JTHROWABLE_HANDLE_BASE {
+                    "java/lang/Throwable"
+                } else {
+                    "java/lang/Object"
+                };
+                Ok(self.register_class(cls_name))
+            }
             TrapId::JniGetMethodId | TrapId::JniGetStaticMethodId => {
                 if a0 != JNI_ENV_ADDR {
                     return Err(BridgeError::InvalidJniEnv(a0));
@@ -13727,6 +15513,21 @@ impl BionicJniBridge {
                 let key = (a1, name.clone(), sig.clone(), is_static);
                 match self.jmethod_lookup.get(&key).copied() {
                     Some(mid) => Ok(mid),
+                    None if self.auto_resolve_jni_metadata
+                        && !name.is_empty()
+                        && sig.starts_with('(') =>
+                    {
+                        let cls_name = self.jclasses[&a1].clone();
+                        let ret_desc = sig.rsplit(')').next().unwrap_or("");
+                        let default_ret = self.auto_resolve_return_handle(ret_desc);
+                        Ok(self.register_int_method(
+                            &cls_name,
+                            &name,
+                            &sig,
+                            is_static,
+                            Box::new(move |_, _| Ok(default_ret)),
+                        ))
+                    }
                     None => {
                         self.pending_exception = Some((
                             "java/lang/NoSuchMethodError".to_owned(),
@@ -13735,6 +15536,103 @@ impl BionicJniBridge {
                         Ok(0)
                     }
                 }
+            }
+            TrapId::JniCallVoidMethod | TrapId::JniCallStaticVoidMethod => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if self.pending_exception.is_some() {
+                    return Err(BridgeError::InvalidArgument(
+                        "JNI call issued with pending exception",
+                    ));
+                }
+                let is_static = trap == TrapId::JniCallStaticVoidMethod;
+                let entry = self
+                    .jmethods
+                    .get(&a2)
+                    .ok_or(BridgeError::InvalidMethodId(a2))?;
+                if entry.is_static != is_static {
+                    return Err(BridgeError::InvalidMethodId(a2));
+                }
+                if is_static && entry.class_handle != a1 {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                let args = [
+                    cpu.read(x(3), Width::X64),
+                    cpu.read(x(4), Width::X64),
+                    cpu.read(x(5), Width::X64),
+                    cpu.read(x(6), Width::X64),
+                    cpu.read(x(7), Width::X64),
+                ];
+                if let Err((exc_cls, exc_msg)) = (entry.callback)(a1, &args) {
+                    self.pending_exception = Some((exc_cls, exc_msg));
+                }
+                Ok(0)
+            }
+            TrapId::JniGetFieldId | TrapId::JniGetStaticFieldId => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if !self.jclasses.contains_key(&a1) {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                let is_static = trap == TrapId::JniGetStaticFieldId;
+                let name = read_guest_cstr(self.arena.memory(), a2)?;
+                let sig = read_guest_cstr(self.arena.memory(), cpu.read(x(3), Width::X64))?;
+                let key = (a1, name.clone(), sig.clone(), is_static);
+                if let Some(&fid) = self.jfield_lookup.get(&key) {
+                    return Ok(fid);
+                }
+                if self.auto_resolve_jni_metadata && !name.is_empty() && !sig.is_empty() {
+                    let fid = self.next_jfield;
+                    self.next_jfield = self.next_jfield.saturating_add(1);
+                    self.jfields.insert(fid, (a1, is_static));
+                    self.jfield_lookup.insert(key, fid);
+                    return Ok(fid);
+                }
+                self.pending_exception = Some((
+                    "java/lang/NoSuchFieldError".to_owned(),
+                    format!("{name}:{sig}"),
+                ));
+                Ok(0)
+            }
+            TrapId::JniGetField | TrapId::JniGetStaticField => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let is_static = trap == TrapId::JniGetStaticField;
+                let &(cls_h, entry_static) = self
+                    .jfields
+                    .get(&a2)
+                    .ok_or(BridgeError::InvalidFieldId(a2))?;
+                if entry_static != is_static {
+                    return Err(BridgeError::InvalidFieldId(a2));
+                }
+                if is_static && cls_h != a1 {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                Ok(self.jfield_values.get(&(a1, a2)).copied().unwrap_or(0))
+            }
+            TrapId::JniSetField | TrapId::JniSetStaticField => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let is_static = trap == TrapId::JniSetStaticField;
+                let &(cls_h, entry_static) = self
+                    .jfields
+                    .get(&a2)
+                    .ok_or(BridgeError::InvalidFieldId(a2))?;
+                if entry_static != is_static {
+                    return Err(BridgeError::InvalidFieldId(a2));
+                }
+                if is_static && cls_h != a1 {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
+                if a1 != 0 {
+                    self.jfield_values
+                        .insert((a1, a2), cpu.read(x(3), Width::X64));
+                }
+                Ok(0)
             }
             TrapId::JniCallIntMethod | TrapId::JniCallStaticIntMethod => {
                 if a0 != JNI_ENV_ADDR {
@@ -13823,6 +15721,177 @@ impl BionicJniBridge {
                 }
                 Ok(0)
             }
+            TrapId::JniNewString => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if self.jstrings.len() >= MAX_JSTRINGS {
+                    return Err(BridgeError::StringLimit);
+                }
+                let len_i32 = a2 as i32;
+                if len_i32 < 0 || len_i32 as usize > MAX_STRLEN_BYTES {
+                    return Err(BridgeError::StringLimit);
+                }
+                let len = len_i32 as usize;
+                let s = if len == 0 {
+                    String::new()
+                } else {
+                    if a1 == 0 {
+                        return Err(BridgeError::InvalidArgument("null NewString chars pointer"));
+                    }
+                    let mut raw = vec![0u8; len * 2];
+                    self.arena.memory().read(a1, &mut raw)?;
+                    let mut units = Vec::with_capacity(len);
+                    for pair in raw.chunks_exact(2) {
+                        units.push(u16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                    String::from_utf16_lossy(&units)
+                };
+                let handle = self.next_jstring;
+                self.next_jstring = self
+                    .next_jstring
+                    .checked_add(1)
+                    .ok_or(BridgeError::StringLimit)?;
+                self.jstrings.insert(handle, s);
+                Ok(handle)
+            }
+            TrapId::JniGetStringLength => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let s = self
+                    .jstrings
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJString(a1))?;
+                Ok(s.encode_utf16().count() as u64)
+            }
+            TrapId::JniGetStringChars => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let s = self
+                    .jstrings
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJString(a1))?;
+                let mut raw = Vec::with_capacity((s.len() + 1) * 2);
+                for u in s.encode_utf16() {
+                    raw.extend_from_slice(&u.to_le_bytes());
+                }
+                raw.extend_from_slice(&0u16.to_le_bytes());
+                if raw.len() > MAX_MEMCPY_BYTES {
+                    return Err(BridgeError::StringLimit);
+                }
+                let buf = self.arena_malloc(raw.len() as u64)?;
+                if buf == 0 {
+                    return Ok(0);
+                }
+                if let Err(e) = self.arena.write(buf, &raw) {
+                    let _ = self.arena_free(buf);
+                    return Err(e.into());
+                }
+                if a2 != 0
+                    && let Err(e) = self.arena.write(a2, &[1u8])
+                {
+                    let _ = self.arena_free(buf);
+                    return Err(e.into());
+                }
+                self.utf16_pins.push((a1, buf));
+                Ok(buf)
+            }
+            TrapId::JniReleaseStringChars => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if !self.jstrings.contains_key(&a1) {
+                    return Err(BridgeError::InvalidJString(a1));
+                }
+                if a2 == 0 {
+                    return Ok(0);
+                }
+                let pos = self
+                    .utf16_pins
+                    .iter()
+                    .position(|&(h, p)| h == a1 && p == a2)
+                    .ok_or(BridgeError::InvalidReleaseChars { jstr: a1, ptr: a2 })?;
+                self.utf16_pins.swap_remove(pos);
+                self.arena_free(a2)?;
+                Ok(0)
+            }
+            TrapId::JniGetStringRegion => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let s = self
+                    .jstrings
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJString(a1))?;
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let start = a2 as i32;
+                let len = cpu.read(x(3), Width::X64) as i32;
+                let buf = cpu.read(x(4), Width::X64);
+                if start < 0
+                    || len < 0
+                    || (start as usize)
+                        .checked_add(len as usize)
+                        .is_none_or(|end| end > units.len())
+                {
+                    self.pending_exception = Some((
+                        "java/lang/StringIndexOutOfBoundsException".to_owned(),
+                        format!("start={start} len={len}"),
+                    ));
+                    return Ok(0);
+                }
+                if len > 0 {
+                    if buf == 0 {
+                        return Err(BridgeError::InvalidArgument(
+                            "null GetStringRegion out buffer",
+                        ));
+                    }
+                    let slice = &units[start as usize..(start + len) as usize];
+                    let mut raw = Vec::with_capacity(slice.len() * 2);
+                    for &u in slice {
+                        raw.extend_from_slice(&u.to_le_bytes());
+                    }
+                    self.arena.memory_mut().write(buf, &raw)?;
+                }
+                Ok(0)
+            }
+            TrapId::JniGetStringUtfRegion => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let s = self
+                    .jstrings
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJString(a1))?;
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let start = a2 as i32;
+                let len = cpu.read(x(3), Width::X64) as i32;
+                let buf = cpu.read(x(4), Width::X64);
+                if start < 0
+                    || len < 0
+                    || (start as usize)
+                        .checked_add(len as usize)
+                        .is_none_or(|end| end > units.len())
+                {
+                    self.pending_exception = Some((
+                        "java/lang/StringIndexOutOfBoundsException".to_owned(),
+                        format!("start={start} len={len}"),
+                    ));
+                    return Ok(0);
+                }
+                if len > 0 {
+                    if buf == 0 {
+                        return Err(BridgeError::InvalidArgument(
+                            "null GetStringUTFRegion out buffer",
+                        ));
+                    }
+                    let sub =
+                        String::from_utf16_lossy(&units[start as usize..(start + len) as usize]);
+                    self.arena.memory_mut().write(buf, sub.as_bytes())?;
+                }
+                Ok(0)
+            }
             TrapId::JniNewStringUtf => {
                 if a0 != JNI_ENV_ADDR {
                     return Err(BridgeError::InvalidJniEnv(a0));
@@ -13870,6 +15939,44 @@ impl BionicJniBridge {
                 self.utf_pins.push((a1, buf));
                 Ok(buf)
             }
+            TrapId::JniUnregisterNatives => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let class_name = self
+                    .jclasses
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJClass(a1))?
+                    .clone();
+                self.registered_natives
+                    .retain(|(cls, _, _), _| cls != &class_name);
+                Ok(0)
+            }
+            TrapId::JniGetJavaVm => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                if a1 == 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                if !a1.is_multiple_of(8) {
+                    return Err(BridgeError::InvalidArgument(
+                        "GetJavaVM out-pointer unaligned",
+                    ));
+                }
+                self.arena.memory_mut().write_u64(a1, JAVA_VM_ADDR)?;
+                Ok(0)
+            }
+            TrapId::JniGetStringUtfLength => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let s = self
+                    .jstrings
+                    .get(&a1)
+                    .ok_or(BridgeError::InvalidJString(a1))?;
+                Ok(s.len() as u64)
+            }
             TrapId::JniReleaseStringUtfChars => {
                 if a0 != JNI_ENV_ADDR {
                     return Err(BridgeError::InvalidJniEnv(a0));
@@ -13890,6 +15997,83 @@ impl BionicJniBridge {
                 Ok(0)
             }
             TrapId::JniUnimplemented => Err(BridgeError::UnimplementedJniSlot),
+            TrapId::JavaVmUnimplemented => Err(BridgeError::UnimplementedJavaVmSlot),
+            TrapId::JavaVmDestroyJavaVm => {
+                if a0 != JAVA_VM_ADDR {
+                    return Err(BridgeError::InvalidJavaVm(a0));
+                }
+                Ok(0)
+            }
+            TrapId::JavaVmDetachCurrentThread => {
+                if a0 != JAVA_VM_ADDR {
+                    return Err(BridgeError::InvalidJavaVm(a0));
+                }
+                self.jvm_thread_attached = false;
+                Ok(0)
+            }
+            TrapId::JavaVmAttachCurrentThread | TrapId::JavaVmAttachCurrentThreadAsDaemon => {
+                if a0 != JAVA_VM_ADDR {
+                    return Err(BridgeError::InvalidJavaVm(a0));
+                }
+                if a1 == 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                if !a1.is_multiple_of(8) {
+                    return Err(BridgeError::InvalidArgument(
+                        "AttachCurrentThread penv pointer unaligned",
+                    ));
+                }
+                if a2 != 0 {
+                    if !a2.is_multiple_of(8) {
+                        return Err(BridgeError::InvalidArgument(
+                            "AttachCurrentThread JavaVMAttachArgs unaligned",
+                        ));
+                    }
+                    let ver = self.arena.memory().read_u32(a2)?;
+                    if !matches!(
+                        ver,
+                        JNI_VERSION_1_1 | JNI_VERSION_1_2 | JNI_VERSION_1_4 | JNI_VERSION_1_6
+                    ) {
+                        self.arena.memory_mut().write_u64(a1, 0)?;
+                        return Ok(i64::from(JNI_EVERSION) as u64);
+                    }
+                    let name_ptr = self.arena.memory().read_u64(a2 + 8)?;
+                    if name_ptr != 0
+                        && let Ok(tname) = read_guest_cstr(self.arena.memory(), name_ptr)
+                        && !tname.is_empty()
+                    {
+                        self.thread_name = tname.chars().take(64).collect();
+                    }
+                }
+                self.jvm_thread_attached = true;
+                self.arena.memory_mut().write_u64(a1, JNI_ENV_ADDR)?;
+                Ok(0)
+            }
+            TrapId::JavaVmGetEnv => {
+                if a0 != JAVA_VM_ADDR {
+                    return Err(BridgeError::InvalidJavaVm(a0));
+                }
+                if a1 == 0 {
+                    return Ok(i64::from(JNI_ERR) as u64);
+                }
+                if !a1.is_multiple_of(8) {
+                    return Err(BridgeError::InvalidArgument("GetEnv penv pointer unaligned"));
+                }
+                let version = a2 as u32;
+                if !matches!(
+                    version,
+                    JNI_VERSION_1_1 | JNI_VERSION_1_2 | JNI_VERSION_1_4 | JNI_VERSION_1_6
+                ) {
+                    self.arena.memory_mut().write_u64(a1, 0)?;
+                    return Ok(i64::from(JNI_EVERSION) as u64);
+                }
+                if !self.jvm_thread_attached {
+                    self.arena.memory_mut().write_u64(a1, 0)?;
+                    return Ok(i64::from(JNI_EDETACHED) as u64);
+                }
+                self.arena.memory_mut().write_u64(a1, JNI_ENV_ADDR)?;
+                Ok(0)
+            }
         }
     }
 }

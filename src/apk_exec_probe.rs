@@ -29,6 +29,7 @@ const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_COLLECTION_ITEMS: usize = 1_024;
 const MAX_STRING_BYTES: usize = 65_536;
 pub const MAX_FUEL: u64 = 1_000_000;
+const ACC_STATIC: u32 = 0x0008;
 const ACC_NATIVE: u32 = 0x0100;
 const ACC_ABSTRACT: u32 = 0x0400;
 
@@ -789,6 +790,7 @@ struct HeapObj {
     visibility: u8,
     text: Option<String>,
     hint: Option<String>,
+    xml_hint: Option<String>,
     orientation: Option<String>,
     layout_width: Option<String>,
     layout_height: Option<String>,
@@ -810,6 +812,7 @@ impl HeapObj {
             visibility: axml_layout::VISIBILITY_VISIBLE,
             text: None,
             hint: None,
+            xml_hint: None,
             orientation: None,
             layout_width: None,
             layout_height: None,
@@ -1595,6 +1598,8 @@ struct Vm<'a> {
     layout_id: Option<u32>,
     activity_obj: Option<usize>,
     application_obj: Option<usize>,
+    loaded_jni_libs: std::collections::HashSet<String>,
+    jni_bridges: Vec<crate::bionic_jni_bridge::BionicJniBridge>,
     pending_exception: Option<Value>,
     stop: Option<ProbeStop>,
 }
@@ -1851,6 +1856,8 @@ impl<'a> Vm<'a> {
             layout_id: None,
             activity_obj: None,
             application_obj: None,
+            loaded_jni_libs: std::collections::HashSet::new(),
+            jni_bridges: Vec::new(),
             pending_exception: None,
             stop: None,
         })
@@ -1967,6 +1974,7 @@ impl<'a> Vm<'a> {
             visibility: node.visibility,
             text: node.text.clone(),
             hint: node.hint.clone(),
+            xml_hint: node.hint.clone(),
             orientation: node.orientation.clone(),
             layout_width: node.layout_width.clone(),
             layout_height: node.layout_height.clone(),
@@ -2043,7 +2051,7 @@ impl<'a> Vm<'a> {
             id,
             view_obj: Some(obj_id),
             text: obj.text.clone(),
-            hint: obj.hint.clone(),
+            hint: obj.hint.clone().or_else(|| obj.xml_hint.clone()),
             orientation: obj.orientation.clone(),
             layout_width: obj.layout_width.clone(),
             layout_height: obj.layout_height.clone(),
@@ -2058,7 +2066,11 @@ impl<'a> Vm<'a> {
         };
         let mut visited = std::collections::HashSet::new();
         if let Some(tree) = self.materialize_view_node(root_id, 0, &mut visited) {
-            let texts = tree.collect_texts();
+            let texts: Vec<&str> = tree
+                .collect_texts()
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
             if !texts.is_empty() {
                 self.ui_text = Some(texts.join("\n"));
             } else if self.inflated_views.contains_key(&root_id) {
@@ -16825,11 +16837,29 @@ impl<'a> Vm<'a> {
                         | "mediandk"
                         | "vulkan"
                 );
-                if archive_has_entry(self.archive, entry_path.as_bytes()) {
+                if self.loaded_jni_libs.contains(&name) {
                     self.record_call(format!(
-                        "hook System.loadLibrary({name:?}) -> verified {entry_path} [native-stub]"
+                        "hook System.loadLibrary({name:?}) -> already-loaded"
                     ));
                     return Ok(Some(CallOutcome::Returned(None)));
+                }
+                if archive_has_entry(self.archive, entry_path.as_bytes()) {
+                    match self.try_load_guest_jni_dso(&name, &entry_path)? {
+                        JniDsoLoadResult::Linked => {
+                            self.loaded_jni_libs.insert(name);
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                        JniDsoLoadResult::Thrown(exc) => {
+                            return Ok(Some(CallOutcome::Thrown(exc)));
+                        }
+                        JniDsoLoadResult::FallbackStub => {
+                            self.loaded_jni_libs.insert(name.clone());
+                            self.record_call(format!(
+                                "hook System.loadLibrary({name:?}) -> verified {entry_path} [native-stub]"
+                            ));
+                            return Ok(Some(CallOutcome::Returned(None)));
+                        }
+                    }
                 }
                 if is_ndk_stub {
                     self.record_call(format!(
@@ -30836,6 +30866,18 @@ impl<'a> Vm<'a> {
             return Ok(CallOutcome::Stopped);
         };
         if access & ACC_NATIVE != 0 {
+            if let Some(result) = self.try_dispatch_jni_native(
+                caller_class,
+                caller_method,
+                caller_pc,
+                &target_class,
+                &sig.name,
+                &sig.proto,
+                (access & ACC_STATIC) != 0,
+                args,
+            )? {
+                return Ok(result);
+            }
             #[cfg(test)]
             if let Some(result) = owned_garden_jlong::try_call(
                 self,
@@ -33644,6 +33686,8 @@ fn push_inflated_ui_boxes(
         truncate_ui_ascii(text, max_label_chars)
     } else if let Some(hint) = node.hint.as_deref().filter(|t| !t.is_empty()) {
         truncate_ui_ascii(hint, max_label_chars)
+    } else if is_input {
+        String::new()
     } else if is_progress && w.min(h) >= 18 {
         if spinner_anchor.is_none() {
             let r = ((w.min(h) as f32) * 0.28).clamp(5.0, 22.0);
@@ -34094,20 +34138,23 @@ impl ApkUiController {
     }
 
     fn redraw_base_canvas(&mut self) {
-        use crate::guest_gles_bridge::render_ui_boxes_rgba8;
+        use crate::guest_gles_bridge::{
+            fill_rect_rgba8, render_ui_boxes_rgba8, stroke_rect_rgba8,
+        };
         let mut active = self.scene.boxes.clone();
-        if let Some((f_vo, f_rid)) = self.focused_edit
-            && let Some(idx) = self.find_matching_box(f_vo, f_rid)
-            && idx > 0
-            && idx + 1 < active.len()
-        {
-            active[idx].border_rgba = [96, 238, 255, 255];
-        }
         if let Some(idx) = self
             .selected_box
             .filter(|&i| i > 0 && i + 1 < active.len())
         {
             active[idx].border_rgba = [255, 214, 74, 255];
+        }
+        let focused_idx = self
+            .focused_edit
+            .and_then(|(f_vo, f_rid)| self.find_matching_box(f_vo, f_rid))
+            .filter(|&i| i > 0 && i + 1 < active.len());
+        if let Some(idx) = focused_idx {
+            active[idx].bg_rgba = [36, 68, 112, 255];
+            active[idx].border_rgba = [96, 238, 255, 255];
         }
         if let Some(note) = &self.status_note {
             let max_cols = ((self.width as i32 - 44).max(12) / 6) as usize;
@@ -34123,6 +34170,48 @@ impl ApkUiController {
             Self::CLEAR_RGBA,
             &active,
         );
+        if let Some(idx) = focused_idx {
+            let b = &active[idx];
+            if b.w >= 6 && b.h >= 10 {
+                stroke_rect_rgba8(
+                    &mut self.base_canvas,
+                    self.width,
+                    self.height,
+                    b.x + 1,
+                    b.y + 1,
+                    (b.w - 2) as u32,
+                    (b.h - 2) as u32,
+                    1,
+                    [96, 238, 255, 255],
+                );
+                let has_typed_text = !self.edit_buffer.is_empty();
+                let text_w = b.label.chars().count().saturating_mul(6).saturating_sub(1) as i32;
+                let tx = if !b.label.is_empty() && text_w < b.w - 4 {
+                    b.x.saturating_add((b.w - text_w) / 2)
+                } else {
+                    b.x.saturating_add(4)
+                };
+                let caret_x = if has_typed_text && !b.label.is_empty() {
+                    (tx + text_w + 2).clamp(b.x + 4, b.x + b.w - 5)
+                } else if !b.label.is_empty() {
+                    (tx - 3).clamp(b.x + 4, b.x + b.w - 5)
+                } else {
+                    (b.x + 5).min(b.x + b.w - 4)
+                };
+                let caret_h = (b.h - 8).clamp(7, 13);
+                let caret_y = b.y + (b.h - caret_h) / 2;
+                fill_rect_rgba8(
+                    &mut self.base_canvas,
+                    self.width,
+                    self.height,
+                    caret_x,
+                    caret_y,
+                    2,
+                    caret_h as u32,
+                    [120, 246, 255, 255],
+                );
+            }
+        }
     }
 
     pub fn render_frame(&self, phase: f32, out_rgba8: &mut Vec<u8>) {
@@ -34379,6 +34468,438 @@ fn archive_has_entry(archive: &[u8], target: &[u8]) -> bool {
         p = rec_end;
     }
     false
+}
+
+const MAX_INLINE_PROBE_DSO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INLINE_JNI_BRIDGES: usize = 8;
+const INLINE_JNI_CALL_BUDGET: u64 = 200_000;
+
+enum JniDsoLoadResult {
+    Linked,
+    FallbackStub,
+    Thrown(Value),
+}
+
+fn archive_read_bounded_entry(
+    archive: &[u8],
+    target: &[u8],
+    max_uncomp: usize,
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let last = archive.len().checked_sub(22)?;
+    let mut eocd = None;
+    for i in (last.saturating_sub(65_535)..=last).rev() {
+        if &archive[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([archive[i + 20], archive[i + 21]]) as usize;
+            if i + 22 + comment_len == archive.len() {
+                eocd = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd?;
+    let cd_size = u32::from_le_bytes(archive[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(archive[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let cd_end = cd_off.checked_add(cd_size)?;
+    if cd_end > eocd {
+        return None;
+    }
+    let mut p = cd_off;
+    for _ in 0..32_768 {
+        if p + 46 > cd_end || &archive[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([archive[p + 10], archive[p + 11]]);
+        let comp_sz = u32::from_le_bytes(archive[p + 20..p + 24].try_into().unwrap()) as usize;
+        let uncomp_sz = u32::from_le_bytes(archive[p + 24..p + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes([archive[p + 28], archive[p + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[p + 30], archive[p + 31]]) as usize;
+        let comm_len = u16::from_le_bytes([archive[p + 32], archive[p + 33]]) as usize;
+        let lfh_off = u32::from_le_bytes(archive[p + 42..p + 46].try_into().unwrap()) as usize;
+        let rec_end = p
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comm_len))?;
+        if rec_end > cd_end {
+            break;
+        }
+        if &archive[p + 46..p + 46 + name_len] == target {
+            if uncomp_sz > max_uncomp || comp_sz > max_uncomp {
+                return Some(Err("DSO exceeds inline size cap"));
+            }
+            let lfh_hdr_end = lfh_off.checked_add(30)?;
+            if lfh_hdr_end > archive.len() || &archive[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+                return Some(Err("invalid local file header"));
+            }
+            let ln = u16::from_le_bytes([archive[lfh_off + 26], archive[lfh_off + 27]]) as usize;
+            let le = u16::from_le_bytes([archive[lfh_off + 28], archive[lfh_off + 29]]) as usize;
+            let data_start = lfh_hdr_end.checked_add(ln)?.checked_add(le)?;
+            let data_end = data_start.checked_add(comp_sz)?;
+            if data_end > archive.len() {
+                return Some(Err("truncated entry payload"));
+            }
+            let raw = &archive[data_start..data_end];
+            return Some(match method {
+                0 => {
+                    if raw.len() != uncomp_sz {
+                        Err("stored entry size mismatch")
+                    } else {
+                        Ok(raw.to_vec())
+                    }
+                }
+                8 => crate::deflate::inflate_raw(raw, uncomp_sz)
+                    .map_err(|_| "deflate decompression failed"),
+                _ => Err("unsupported zip compression method"),
+            });
+        }
+        p = rec_end;
+    }
+    None
+}
+
+fn jni_escape_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut u16_buf = [0u16; 2];
+    for ch in s.chars() {
+        match ch {
+            '/' => out.push('_'),
+            '_' => out.push_str("_1"),
+            ';' => out.push_str("_2"),
+            '[' => out.push_str("_3"),
+            '0'..='9' | 'a'..='z' | 'A'..='Z' => out.push(ch),
+            other => {
+                for &unit in other.encode_utf16(&mut u16_buf).iter() {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "_0{unit:04x}");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn jni_mangle_symbols(jni_cls: &str, method_name: &str, proto: &str) -> (String, Option<String>) {
+    let short = format!(
+        "Java_{}_{}",
+        jni_escape_ident(jni_cls),
+        jni_escape_ident(method_name)
+    );
+    let long = proto
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(')'))
+        .map(|(arg_sig, _)| format!("{short}__{}", jni_escape_ident(arg_sig)));
+    (short, long)
+}
+
+fn parse_jni_param_descriptors(proto: &str) -> Option<(Vec<&str>, &str)> {
+    let body = proto.strip_prefix('(')?;
+    let close = body.find(')')?;
+    let params_str = &body[..close];
+    let ret_str = &body[close + 1..];
+    if ret_str.is_empty() {
+        return None;
+    }
+    let bytes = params_str.as_bytes();
+    let mut params = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'[' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => {
+                i += 1;
+                params.push(&params_str[start..i]);
+            }
+            b'L' => {
+                let semi = params_str[i..].find(';')?;
+                i += semi + 1;
+                params.push(&params_str[start..i]);
+            }
+            _ => return None,
+        }
+    }
+    Some((params, ret_str))
+}
+
+impl<'a> Vm<'a> {
+    fn try_load_guest_jni_dso(
+        &mut self,
+        lib_name: &str,
+        entry_path: &str,
+    ) -> Result<JniDsoLoadResult, ProbeError> {
+        use crate::bionic_jni_bridge::{BionicJniBridge, BridgeError};
+        if self.jni_bridges.len() >= MAX_INLINE_JNI_BRIDGES {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        }
+        let Some(Ok(so_bytes)) = archive_read_bounded_entry(
+            self.archive,
+            entry_path.as_bytes(),
+            MAX_INLINE_PROBE_DSO_BYTES,
+        ) else {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        };
+        if so_bytes.len() < 64 || &so_bytes[..4] != b"\x7fELF" {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        }
+        let dso_soname = format!("lib{lib_name}.so");
+        let imports = BionicJniBridge::bionic_imports();
+        let Ok(audit) = crate::elf_dynlink::audit_dso(&dso_soname, &so_bytes, &imports) else {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        };
+        if !audit.unresolved_imports.is_empty() {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        }
+        let Ok(mut bridge) = BionicJniBridge::link(&[(&dso_soname, &so_bytes)]) else {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        };
+        bridge.set_auto_resolve_jni_metadata(true);
+        bridge.set_defer_background_pthreads(true);
+        bridge.set_allow_static_pthread_initializers(true);
+        bridge.set_libm_aapcs64(true);
+        let init_entries = bridge.init_array_entries();
+        if init_entries.len() > 64 {
+            return Ok(JniDsoLoadResult::FallbackStub);
+        }
+        for &ctor_va in &init_entries {
+            if bridge.call(ctor_va, &[], INLINE_JNI_CALL_BUDGET).is_err() {
+                return Ok(JniDsoLoadResult::FallbackStub);
+            }
+        }
+        let onload_ver = match bridge.call_jni_onload(INLINE_JNI_CALL_BUDGET) {
+            Ok(opt) => opt.map(|(v, _)| v),
+            Err(BridgeError::InvalidJniOnLoadVersion(bad)) => {
+                let exc = self.alloc_exception(
+                    "Ljava/lang/UnsatisfiedLinkError;",
+                    &format!("JNI_OnLoad returned unsupported version {bad:#x} in {dso_soname}"),
+                )?;
+                return Ok(JniDsoLoadResult::Thrown(exc));
+            }
+            Err(e) => {
+                let exc = self.alloc_exception(
+                    "Ljava/lang/UnsatisfiedLinkError;",
+                    &format!("JNI_OnLoad failed in {dso_soname}: {e}"),
+                )?;
+                return Ok(JniDsoLoadResult::Thrown(exc));
+            }
+        };
+        if let Some((exc_cls, exc_msg)) = bridge
+            .pending_exception()
+            .map(|(c, m)| (c.to_owned(), m.to_owned()))
+        {
+            bridge.clear_pending_exception();
+            let exc = self.alloc_exception(
+                "Ljava/lang/UnsatisfiedLinkError;",
+                &format!("JNI_OnLoad left pending {exc_cls}: {exc_msg}"),
+            )?;
+            return Ok(JniDsoLoadResult::Thrown(exc));
+        }
+        let reg_cnt = bridge.registered_native_count();
+        self.record_call(format!(
+            "hook System.loadLibrary({lib_name:?}) -> linked {entry_path} (init_array={}, jni_onload={onload_ver:?}, registered_natives={reg_cnt})",
+            init_entries.len()
+        ));
+        self.jni_bridges.push(bridge);
+        Ok(JniDsoLoadResult::Linked)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_dispatch_jni_native(
+        &mut self,
+        caller_class: &str,
+        caller_method: &str,
+        caller_pc: usize,
+        target_class: &str,
+        method_name: &str,
+        proto: &str,
+        is_static: bool,
+        args: &[Value],
+    ) -> Result<Option<CallOutcome>, ProbeError> {
+        use crate::bionic_jni_bridge::JNI_ENV_ADDR;
+        if self.jni_bridges.is_empty() {
+            return Ok(None);
+        }
+        let jni_cls = target_class
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(target_class);
+        let (short_sym, long_sym) = jni_mangle_symbols(jni_cls, method_name, proto);
+        let mut found = None;
+        for (b_idx, bridge) in self.jni_bridges.iter().enumerate().rev() {
+            if let Some(va) = bridge.lookup_registered_native(jni_cls, method_name, proto) {
+                found = Some((b_idx, va, "RegisterNatives"));
+                break;
+            }
+            if let Some(ref lsym) = long_sym
+                && let Some(va) = bridge.lookup_symbol(lsym)
+            {
+                found = Some((b_idx, va, "dlsym-long"));
+                break;
+            }
+            if let Some(va) = bridge.lookup_symbol(&short_sym) {
+                found = Some((b_idx, va, "dlsym-short"));
+                break;
+            }
+        }
+        let Some((b_idx, fn_va, bind_kind)) = found else {
+            return Ok(None);
+        };
+        let Some((param_descs, ret_desc)) = parse_jni_param_descriptors(proto) else {
+            return Ok(None);
+        };
+        // AAPCS64 integer bridge supports up to 6 guest parameters (X2..X7) without FP registers.
+        if param_descs.len() > 6
+            || param_descs.iter().any(|p| matches!(*p, "F" | "D"))
+            || matches!(ret_desc, "F" | "D")
+        {
+            return Ok(None);
+        }
+
+        // Pre-extract string values before taking a mutable borrow on `self.jni_bridges[b_idx]`.
+        let mut prepared_strs: Vec<Option<String>> = Vec::with_capacity(param_descs.len());
+        let mut reg_cursor = usize::from(!is_static);
+        for &pdesc in &param_descs {
+            let slot_str = if pdesc == "Ljava/lang/String;" || pdesc == "Ljava/lang/CharSequence;" {
+                match args.get(reg_cursor) {
+                    Some(v) if !v.is_null_ref() => Some(self.value_to_java_string(v)),
+                    _ => None,
+                }
+            } else if let Some(Value::Str(s)) = args.get(reg_cursor) {
+                Some(s.clone())
+            } else {
+                None
+            };
+            prepared_strs.push(slot_str);
+            reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
+        }
+
+        let mut aapcs_args = Vec::with_capacity(2 + param_descs.len());
+        aapcs_args.push(JNI_ENV_ADDR);
+        let recv_or_cls = if is_static {
+            self.jni_bridges[b_idx].register_class(jni_cls)
+        } else {
+            match args.first() {
+                Some(Value::Obj(oid)) => 0x5000_0000u64 + (*oid as u64),
+                _ => 0,
+            }
+        };
+        aapcs_args.push(recv_or_cls);
+
+        let mut reg_cursor = usize::from(!is_static);
+        for (i, &pdesc) in param_descs.iter().enumerate() {
+            let raw = match pdesc {
+                "Z" => u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) != 0),
+                "B" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i8 as i64) as u64,
+                "S" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i16 as i64) as u64,
+                "C" => u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u16),
+                "I" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i64) as u64,
+                "J" => match args.get(reg_cursor) {
+                    Some(Value::Wide(w)) => *w,
+                    Some(v) => (v.as_i32() as i64) as u64,
+                    None => 0,
+                },
+                "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
+                    if let Some(ref s) = prepared_strs[i] {
+                        self.jni_bridges[b_idx]
+                            .alloc_jstring(s)
+                            .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?
+                    } else {
+                        0
+                    }
+                }
+                _ => match args.get(reg_cursor) {
+                    None => 0,
+                    Some(v) if v.is_null_ref() => 0,
+                    Some(Value::Obj(oid)) => 0x5000_0000u64 + (*oid as u64),
+                    Some(Value::Arr(aid)) => 0x5800_0000u64 + (*aid as u64),
+                    Some(Value::Str(_)) => {
+                        if let Some(ref s) = prepared_strs[i] {
+                            self.jni_bridges[b_idx]
+                                .alloc_jstring(s)
+                                .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?
+                        } else {
+                            0
+                        }
+                    }
+                    Some(v) => (v.as_i32() as i64) as u64,
+                },
+            };
+            aapcs_args.push(raw);
+            reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
+        }
+
+        let call_res = self.jni_bridges[b_idx].call(fn_va, &aapcs_args, INLINE_JNI_CALL_BUDGET);
+        let out = match call_res {
+            Ok(o) => o,
+            Err(e) => {
+                self.stop_at(
+                    caller_class,
+                    caller_method,
+                    caller_pc,
+                    format!(
+                        "JNI native fault in {target_class}->{method_name}{proto} ({bind_kind}): {e}"
+                    ),
+                );
+                return Ok(Some(CallOutcome::Stopped));
+            }
+        };
+        self.record_call(format!(
+            "jni {bind_kind} {jni_cls}.{method_name}{proto} -> x0={:#x} ({} insns, {} traps)",
+            out.x0, out.instructions, out.trap_calls
+        ));
+        if let Some((exc_cls, exc_msg)) = self.jni_bridges[b_idx]
+            .pending_exception()
+            .map(|(c, m)| (c.to_owned(), m.to_owned()))
+        {
+            self.jni_bridges[b_idx].clear_pending_exception();
+            let desc = if exc_cls.starts_with('L') && exc_cls.ends_with(';') {
+                exc_cls
+            } else {
+                format!("L{};", exc_cls.replace('.', "/"))
+            };
+            let exc = self.alloc_exception(&desc, &exc_msg)?;
+            return Ok(Some(CallOutcome::Thrown(exc)));
+        }
+
+        let ret_val = match ret_desc {
+            "V" => None,
+            "Z" => Some(Value::Int(i32::from((out.x0 & 0xff) != 0))),
+            "B" => Some(Value::Int(i32::from(out.x0 as i8))),
+            "S" => Some(Value::Int(i32::from(out.x0 as i16))),
+            "C" => Some(Value::Int(i32::from(out.x0 as u16))),
+            "I" => Some(Value::Int(out.x0 as i32)),
+            "J" => Some(Value::Wide(out.x0)),
+            "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
+                if out.x0 == 0 {
+                    Some(Value::Null)
+                } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(out.x0) {
+                    Some(Value::Str(s.to_owned()))
+                } else {
+                    Some(Value::Null)
+                }
+            }
+            r if r.starts_with('L') || r.starts_with('[') => {
+                if out.x0 == 0 {
+                    Some(Value::Null)
+                } else if (0x5000_0000..0x5800_0000).contains(&out.x0) {
+                    let oid = (out.x0 - 0x5000_0000) as usize;
+                    if oid < self.heap.len() {
+                        Some(Value::Obj(oid))
+                    } else {
+                        Some(Value::Obj(self.alloc(r)?))
+                    }
+                } else {
+                    Some(Value::Obj(self.alloc(r)?))
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(CallOutcome::Returned(ret_val)))
+    }
 }
 
 fn run_apk_probe_inner(
@@ -35101,6 +35622,10 @@ mod tests {
             for cls in classes {
                 let mut d_offs = Vec::new();
                 for m in &cls.direct_methods {
+                    if m.registers >= 0xFFFE && m.insns.is_empty() {
+                        d_offs.push(0);
+                        continue;
+                    }
                     while !out.len().is_multiple_of(4) {
                         out.push(0);
                     }
@@ -35117,6 +35642,10 @@ mod tests {
                 }
                 let mut v_offs = Vec::new();
                 for m in &cls.virtual_methods {
+                    if m.registers >= 0xFFFE && m.insns.is_empty() {
+                        v_offs.push(0);
+                        continue;
+                    }
                     while !out.len().is_multiple_of(4) {
                         out.push(0);
                     }
@@ -35150,7 +35679,14 @@ mod tests {
                     let mid = u32::from(m.mid);
                     push_uleb(&mut out, mid - prev);
                     prev = mid;
-                    push_uleb(&mut out, 1);
+                    let acc = if m.registers == 0xFFFF && code_off == 0 {
+                        ACC_STATIC | ACC_NATIVE | 1
+                    } else if m.registers == 0xFFFE && code_off == 0 {
+                        ACC_NATIVE | 1
+                    } else {
+                        1
+                    };
+                    push_uleb(&mut out, acc);
                     push_uleb(&mut out, code_off);
                 }
                 let mut prev = 0u32;
@@ -35158,7 +35694,12 @@ mod tests {
                     let mid = u32::from(m.mid);
                     push_uleb(&mut out, mid - prev);
                     prev = mid;
-                    push_uleb(&mut out, 1);
+                    let acc = if m.registers == 0xFFFE && code_off == 0 {
+                        ACC_NATIVE | 1
+                    } else {
+                        1
+                    };
+                    push_uleb(&mut out, acc);
                     push_uleb(&mut out, code_off);
                 }
                 let p = class_defs_off as usize + i * 32;
@@ -37622,5 +38163,654 @@ mod tests {
                 .map(|b| &b.label)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn live_jni_onload_register_natives_java_mangled_and_ui_hint_focus_caret() {
+        use crate::guest_gles_bridge::{InputEvent, KeyAction, TouchAction};
+
+        // 1. Verify JNI symbol mangling rules (underscores, inner-class '$', arrays, object descriptors).
+        let (short, long) = jni_mangle_symbols(
+            "com/example/My$Main",
+            "native_tag",
+            "(ILjava/lang/String;[B)Ljava/lang/String;",
+        );
+        assert_eq!(short, "Java_com_example_My_00024Main_native_1tag");
+        assert_eq!(
+            long.as_deref(),
+            Some("Java_com_example_My_00024Main_native_1tag__ILjava_lang_String_2_3B")
+        );
+
+        // 2. Build a real AArch64 ET_DYN shared library `lib/arm64-v8a/libcalcjni.so`:
+        //    - DT_INIT_ARRAY[0] (VA 0x1000): writes seed 100 into [RW 0x2200]
+        //    - JNI_OnLoad(JavaVM* vm, void* reserved) (VA 0x1040):
+        //        increments [RW 0x2204] (proves idempotent System.loadLibrary runs JNI_OnLoad once!),
+        //        calls (*vm)->GetEnv(vm, &env, JNI_VERSION_1_6),
+        //        calls (*env)->FindClass(env, "com/example/Main"),
+        //        calls (*env)->RegisterNatives(env, cls, &entry_table(0x2120), 1) for `nativeCompute(IJ)I`,
+        //        returns JNI_VERSION_1_6 (0x00010006).
+        //    - Registered native `nativeCompute(JNIEnv*, jclass, jint a, jlong b)` (VA 0x1100):
+        //        returns [0x2200] (100) + [0x2204] (1) + W2 (a) + W3 ((i32)b).
+        //    - Exported mangled `Java_com_example_Main_nativeEcho_1tag(JNIEnv*, jobject, jstring)` (VA 0x1140):
+        //        if jstring == 0 -> throws java/lang/IllegalArgumentException("null tag") via FindClass+ThrowNew!
+        //        else calls GetStringUTFChars -> ReleaseStringUTFChars -> NewStringUTF("JNI_OK").
+        let so_bytes = {
+            let mut b = vec![0u8; 0x3000];
+            let p16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[6] = 1;
+            p16(&mut b, 16, 3); // ET_DYN
+            p16(&mut b, 18, 183); // EM_AARCH64
+            p32(&mut b, 20, 1);
+            p64(&mut b, 32, 64);
+            p16(&mut b, 52, 64);
+            p16(&mut b, 54, 56);
+            p16(&mut b, 56, 4);
+            let phdr = |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, sz: u64, al: u64| {
+                let p = 64 + idx * 56;
+                p32(buf, p, ty);
+                p32(buf, p + 4, fl);
+                p64(buf, p + 8, off);
+                p64(buf, p + 16, va);
+                p64(buf, p + 24, va);
+                p64(buf, p + 32, sz);
+                p64(buf, p + 40, sz);
+                p64(buf, p + 48, al);
+            };
+            phdr(&mut b, 0, 1, 4, 0x0000, 0x0000, 0x0800, 0x1000); // R
+            phdr(&mut b, 1, 1, 5, 0x1000, 0x1000, 0x0400, 0x1000); // RX
+            phdr(&mut b, 2, 1, 6, 0x2000, 0x2000, 0x0800, 0x1000); // RW
+            phdr(&mut b, 3, 2, 6, 0x2000, 0x2000, 0x0100, 8); // PT_DYNAMIC
+
+            let mut strtab = vec![0u8];
+            let push_s = |st: &mut Vec<u8>, s: &str| -> u32 {
+                let o = st.len() as u32;
+                st.extend_from_slice(s.as_bytes());
+                st.push(0);
+                o
+            };
+            let soname_off = push_s(&mut strtab, "libcalcjni.so") as u64;
+            let s_onload = push_s(&mut strtab, "JNI_OnLoad");
+            let s_echo = push_s(&mut strtab, "Java_com_example_Main_nativeEcho_1tag");
+            b[0x0300..0x0300 + strtab.len()].copy_from_slice(&strtab);
+
+            let wsym = |buf: &mut [u8], idx: usize, name: u32, va: u64, sz: u64| {
+                let o = 0x0200 + idx * 24;
+                p32(buf, o, name);
+                buf[o + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+                buf[o + 5] = 0;
+                p16(buf, o + 6, 2);
+                p64(buf, o + 8, va);
+                p64(buf, o + 16, sz);
+            };
+            wsym(&mut b, 1, s_onload, 0x1040, 0x80);
+            wsym(&mut b, 2, s_echo, 0x1140, 0x80);
+            // SysV hash at 0x0400: nbucket=1, nchain=3 -> bucket[0]=1 -> chain[1]=2 -> chain[2]=0
+            p32(&mut b, 0x0400, 1);
+            p32(&mut b, 0x0404, 3);
+            p32(&mut b, 0x0408, 1);
+            p32(&mut b, 0x040c, 0);
+            p32(&mut b, 0x0410, 2);
+            p32(&mut b, 0x0414, 0);
+
+            // Strings in RW page:
+            //   0x2300: "com/example/Main\0"
+            //   0x2320: "nativeCompute\0"
+            //   0x2340: "(IJ)I\0"
+            //   0x2350: "java/lang/IllegalArgumentException\0"
+            //   0x2380: "null tag\0"
+            //   0x2390: "JNI_OK\0"
+            b[0x2300..0x2311].copy_from_slice(b"com/example/Main\0");
+            b[0x2320..0x232e].copy_from_slice(b"nativeCompute\0");
+            b[0x2340..0x2346].copy_from_slice(b"(IJ)I\0");
+            b[0x2350..0x2373].copy_from_slice(b"java/lang/IllegalArgumentException\0");
+            b[0x2380..0x2389].copy_from_slice(b"null tag\0");
+            b[0x2390..0x2397].copy_from_slice(b"JNI_OK\0");
+
+            // R_AARCH64_RELATIVE (1027) relocations at 0x0500:
+            //   [0] 0x2100 (DT_INIT_ARRAY[0]) -> +0x1000
+            //   [1] 0x2120 (JNINativeMethod.name) -> +0x2320
+            //   [2] 0x2128 (JNINativeMethod.signature) -> +0x2340
+            //   [3] 0x2130 (JNINativeMethod.fnPtr) -> +0x1100
+            let wrela = |buf: &mut [u8], idx: usize, r_off: u64, addend: u64| {
+                let o = 0x0500 + idx * 24;
+                p64(buf, o, r_off);
+                p64(buf, o + 8, 1027);
+                p64(buf, o + 16, addend);
+            };
+            wrela(&mut b, 0, 0x2100, 0x1000);
+            wrela(&mut b, 1, 0x2120, 0x2320);
+            wrela(&mut b, 2, 0x2128, 0x2340);
+            wrela(&mut b, 3, 0x2130, 0x1100);
+
+            // DT_INIT_ARRAY[0] at VA 0x1000: ADRP X8, +0x1000 (0x2000); MOVZ W9, #100; STR W9, [X8, #0x200]; RET
+            for (i, w) in [0xb000_0008u32, 0x5280_0c89, 0xb902_0109, 0xd65f_03c0]
+                .into_iter()
+                .enumerate()
+            {
+                p32(&mut b, 0x1000 + i * 4, w);
+            }
+
+            // JNI_OnLoad at VA 0x1040:
+            let onload = [
+                0xa9bd_7bfdu32, // STP X29, X30, [SP, #-48]!
+                0xa901_53f3,    // STP X19, X20, [SP, #16]
+                0xb000_0014,    // ADRP X20, +0x1000 (page 0x2000)
+                0xb942_0689,    // LDR W9, [X20, #0x204]
+                0x1100_0529,    // ADD W9, W9, #1
+                0xb902_0689,    // STR W9, [X20, #0x204]
+                0xf940_0008,    // LDR X8, [X0, #0]  (*vm)
+                0xf940_1908,    // LDR X8, [X8, #48] (JavaVM::GetEnv)
+                0x9100_83e1,    // ADD X1, SP, #32   (&env)
+                0x5280_00c2,    // MOVZ W2, #6
+                0x72a0_0022,    // MOVK W2, #1, LSL #16
+                0xd63f_0100,    // BLR X8
+                0xf940_13f3,    // LDR X19, [SP, #32] (env)
+                0xaa13_03e0,    // MOV X0, X19
+                0x910c_0281,    // ADD X1, X20, #0x300 ("com/example/Main")
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf940_1908,    // LDR X8, [X8, #48] (FindClass)
+                0xd63f_0100,    // BLR X8
+                0xaa00_03e1,    // MOV X1, X0 (jclass)
+                0xaa13_03e0,    // MOV X0, X19
+                0x9104_8282,    // ADD X2, X20, #0x120 (&JNINativeMethod)
+                0x5280_0023,    // MOVZ W3, #1
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf943_5d08,    // LDR X8, [X8, #1720] (RegisterNatives)
+                0xd63f_0100,    // BLR X8
+                0x5280_00c0,    // MOVZ W0, #6
+                0x72a0_0020,    // MOVK W0, #1, LSL #16
+                0xa941_53f3,    // LDP X19, X20, [SP, #16]
+                0xa8c3_7bfd,    // LDP X29, X30, [SP], #48
+                0xd65f_03c0,    // RET
+            ];
+            for (i, w) in onload.into_iter().enumerate() {
+                p32(&mut b, 0x1040 + i * 4, w);
+            }
+
+            // nativeCompute(env=X0, cls=X1, a=W2, b=X3) at VA 0x1100:
+            //   ADRP X8, +0x1000 (0x2000)
+            //   LDR W9, [X8, #0x200]   // 100
+            //   LDR W10, [X8, #0x204]  // 1 (onload count!)
+            //   ADD W9, W9, W10
+            //   ADD W9, W9, W2
+            //   ADD W0, W9, W3
+            //   RET
+            for (i, w) in [
+                0xb000_0008u32,
+                0xb942_0109,
+                0xb942_050a,
+                0x0b0a_0129,
+                0x0b02_0129,
+                0x0b03_0120,
+                0xd65f_03c0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                p32(&mut b, 0x1100 + i * 4, w);
+            }
+
+            // Java_com_example_Main_nativeEcho_1tag(env=X0, thiz=X1, jstr=X2) at VA 0x1140:
+            //   if X2 == 0 -> FindClass("java/lang/IllegalArgumentException") + ThrowNew(msg="null tag") + return 0
+            //   else GetStringUTFChars(env, jstr, 0) -> ReleaseStringUTFChars(env, jstr, chars) -> NewStringUTF(env, "JNI_OK")
+            let echo_fn = [
+                0xa9bd_7bfdu32, // 0: STP X29, X30, [SP, #-48]!
+                0xa901_53f3,    // 1: STP X19, X20, [SP, #16]
+                0xf900_13f5,    // 2: STR X21, [SP, #32]
+                0xaa00_03f3,    // 3: MOV X19, X0 (env)
+                0xaa02_03f5,    // 4: MOV X21, X2 (jstr)
+                0x9000_0014,    // 5: ADRP X20, +0x1000 (page 0x2000)
+                0xb400_01b5,    // 6: CBZ X21, null_branch (+13 insns -> idx 19)
+                0xaa13_03e0,    // 7: MOV X0, X19
+                0xaa15_03e1,    // 8: MOV X1, X21
+                0xd280_0002,    // 9: MOVZ X2, #0
+                0xf940_0268,    // 10: LDR X8, [X19, #0]
+                0xf942_a508,    // 11: LDR X8, [X8, #1352] (slot 169 = GetStringUTFChars)
+                0xd63f_0100,    // 12: BLR X8
+                0xaa00_03e2,    // 13: MOV X2, X0 (chars)
+                0xaa13_03e0,    // 14: MOV X0, X19
+                0xaa15_03e1,    // 15: MOV X1, X21
+                0xf940_0268,    // 16: LDR X8, [X19, #0]
+                0xf942_a908,    // 17: LDR X8, [X8, #1360] (slot 170 = ReleaseStringUTFChars)
+                0xd63f_0100,    // 18: BLR X8
+                // Wait: branch over null_branch! Let's jump straight to NewStringUTF at idx 20..
+                0x1400_000b,    // 19: B make_ret (+11 insns -> idx 30)
+                // null_branch (idx 20, so CBZ at idx 6 needs imm19 = +14 -> 0xb400_01d5):
+                0xaa13_03e0,    // 20: MOV X0, X19
+                0x910d_4281,    // 21: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
+                0xf940_0268,    // 22: LDR X8, [X19, #0]
+                0xf940_1908,    // 23: LDR X8, [X8, #48] (FindClass)
+                0xd63f_0100,    // 24: BLR X8
+                0xaa00_03e1,    // 25: MOV X1, X0 (exc_cls)
+                0xaa13_03e0,    // 26: MOV X0, X19
+                0x910e_0282,    // 27: ADD X2, X20, #0x380 ("null tag")
+                0xf940_0268,    // 28: LDR X8, [X19, #0]
+                0xf940_3908,    // 29: LDR X8, [X8, #112] (slot 14 = ThrowNew; then B done!)
+                // Let's keep control flow linear & crystal clear below!
+            ];
+            let _ = echo_fn;
+            let echo_clean = [
+                0xa9bd_7bfdu32, // 0: STP X29, X30, [SP, #-48]!
+                0xa901_53f3,    // 1: STP X19, X20, [SP, #16]
+                0xf900_13f5,    // 2: STR X21, [SP, #32]
+                0xaa00_03f3,    // 3: MOV X19, X0 (env)
+                0xaa02_03f5,    // 4: MOV X21, X2 (jstr)
+                0xb000_0014,    // 5: ADRP X20, +0x1000 (0x2000)
+                0xb400_0235,    // 6: CBZ X21, +17 (idx 23 = null_branch)
+                0xaa13_03e0,    // 7: MOV X0, X19
+                0xaa15_03e1,    // 8: MOV X1, X21
+                0xd280_0002,    // 9: MOVZ X2, #0
+                0xf940_0268,    // 10: LDR X8, [X19, #0]
+                0xf942_a508,    // 11: LDR X8, [X8, #1352] (GetStringUTFChars)
+                0xd63f_0100,    // 12: BLR X8
+                0xaa00_03e2,    // 13: MOV X2, X0
+                0xaa13_03e0,    // 14: MOV X0, X19
+                0xaa15_03e1,    // 15: MOV X1, X21
+                0xf940_0268,    // 16: LDR X8, [X19, #0]
+                0xf942_a908,    // 17: LDR X8, [X8, #1360] (ReleaseStringUTFChars)
+                0xd63f_0100,    // 18: BLR X8
+                0xaa13_03e0,    // 19: MOV X0, X19
+                0x910e_4281,    // 20: ADD X1, X20, #0x390 ("JNI_OK")
+                0xf940_0268,    // 21: LDR X8, [X19, #0]
+                0x1400_000c,    // 22: B +12 (idx 34: LDR X8,[X8,#1336] NewStringUTF; BLR X8; epilogue)
+                // idx 23 (null_branch):
+                0xaa13_03e0,    // 23: MOV X0, X19
+                0x910d_4281,    // 24: ADD X1, X20, #0x350 ("java/lang/IllegalArgumentException")
+                0xf940_0268,    // 25: LDR X8, [X19, #0]
+                0xf940_1908,    // 26: LDR X8, [X8, #48] (FindClass)
+                0xd63f_0100,    // 27: BLR X8
+                0xaa00_03e1,    // 28: MOV X1, X0
+                0xaa13_03e0,    // 29: MOV X0, X19
+                0x910e_0282,    // 30: ADD X2, X20, #0x380 ("null tag")
+                0xf940_0268,    // 31: LDR X8, [X19, #0]
+                0xf940_3908,    // 32: LDR X8, [X8, #112] (ThrowNew)
+                0x1400_0002,    // 33: B +2 (idx 35: BLR X8; epilogue)
+                // idx 34:
+                0xf942_9d08,    // 34: LDR X8, [X8, #1336] (slot 167 = NewStringUTF)
+                // idx 35:
+                0xd63f_0100,    // 35: BLR X8
+                0xf940_13f5,    // 36: LDR X21, [SP, #32]
+                0xa941_53f3,    // 37: LDP X19, X20, [SP, #16]
+                0xa8c3_7bfd,    // 38: LDP X29, X30, [SP], #48
+                0xd65f_03c0,    // 39: RET
+            ];
+            for (i, w) in echo_clean.into_iter().enumerate() {
+                p32(&mut b, 0x1140 + i * 4, w);
+            }
+
+            // PT_DYNAMIC at 0x2000
+            let dyn_entries: &[(u64, u64)] = &[
+                (14, soname_off),             // DT_SONAME
+                (5, 0x0300),                  // DT_STRTAB
+                (10, strtab.len() as u64),    // DT_STRSZ
+                (6, 0x0200),                  // DT_SYMTAB
+                (11, 24),                     // DT_SYMENT
+                (4, 0x0400),                  // DT_HASH
+                (7, 0x0500),                  // DT_RELA
+                (8, 4 * 24),                  // DT_RELASZ
+                (9, 24),                      // DT_RELAENT
+                (25, 0x2100),                 // DT_INIT_ARRAY
+                (27, 8),                      // DT_INIT_ARRAYSZ
+                (0, 0),                       // DT_NULL
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                p64(&mut b, 0x2000 + i * 16, tag);
+                p64(&mut b, 0x2008 + i * 16, val);
+            }
+            b
+        };
+
+        // 3. Build APK with:
+        //    - url_bar (EditText, id=0x7f020000, android:hint="Search or type URL")
+        //    - plain_input (EditText, id=0x7f020001, NO hint -> must render "" instead of "plain_input"!)
+        //    - calc_btn (Button, id=0x7f020002, text="CALC")
+        //    - out_tv (TextView, id=0x7f020003, text="BOOT")
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["layout", "id"]);
+        let key_pool = axml_pool(&["main", "url_bar", "plain_input", "calc_btn", "out_tv"]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&2u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&5u32.to_le_bytes());
+        let build_dense = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            (spec, axml_chunk(0x0201, &ty_hdr, &ty_body))
+        };
+        let (s1, t1) = build_dense(1, &[(0, 3, 0)]);
+        let (s2, t2) = build_dense(2, &[(1, 0x12, 0), (2, 0x12, 0), (3, 0x12, 0), (4, 0x12, 0)]);
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s1, &t1, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        let no = u32::MAX;
+        let main_xml = {
+            let strings = [
+                "id",
+                "text",
+                "hint",
+                "LinearLayout",
+                "EditText",
+                "Button",
+                "TextView",
+                "Search or type URL",
+                "CALC",
+                "BOOT",
+            ];
+            let mut map_b = Vec::new();
+            for id in [0x0101_00d0u32, 0x0101_014f, 0x0101_0150] {
+                map_b.extend_from_slice(&id.to_le_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&axml_pool(&strings));
+            body.extend_from_slice(&axml_chunk(0x0180, &[], &map_b));
+            body.extend_from_slice(&axml_start_elem(no, 3, &[]));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                4,
+                &[(no, 0, no, 0x01, 0x7f02_0000), (no, 2, no, 0x03, 7)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 4));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                4,
+                &[(no, 0, no, 0x01, 0x7f02_0001)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 4));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                5,
+                &[(no, 0, no, 0x01, 0x7f02_0002), (no, 1, no, 0x03, 8)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 5));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                6,
+                &[(no, 0, no, 0x01, 0x7f02_0003), (no, 1, no, 0x03, 9)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 6));
+            body.extend_from_slice(&axml_end_elem(no, 3));
+            axml_chunk(0x0003, &[], &body)
+        };
+
+        let mut db = DexBuilder::new();
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let nat_comp = db.method_id("Lcom/example/Main;", "nativeCompute", "I", &["I", "J"]);
+        let nat_echo = db.method_id(
+            "Lcom/example/Main;",
+            "nativeEcho_tag",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let main_click = db.method_id(
+            "Lcom/example/Main;",
+            "onClick",
+            "V",
+            &["Landroid/view/View;"],
+        );
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let sys_load = db.method_id("Ljava/lang/System;", "loadLibrary", "V", &["Ljava/lang/String;"]);
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_click = db.method_id(
+            "Landroid/view/View;",
+            "setOnClickListener",
+            "V",
+            &["Landroid/view/View$OnClickListener;"],
+        );
+        let set_hint = db.method_id(
+            "Landroid/widget/TextView;",
+            "setHint",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let get_hint = db.method_id(
+            "Landroid/widget/TextView;",
+            "getHint",
+            "Ljava/lang/CharSequence;",
+            &[],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let str_val_of = db.method_id("Ljava/lang/String;", "valueOf", "Ljava/lang/String;", &["I"]);
+        let str_concat = db.method_id(
+            "Ljava/lang/String;",
+            "concat",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let et_ty = db.type_id("Landroid/widget/EditText;");
+        let tv_ty = db.type_id("Landroid/widget/TextView;");
+        let s_lib = db.str_id("calcjni") as u16;
+        let s_ping = db.str_id("ping") as u16;
+        let s_sep = db.str_id(":") as u16;
+        let s_bad_hint = db.str_id("HINT_NOT_CLEARED") as u16;
+
+        let insns_init: [u16; 4] = [0x1070, act_super_init, 0x0000, 0x000e];
+        let mut direct_methods = vec![
+            DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &insns_init,
+            },
+            DexMethodSpec {
+                mid: nat_comp,
+                registers: 0xFFFF,
+                ins: 3,
+                insns: &[],
+            },
+        ];
+        direct_methods.sort_by_key(|m| m.mid);
+
+        let insns_oc = [
+            0x001a, s_lib, 0x1071, sys_load, 0x0000,
+            0x1071, sys_load, 0x0000,
+            0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0004,
+            0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0004, 0x000c, 0x001f, et_ty,
+            0x0112, 0x206e, set_hint, 0x0010,
+            0x106e, get_hint, 0x0000, 0x010c,
+            0x0138, 0x000c, // if-eqz v1, +12
+            0x0014, 0x0003, 0x7f02, 0x206e, find_v, 0x0004, 0x000c, 0x001f, tv_ty,
+            0x021a, s_bad_hint, 0x206e, set_text, 0x0020,
+            0x0014, 0x0002, 0x7f02, 0x206e, find_v, 0x0004, 0x000c,
+            0x206e, set_click, 0x0040,
+            0x000e,
+        ];
+        let insns_click = [
+            0x0013, 0x0007, // const/16 v0, 7
+            0x0116, 0x0023, // const-wide/16 v1..v2, 35
+            0x3071, nat_comp, 0x0210, 0x000a, // v0 = nativeCompute(7, 35L)
+            0x1071, str_val_of, 0x0000, 0x000c, // v0 = String.valueOf(v0)
+            0x011a, s_sep, 0x206e, str_concat, 0x0010, 0x000c, // v0 = v0 + ":"
+            0x011a, s_ping, 0x206e, nat_echo, 0x0014, 0x010c, // v1 = nativeEcho_tag("ping")
+            0x206e, str_concat, 0x0010, 0x000c, // v0 = v0 + v1
+            0x0114, 0x0003, 0x7f02, 0x206e, find_v, 0x0014, 0x010c, 0x011f, tv_ty,
+            0x206e, set_text, 0x0001,
+            0x000e,
+        ];
+
+        let mut virtual_methods = vec![
+            DexMethodSpec {
+                mid: nat_echo,
+                registers: 0xFFFE,
+                ins: 2,
+                insns: &[],
+            },
+            // onCreate(v4=this, v5=bundle):
+            //   System.loadLibrary("calcjni");
+            //   System.loadLibrary("calcjni"); // duplicate load must NOT re-run JNI_OnLoad!
+            //   setContentView(0x7f010000);
+            //   EditText url = (EditText) findViewById(0x7f020000);
+            //   url.setHint(null); // mimics Chromium UrlBarViewBinder pre-native bind!
+            //   if (url.getHint() != null) out_tv.setText("HINT_NOT_CLEARED");
+            //   findViewById(0x7f020002).setOnClickListener(this);
+            DexMethodSpec {
+                mid: main_oc,
+                registers: 6,
+                ins: 2,
+                insns: &insns_oc,
+            },
+            // onClick(v4=this, v5=view):
+            //   int r = Main.nativeCompute(7, 35L); // 100 (DT_INIT_ARRAY) + 1 (JNI_OnLoad once) + 7 + 35 = 143
+            //   String tag = this.nativeEcho_tag("ping"); // "JNI_OK"
+            //   out_tv.setText(String.valueOf(r).concat(":").concat(tag)); // "143:JNI_OK"
+            DexMethodSpec {
+                mid: main_click,
+                registers: 6,
+                ins: 2,
+                insns: &insns_click,
+            },
+        ];
+        virtual_methods.sort_by_key(|m| m.mid);
+
+        let dex = db.build(&[DexClassSpec {
+            desc: "Lcom/example/Main;",
+            super_desc: "Landroid/app/Activity;",
+            direct_methods,
+            virtual_methods,
+        }]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+            ("lib/arm64-v8a/libcalcjni.so", &so_bytes),
+        ]);
+
+        let mut ui = ApkUiController::boot(apk, 64_000, 400, 300).unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert_eq!(ui.report().ui_text.as_deref(), Some("CALC\nBOOT"));
+
+        // Verify hint & empty-input rendering:
+        // - url_bar (setHint(null) called in onCreate) still shows XML hint "Search or type URL"!
+        // - plain_input (no hint at all) shows "" (empty box), NEVER raw @id "plain_input"!
+        let labels: Vec<&str> = ui.scene().boxes.iter().map(|b| b.label.as_str()).collect();
+        assert!(
+            labels.contains(&"Search or type URL"),
+            "XML hint fallback missing after setHint(null): {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l.eq_ignore_ascii_case("url_bar") || l.eq_ignore_ascii_case("plain_input")),
+            "raw @id leaked into empty EditText label: {labels:?}"
+        );
+
+        // Focus url_bar -> verify 2px cyan focus border [96, 238, 255, 255] AND caret bar [120, 246, 255, 255]!
+        let b_url = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "Search or type URL")
+            .cloned()
+            .unwrap();
+        let mut pre_focus_rgba = Vec::new();
+        ui.render_frame(0.0, &mut pre_focus_rgba);
+        let _ = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_url.x + b_url.w / 2) as f32,
+                y: (b_url.y + b_url.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        let mut post_focus_rgba = Vec::new();
+        ui.render_frame(0.0, &mut post_focus_rgba);
+        let px_at = |buf: &[u8], px: i32, py: i32| -> [u8; 4] {
+            let off = ((py as usize) * 400 + (px as usize)) * 4;
+            buf[off..off + 4].try_into().unwrap()
+        };
+        assert_eq!(
+            px_at(&post_focus_rgba, b_url.x, b_url.y),
+            [96, 238, 255, 255],
+            "outer focus border must be cyan (not clobbered by yellow selection)"
+        );
+        assert_eq!(
+            px_at(&post_focus_rgba, b_url.x + 1, b_url.y + 1),
+            [96, 238, 255, 255],
+            "inner 2px focus ring missing"
+        );
+        let mid_y = b_url.y + b_url.h / 2;
+        let has_caret = (b_url.x + 3..b_url.x + b_url.w - 3)
+            .any(|cx| px_at(&post_focus_rgba, cx, mid_y) == [120, 246, 255, 255]);
+        assert!(has_caret, "focused EditText must draw visible cyan caret bar");
+
+        // Click CALC button -> dispatches Dalvik OnClickListener -> calls AArch64 RegisterNatives
+        // `nativeCompute(7, 35L)` + mangled `Java_com_example_Main_nativeEcho_1tag("ping")` -> "143:JNI_OK"!
+        let b_calc = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "CALC")
+            .cloned()
+            .unwrap();
+        let click_out = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_calc.x + b_calc.w / 2) as f32,
+                y: (b_calc.y + b_calc.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(click_out.vm_dispatched && ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "143:JNI_OK"),
+            "expected live AArch64 JNI UI update '143:JNI_OK', got {:?}",
+            ui.scene().boxes.iter().map(|b| &b.label).collect::<Vec<_>>()
+        );
+        let _ = KeyAction::Down;
     }
 }
