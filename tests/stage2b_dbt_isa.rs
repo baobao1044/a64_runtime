@@ -505,13 +505,42 @@ fn decode_accepts_stage2b_ops_and_rejects_invalid_or_reserved() {
             signed: true,
         })
     );
-    // BFM (opc=01) and unallocated (opc=11) stay Unsupported.
+    // BFM (opc=01) decodes to BitfieldInsert; unallocated (opc=11) stays Unsupported.
     let bfm32 = enc_bfm(false, 0b01, false, 0, 7, 1, 0);
-    let bfm64 = enc_bfm(true, 0b01, true, 0, 31, 1, 0);
+    let bfm64 = enc_bfm(true, 0b01, true, 54, 0, 10, 9);
     let opc11 = enc_bfm(true, 0b11, true, 0, 31, 1, 0);
-    assert_eq!(decode_dbt(bfm32), Err(DecodeError::Unsupported(bfm32)));
-    assert_eq!(decode_dbt(bfm64), Err(DecodeError::Unsupported(bfm64)));
+    assert_eq!(
+        decode_dbt(bfm32),
+        Ok(DbtOp::BitfieldInsert {
+            width: Width::W32,
+            rd: 0,
+            rn: 1,
+            immr: 0,
+            imms: 7,
+        })
+    );
+    assert_eq!(
+        decode_dbt(bfm64),
+        Ok(DbtOp::BitfieldInsert {
+            width: Width::X64,
+            rd: 9,
+            rn: 10,
+            immr: 54,
+            imms: 0,
+        })
+    );
     assert_eq!(decode_dbt(opc11), Err(DecodeError::Unsupported(opc11)));
+    // Reserved N / immr / imms combinations (including BFM opc=01).
+    let bfm_w32_n1 = enc_bfm(false, 0b01, true, 0, 7, 1, 0);
+    let bfm_x64_n0 = enc_bfm(true, 0b01, false, 0, 7, 1, 0);
+    assert_eq!(
+        decode_dbt(bfm_w32_n1),
+        Err(DecodeError::ReservedEncoding(bfm_w32_n1))
+    );
+    assert_eq!(
+        decode_dbt(bfm_x64_n0),
+        Err(DecodeError::ReservedEncoding(bfm_x64_n0))
+    );
     // Reserved N / immr / imms combinations.
     let w32_n1 = enc_bfm(false, 0b10, true, 0, 7, 1, 0);
     let w32_r32 = enc_bfm(false, 0b10, false, 32, 7, 1, 0);
@@ -831,6 +860,51 @@ fn ubfm_sbfm_all_aliases_and_general_sweep_match_ref() {
     let d = engine.run(&mut dcpu, &mut dmem, EXIT, 10_000).unwrap();
     assert_eq!((d.instructions, d.x0), (r.instructions, r.x0));
     assert_eq!(dcpu, rcpu);
+
+    // BFM (opc=01): BFI, BFXIL, BFC (rn=31), rd==rn, rd==31, W32 upper-bit zeroing, and sweep.
+    let mut bfm_words = Vec::new();
+    push_mov_u64(&mut bfm_words, 1, 0x1234_5678_9abc_def1);
+    push_mov_u64(&mut bfm_words, 3, 0xffff_ffff_aaaa_5500);
+    push_mov_u64(&mut bfm_words, 4, 0x8000_0000_0000_0000);
+    push_mov_u64(&mut bfm_words, 5, 0xffff_ffff_ffff_ffff);
+    push_mov_u64(&mut bfm_words, 6, 0xfeed_face_cafe_babe);
+    // BFXIL W3, W1, #4, #8 (immr=4, imms=11): low 8 bits of W3 become (0x9abcdef1 >> 4) & 0xff = 0xef, upper 32 zeroed!
+    bfm_words.push(enc_bfm(false, 0b01, false, 4, 11, 1, 3));
+    // BFI X4, X1, #10, #1 (0xb3760149 shape: immr=54, imms=0): inserts bit 0 (1) at bit 10 -> 0x8000_0000_0000_0400
+    bfm_words.push(enc_bfm(true, 0b01, true, 54, 0, 1, 4));
+    // BFC X5, #8, #16 (BFM X5, XZR, #56, #15): clears bits 8..=23 -> 0xffff_ffff_ff00_00ff
+    bfm_words.push(enc_bfm(true, 0b01, true, 56, 15, 31, 5));
+    // Self-insert rd==rn and XZR destination no-op
+    bfm_words.push(enc_bfm(true, 0b01, true, 0, 63, 6, 6));
+    bfm_words.push(enc_bfm(true, 0b01, true, 16, 7, 1, 31));
+    for immr in (0u32..32).step_by(7) {
+        for imms in (0u32..32).step_by(9) {
+            bfm_words.push(enc_bfm(false, 0b01, false, immr, imms, 1, 6));
+        }
+    }
+    for immr in (0u32..64).step_by(13) {
+        for imms in (0u32..64).step_by(15) {
+            bfm_words.push(enc_bfm(true, 0b01, true, immr, imms, 1, 6));
+        }
+    }
+    bfm_words.push(enc_movz(true, 0, 0, 0));
+    for r_idx in 3..=6 {
+        bfm_words.push(enc_eor_reg(true, 0, 0, r_idx));
+    }
+    bfm_words.push(RET);
+    let (bcpu, brep) = check_all_budgets(
+        "bfm_insert_sweep",
+        &bfm_words,
+        &[0u8; 128],
+        sentinel_nzcv,
+        bfm_words.len() as u64,
+    );
+    assert_eq!(bcpu.nzcv, sentinel_nzcv);
+    assert_eq!(bcpu.read(x(3), Width::X64), 0xaaaa_55ef);
+    assert_eq!(bcpu.read(x(4), Width::X64), 0x8000_0000_0000_0400);
+    assert_eq!(bcpu.read(x(5), Width::X64), 0xffff_ffff_ff00_00ff);
+    assert!(brep.native_entries > 0);
+    assert_eq!(brep.interpreter_steps, 0);
 }
 
 #[test]

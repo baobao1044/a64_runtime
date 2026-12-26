@@ -1579,6 +1579,7 @@ struct Vm<'a> {
     proxy_handlers: HashMap<usize, (usize, Vec<String>)>,
     unsafe_offsets: Vec<(String, String)>,
     pending_runnables: Vec<Value>,
+    ui_runnables: Vec<Value>,
     executors: HashMap<usize, bool>,
     in_park_pump: bool,
     yield_coop_worker: bool,
@@ -1834,6 +1835,7 @@ impl<'a> Vm<'a> {
             proxy_handlers: HashMap::new(),
             unsafe_offsets: Vec::new(),
             pending_runnables: Vec::new(),
+            ui_runnables: Vec::new(),
             executors,
             in_park_pump: false,
             yield_coop_worker: false,
@@ -3637,6 +3639,7 @@ impl<'a> Vm<'a> {
         self.value_to_java_string(v)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_thread_op(
         &mut self,
         caller_class: &str,
@@ -3645,6 +3648,7 @@ impl<'a> Vm<'a> {
         name: &str,
         proto: &str,
         args: &[Value],
+        depth: usize,
     ) -> Result<CallOutcome, ProbeError> {
         let cls = "Ljava/lang/Thread;".to_owned();
         if name == "currentThread" && proto == "()Ljava/lang/Thread;" {
@@ -3813,6 +3817,33 @@ impl<'a> Vm<'a> {
                     "hook Thread.start(obj#{id} name={tname:?}) queued (pending={})",
                     self.pending_threads.len()
                 ));
+                Ok(CallOutcome::Returned(None))
+            }
+            ("run", "()V") => {
+                let target = self
+                    .heap
+                    .get(*id)
+                    .and_then(|o| o.fields.get(&(cls, "target".into())))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let Value::Obj(rid) = target
+                    && rid != *id
+                {
+                    let rsig = MethodSig {
+                        class: "Ljava/lang/Runnable;".into(),
+                        name: "run".into(),
+                        proto: "()V".into(),
+                    };
+                    return self.invoke(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        0x72,
+                        &rsig,
+                        &[Value::Obj(rid)],
+                        depth + 1,
+                    );
+                }
                 Ok(CallOutcome::Returned(None))
             }
             _ => {
@@ -10944,23 +10975,24 @@ impl<'a> Vm<'a> {
             ("Landroid/view/View;", "post" | "postOnAnimation", "(Ljava/lang/Runnable;)Z") => {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
-                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                    && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.pending_runnables.push(r);
+                    self.ui_runnables.push(r);
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
             ("Landroid/view/View;", "postOnAnimation", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
-                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                    && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.pending_runnables.push(r);
+                    self.ui_runnables.push(r);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/view/View;", "removeCallbacks", "(Ljava/lang/Runnable;)Z") => {
                 if let Some(r) = args.get(1) {
+                    self.ui_runnables.retain(|item| !item.same_ref(r));
                     self.pending_runnables.retain(|item| !item.same_ref(r));
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
@@ -11376,9 +11408,9 @@ impl<'a> Vm<'a> {
             ("Landroid/app/Activity;", "runOnUiThread", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
-                    && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
+                    && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.pending_runnables.push(r);
+                    self.ui_runnables.push(r);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -11783,13 +11815,19 @@ impl<'a> Vm<'a> {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
                 {
-                    if self.pending_runnables.len() < MAX_COLLECTION_ITEMS {
-                        self.pending_runnables.push(r);
+                    let immediate = sig.proto == "(Ljava/lang/Runnable;)Z"
+                        || (sig.name == "postDelayed" && (arg_wide(args, 2) as i64) <= 0);
+                    if immediate && self.ui_runnables.len() < MAX_COLLECTION_ITEMS {
+                        if sig.name == "postAtFrontOfQueue" {
+                            self.ui_runnables.insert(0, r);
+                        } else {
+                            self.ui_runnables.push(r);
+                        }
                     }
                     self.record_call(format!(
                         "hook Handler.{} queued (pending={})",
                         sig.name,
-                        self.pending_runnables.len()
+                        self.ui_runnables.len()
                     ));
                     return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
                 }
@@ -11797,12 +11835,18 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/os/Handler;", "removeCallbacks", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1) {
+                    self.ui_runnables.retain(|item| !item.same_ref(r));
                     self.pending_runnables.retain(|item| !item.same_ref(r));
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/os/Handler;", "removeCallbacksAndMessages", "(Ljava/lang/Object;)V")
             | ("Landroid/os/Handler;", "removeMessages", "(I)V") => {
+                if sig.name == "removeCallbacksAndMessages"
+                    && args.get(1).is_none_or(Value::is_null_ref)
+                {
+                    self.ui_runnables.clear();
+                }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/os/Handler;", "hasMessages", "(I)Z") => {
@@ -21314,6 +21358,40 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(args.first().cloned())));
             }
             (
+                "Landroid/text/Editable;" | "Landroid/text/SpannableStringBuilder;",
+                "delete" | "replace",
+                "(II)Landroid/text/Editable;"
+                | "(II)Landroid/text/SpannableStringBuilder;"
+                | "(IILjava/lang/CharSequence;)Landroid/text/Editable;"
+                | "(IILjava/lang/CharSequence;)Landroid/text/SpannableStringBuilder;",
+            ) => {
+                if let Some(&Value::Obj(oid)) = args.first() {
+                    let st = args.get(1).map_or(0, Value::as_i32).max(0) as usize;
+                    let en = args.get(2).map_or(0, Value::as_i32).max(0) as usize;
+                    let repl = if sig.name == "replace" {
+                        args.get(3)
+                            .map_or_else(String::new, |v| self.value_to_java_string(v))
+                    } else {
+                        String::new()
+                    };
+                    if let Some(obj) = self.heap.get_mut(oid) {
+                        let cur: Vec<u16> =
+                            obj.text.as_deref().unwrap_or("").encode_utf16().collect();
+                        let s = st.min(cur.len());
+                        let e = en.max(s).min(cur.len());
+                        let mut out_u16 = Vec::with_capacity(cur.len() - (e - s) + repl.len());
+                        out_u16.extend_from_slice(&cur[..s]);
+                        out_u16.extend(repl.encode_utf16());
+                        out_u16.extend_from_slice(&cur[e..]);
+                        let updated = String::from_utf16_lossy(&out_u16);
+                        if updated.len() <= MAX_STRING_BYTES {
+                            obj.text = Some(updated);
+                        }
+                    }
+                }
+                return Ok(Some(CallOutcome::Returned(args.first().cloned())));
+            }
+            (
                 "Landroid/widget/TextView;",
                 "bringPointIntoView"
                 | "getCompoundPaddingLeft"
@@ -28220,6 +28298,7 @@ impl<'a> Vm<'a> {
                         &sig.name,
                         &sig.proto,
                         args,
+                        depth,
                     )
                     .map(Some);
             }
@@ -29977,13 +30056,37 @@ impl<'a> Vm<'a> {
                         )?;
                         return Ok(CallOutcome::Thrown(exc));
                     }
+                    let ft_cls = "Ljava/util/concurrent/FutureTask;";
+                    let fid = self.alloc(ft_cls)?;
                     if let Some(r) = args.get(1).cloned()
                         && !r.is_null_ref()
-                        && self.pending_runnables.len() < MAX_COLLECTION_ITEMS
                     {
-                        self.pending_runnables.push(r);
+                        let is_callable =
+                            sig.proto == "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;";
+                        let res_val = if sig.proto
+                            == "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;"
+                        {
+                            args.get(2).cloned().unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        };
+                        if let Some(fobj) = self.heap.get_mut(fid) {
+                            if is_callable {
+                                fobj.fields.insert((ft_cls.to_owned(), "callable".into()), r);
+                            } else {
+                                fobj.fields.insert((ft_cls.to_owned(), "runnable".into()), r);
+                                fobj.fields
+                                    .insert((ft_cls.to_owned(), "result".into()), res_val);
+                            }
+                            fobj.fields
+                                .insert((ft_cls.to_owned(), "done".into()), Value::Int(0));
+                            fobj.fields
+                                .insert((ft_cls.to_owned(), "cancelled".into()), Value::Int(0));
+                        }
+                        if self.pending_runnables.len() < MAX_COLLECTION_ITEMS {
+                            self.pending_runnables.push(Value::Obj(fid));
+                        }
                     }
-                    let fid = self.alloc("Ljava/util/concurrent/Future;")?;
                     self.record_call(format!(
                         "hook ExecutorService.submit(obj#{id}) queued (pending={})",
                         self.pending_runnables.len()
@@ -30291,7 +30394,7 @@ impl<'a> Vm<'a> {
                     return self.handle_get_class(caller_class, caller_method, caller_pc, args);
                 }
                 (
-                    "start" | "setName" | "getName" | "setDaemon" | "isDaemon" | "isAlive",
+                    "run" | "start" | "setName" | "getName" | "setDaemon" | "isDaemon" | "isAlive",
                     _,
                     Some(Value::Obj(id)),
                 ) if self
@@ -30306,6 +30409,7 @@ impl<'a> Vm<'a> {
                         &sig.name,
                         &sig.proto,
                         args,
+                        depth,
                     );
                 }
                 ("get", "()Ljava/lang/Object;", Some(Value::Obj(id)))
@@ -30577,7 +30681,24 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
             if !is_static && (!is_direct || sig.name != "<init>") {
-                let mut cur = search_class;
+                if search_class != sig.class && !self.class_owner.contains_key(&search_class) {
+                    let direct_fw_sig = MethodSig {
+                        class: search_class.clone(),
+                        name: sig.name.clone(),
+                        proto: sig.proto.clone(),
+                    };
+                    if let Some(outcome) = self.try_framework_hook(
+                        caller_class,
+                        caller_method,
+                        caller_pc,
+                        &direct_fw_sig,
+                        args,
+                        depth,
+                    )? {
+                        return Ok(outcome);
+                    }
+                }
+                let mut cur = search_class.clone();
                 for _ in 0..32 {
                     let next = self
                         .superclass_of(&cur)
@@ -30602,6 +30723,12 @@ impl<'a> Vm<'a> {
                         }
                     }
                     cur = sup;
+                }
+                if search_class == "Ljava/lang/Runnable;"
+                    && sig.name == "run"
+                    && sig.proto == "()V"
+                {
+                    return Ok(CallOutcome::Returned(None));
                 }
             }
             if !is_static
@@ -32765,10 +32892,10 @@ impl<'a> Vm<'a> {
             proto: "()V".into(),
         };
         for _ in 0..32 {
-            if self.stop.is_some() || self.pending_runnables.is_empty() {
+            if self.stop.is_some() || self.ui_runnables.is_empty() {
                 break;
             }
-            let r = self.pending_runnables.remove(0);
+            let r = self.ui_runnables.remove(0);
             match self.invoke("<ui-loop>", "pump", 0, 0x72, &rsig, &[r], 0)? {
                 CallOutcome::Returned(_) => {}
                 CallOutcome::Thrown(exc) => {
@@ -32992,6 +33119,7 @@ impl<'a> Vm<'a> {
                 }
             }
             if self.stop.is_none() {
+                let pre_text = self.heap.get(oid).and_then(|o| o.text.clone());
                 let ed_id = self.alloc("Landroid/text/SpannableStringBuilder;")?;
                 if let Some(eobj) = self.heap.get_mut(ed_id) {
                     eobj.text = Some(text.clone());
@@ -33001,7 +33129,7 @@ impl<'a> Vm<'a> {
                     name: "afterTextChanged".into(),
                     proto: "(Landroid/text/Editable;)V".into(),
                 };
-                if let CallOutcome::Thrown(exc) = self.invoke(
+                match self.invoke(
                     "<ui-event>",
                     "dispatchText",
                     0,
@@ -33010,15 +33138,28 @@ impl<'a> Vm<'a> {
                     &[Value::Obj(wid), Value::Obj(ed_id)],
                     0,
                 )? {
-                    let desc = self
-                        .value_class_desc(&exc)
-                        .unwrap_or_else(|| "exception".into());
-                    self.stop_at(
-                        &cls,
-                        "afterTextChanged",
-                        0,
-                        format!("unhandled exception {desc}"),
-                    );
+                    CallOutcome::Returned(_) => {
+                        let ed_after = self.heap.get(ed_id).and_then(|o| o.text.clone());
+                        let cur_obj_text = self.heap.get(oid).and_then(|o| o.text.clone());
+                        if ed_after.as_deref() != Some(text.as_str())
+                            && cur_obj_text == pre_text
+                            && let Some(vobj) = self.heap.get_mut(oid)
+                        {
+                            vobj.text = ed_after;
+                        }
+                    }
+                    CallOutcome::Thrown(exc) => {
+                        let desc = self
+                            .value_class_desc(&exc)
+                            .unwrap_or_else(|| "exception".into());
+                        self.stop_at(
+                            &cls,
+                            "afterTextChanged",
+                            0,
+                            format!("unhandled exception {desc}"),
+                        );
+                    }
+                    CallOutcome::Stopped => {}
                 }
             }
         }
@@ -33337,11 +33478,24 @@ fn is_visual_leaf_tag(short_tag: &str) -> bool {
         || short_tag.contains("WebView")
 }
 
+fn is_node_scene_visible(c: &axml_layout::InflatedNode) -> bool {
+    if c.visibility == axml_layout::VISIBILITY_VISIBLE {
+        return true;
+    }
+    // Chromium's ToolbarControlContainer sets View.INVISIBLE (4, still occupying layout
+    // space) when delegating top-controls composition to native GL while keeping inner
+    // ToolbarPhone + UrlBarApi26 VISIBLE (0). Keep its VISIBLE children renderable.
+    c.visibility == axml_layout::VISIBILITY_INVISIBLE
+        && !c.children.is_empty()
+        && c.tag
+            .rsplit('.')
+            .next()
+            .unwrap_or(&c.tag)
+            .contains("ControlContainer")
+}
+
 fn node_has_renderable_ui(c: &axml_layout::InflatedNode) -> bool {
-    if c.visibility != axml_layout::VISIBILITY_VISIBLE
-        || is_ui_stub_node(c)
-        || is_ui_zero_scrim(c)
-    {
+    if !is_node_scene_visible(c) || is_ui_stub_node(c) || is_ui_zero_scrim(c) {
         return false;
     }
     let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
@@ -33386,7 +33540,7 @@ fn push_inflated_ui_boxes(
     spinner_anchor: &mut Option<(i32, i32, f32)>,
 ) {
     use crate::guest_gles_bridge::UiBox;
-    if node.visibility != axml_layout::VISIBILITY_VISIBLE
+    if !is_node_scene_visible(node)
         || boxes.len() >= 64
         || depth > 14
         || w < 8
@@ -33607,12 +33761,18 @@ fn push_inflated_ui_boxes(
         };
         let is_compact_bar = |c: &axml_layout::InflatedNode| {
             let st = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            let is_primary_media = st == "ImageView"
+                || st.ends_with(".ImageView")
+                || st == "CompositorViewHolder"
+                || st == "SurfaceView"
+                || st == "TextureView"
+                || st.contains("WebView");
             is_thin_strip(c)
                 || st.contains("Toolbar")
                 || st.contains("ControlContainer")
                 || st.contains("LoadingBar")
                 || st.contains("TabStrip")
-                || c.layout_height.as_deref() == Some("wrap_content")
+                || (!is_primary_media && c.layout_height.as_deref() == Some("wrap_content"))
         };
         let mut ordered = visible_children;
         if (short_tag.contains("CoordinatorLayout") || short_tag.contains("EdgeToEdge"))
@@ -34056,6 +34216,11 @@ impl ApkUiController {
                     self.scene =
                         build_probe_ui_scene(self.session.report(), self.width, self.height);
                     self.selected_box = self.find_matching_box(target.view_obj, target.res_id);
+                    if let Some((f_vo, f_rid)) = self.focused_edit
+                        && let Some(f_idx) = self.find_matching_box(f_vo, f_rid)
+                    {
+                        self.edit_buffer = self.scene.targets[f_idx].raw_text.clone();
+                    }
                     self.status_note = Some(format!("CLICK DISPATCHED: {picked_label}"));
                 } else {
                     self.selected_box = Some(hit_idx);
@@ -34125,6 +34290,9 @@ impl ApkUiController {
                 )?;
                 self.scene = build_probe_ui_scene(self.session.report(), self.width, self.height);
                 self.selected_box = self.find_matching_box(vo, rid);
+                if let Some(f_idx) = self.selected_box {
+                    self.edit_buffer = self.scene.targets[f_idx].raw_text.clone();
+                }
                 self.status_note = Some(if submit {
                     format!("SUBMITTED: {}", self.edit_buffer)
                 } else {
@@ -34517,6 +34685,9 @@ fn boot_vm_lifecycle<'a>(
                                 );
                             }
                         }
+                    }
+                    if vm.stop.is_none() {
+                        vm.pump_ui_runnables()?;
                     }
                 }
             }
@@ -37137,5 +37308,319 @@ mod tests {
             })
             .unwrap();
         assert!(esc.exit_requested);
+    }
+
+    #[test]
+    fn polymorphic_interface_framework_dispatch_and_editable_buffer_sync() {
+        use crate::guest_gles_bridge::{InputEvent, KeyAction, TouchAction};
+
+        // Layout: LinearLayout -> [EditText(0x7f020000), Button(0x7f020001 "CLEAR")]
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["layout", "id"]);
+        let key_pool = axml_pool(&["main", "url_bar", "clear_btn"]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&2u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&3u32.to_le_bytes());
+        let build_dense = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            (spec, axml_chunk(0x0201, &ty_hdr, &ty_body))
+        };
+        let (s1, t1) = build_dense(1, &[(0, 3, 0)]); // 0x7f010000 -> res/layout/main.xml
+        let (s2, t2) = build_dense(2, &[(1, 0x12, 0), (2, 0x12, 0)]); // 0x7f020000, 0x7f020001
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s1, &t1, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        let no = u32::MAX;
+        let main_xml = {
+            let strings = ["id", "text", "LinearLayout", "EditText", "Button", "CLEAR"];
+            let mut map_b = Vec::new();
+            for id in [0x0101_00d0u32, 0x0101_014f] {
+                map_b.extend_from_slice(&id.to_le_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&axml_pool(&strings));
+            body.extend_from_slice(&axml_chunk(0x0180, &[], &map_b));
+            body.extend_from_slice(&axml_start_elem(no, 2, &[]));
+            body.extend_from_slice(&axml_start_elem(no, 3, &[(no, 0, no, 0x01, 0x7f02_0000)]));
+            body.extend_from_slice(&axml_end_elem(no, 3));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                4,
+                &[(no, 0, no, 0x01, 0x7f02_0001), (no, 1, no, 0x03, 5)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 4));
+            body.extend_from_slice(&axml_end_elem(no, 2));
+            axml_chunk(0x0003, &[], &body)
+        };
+
+        let mut db = DexBuilder::new();
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let main_run = db.method_id("Lcom/example/Main;", "run", "V", &[]);
+        let main_btc = db.method_id(
+            "Lcom/example/Main;",
+            "beforeTextChanged",
+            "V",
+            &["Ljava/lang/CharSequence;", "I", "I", "I"],
+        );
+        let main_otc = db.method_id(
+            "Lcom/example/Main;",
+            "onTextChanged",
+            "V",
+            &["Ljava/lang/CharSequence;", "I", "I", "I"],
+        );
+        let main_atc = db.method_id(
+            "Lcom/example/Main;",
+            "afterTextChanged",
+            "V",
+            &["Landroid/text/Editable;"],
+        );
+        let main_click = db.method_id(
+            "Lcom/example/Main;",
+            "onClick",
+            "V",
+            &["Landroid/view/View;"],
+        );
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_click = db.method_id(
+            "Landroid/view/View;",
+            "setOnClickListener",
+            "V",
+            &["Landroid/view/View$OnClickListener;"],
+        );
+        let add_tw = db.method_id(
+            "Landroid/widget/TextView;",
+            "addTextChangedListener",
+            "V",
+            &["Landroid/text/TextWatcher;"],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let ed_append = db.method_id(
+            "Landroid/text/Editable;",
+            "append",
+            "Landroid/text/Editable;",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let ft_ty = db.type_id("Ljava/util/concurrent/FutureTask;");
+        let ft_init = db.method_id(
+            "Ljava/util/concurrent/FutureTask;",
+            "<init>",
+            "V",
+            &["Ljava/lang/Runnable;", "Ljava/lang/Object;"],
+        );
+        let runnable_run = db.method_id("Ljava/lang/Runnable;", "run", "V", &[]);
+        let future_get = db.method_id(
+            "Ljava/util/concurrent/Future;",
+            "get",
+            "Ljava/lang/Object;",
+            &[],
+        );
+        let th_ty = db.type_id("Ljava/lang/Thread;");
+        let th_init = db.method_id(
+            "Ljava/lang/Thread;",
+            "<init>",
+            "V",
+            &["Ljava/lang/Runnable;"],
+        );
+        let et_ty = db.type_id("Landroid/widget/EditText;");
+        let str_ty = db.type_id("Ljava/lang/String;");
+        let s_done = db.str_id("FT_OK") as u16;
+        let s_bang = db.str_id("!") as u16;
+        let s_empty = db.str_id("") as u16;
+
+        let dex = db.build(&[DexClassSpec {
+            desc: "Lcom/example/Main;",
+            super_desc: "Landroid/app/Activity;",
+            direct_methods: vec![DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &[0x1070, act_super_init, 0x0000, 0x000e],
+            }],
+            virtual_methods: vec![
+                // onCreate(v3=this, v4=bundle):
+                //   setContentView(0x7f020000)
+                //   FutureTask ft = new FutureTask(this, "FT_OK");
+                //   ((Runnable) ft).run();   // invoke-interface Runnable.run() on FutureTask!
+                //   String r = (String) ((Future) ft).get(); // invoke-interface Future.get() on FutureTask!
+                //   Thread th = new Thread(this);
+                //   ((Runnable) th).run();   // invoke-interface Runnable.run() on Thread!
+                //   url_bar.setText(r); url_bar.addTextChangedListener(this); clear_btn.setOnClickListener(this);
+                DexMethodSpec {
+                    mid: main_oc,
+                    registers: 5,
+                    ins: 2,
+                    insns: &[
+                        0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0003,
+                        0x0022, ft_ty, 0x011a, s_done, 0x3070, ft_init, 0x0130,
+                        0x1072, runnable_run, 0x0000,
+                        0x1072, future_get, 0x0000, 0x020c, 0x021f, str_ty,
+                        0x0022, th_ty, 0x2070, th_init, 0x0030,
+                        0x1072, runnable_run, 0x0000,
+                        0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0003, 0x000c, 0x001f, et_ty,
+                        0x206e, set_text, 0x0020,
+                        0x206e, add_tw, 0x0030,
+                        0x0014, 0x0001, 0x7f02, 0x206e, find_v, 0x0003, 0x000c, 0x206e, set_click,
+                        0x0030,
+                        0x000e,
+                    ],
+                },
+                DexMethodSpec {
+                    mid: main_run,
+                    registers: 1,
+                    ins: 1,
+                    insns: &[0x000e],
+                },
+                DexMethodSpec {
+                    mid: main_btc,
+                    registers: 5,
+                    ins: 5,
+                    insns: &[0x000e],
+                },
+                DexMethodSpec {
+                    mid: main_otc,
+                    registers: 5,
+                    ins: 5,
+                    insns: &[0x000e],
+                },
+                // afterTextChanged(v1=this, v2=editable): mutates Editable in-place by appending "!"
+                DexMethodSpec {
+                    mid: main_atc,
+                    registers: 3,
+                    ins: 2,
+                    insns: &[0x001a, s_bang, 0x2072, ed_append, 0x0002, 0x000e],
+                },
+                // onClick(v1=this, v2=view): clears url_bar via setText("")
+                DexMethodSpec {
+                    mid: main_click,
+                    registers: 3,
+                    ins: 2,
+                    insns: &[
+                        0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0001, 0x000c, 0x001f, et_ty,
+                        0x011a, s_empty, 0x206e, set_text, 0x0010, 0x000e,
+                    ],
+                },
+            ],
+        }]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+        ]);
+
+        let mut ui = ApkUiController::boot(apk, 32_768, 400, 300).unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "FT_OK"),
+            "FutureTask via Runnable.run/Future.get failed: {:?}",
+            ui.scene().boxes
+        );
+
+        // Focus url_bar, click CLEAR button -> guest sets url_bar to "", then type 'a' ->
+        // edit_buffer must have synced to "" (not stale "FT_OK"!) and afterTextChanged appends "!" -> "a!"
+        let b_url = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "FT_OK")
+            .cloned()
+            .unwrap();
+        let _ = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_url.x + b_url.w / 2) as f32,
+                y: (b_url.y + b_url.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        let b_clear = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "CLEAR")
+            .cloned()
+            .unwrap();
+        let _ = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (b_clear.x + b_clear.w / 2) as f32,
+                y: (b_clear.y + b_clear.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        let _ = ui
+            .handle_event(InputEvent::Key {
+                action: KeyAction::Down,
+                key_code: 0x41,
+                unicode_char: 'a' as u32,
+                repeat: false,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "a!"),
+            "expected 'a!' after clear + Editable.append writeback, got {:?}",
+            ui.scene()
+                .boxes
+                .iter()
+                .map(|b| &b.label)
+                .collect::<Vec<_>>()
+        );
     }
 }

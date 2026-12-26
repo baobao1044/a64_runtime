@@ -9353,7 +9353,11 @@ mod angle_host {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
+    const WM_DEADCHAR: u32 = 0x0103;
     const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_PACKET: u32 = 0xE7;
     const MAPVK_VK_TO_CHAR: u32 = 2;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -9492,46 +9496,7 @@ mod angle_host {
                 );
                 0
             }
-            WM_KEYDOWN => {
-                let vk = wparam as u32;
-                let shift = (unsafe { GetKeyState(VK_SHIFT) } as u16 & 0x8000) != 0;
-                let unicode_char = vk_to_ascii_char(vk, shift).unwrap_or_else(|| {
-                    let mapped = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
-                    if (0x20..0x7F).contains(&mapped) {
-                        if !shift && (b'A' as u32..=b'Z' as u32).contains(&mapped) {
-                            mapped + 32
-                        } else {
-                            mapped
-                        }
-                    } else {
-                        0
-                    }
-                });
-                push_win_event(
-                    hwnd,
-                    QueuedWinEvent::Input(InputEvent::Key {
-                        action: KeyAction::Down,
-                        key_code: vk,
-                        unicode_char,
-                        repeat: (lparam & (1isize << 30)) != 0,
-                        timestamp_ns: 0,
-                    }),
-                );
-                0
-            }
-            WM_CHAR if wparam >= 0x80 && char::from_u32(wparam as u32).is_some() => {
-                push_win_event(
-                    hwnd,
-                    QueuedWinEvent::Input(InputEvent::Key {
-                        action: KeyAction::Down,
-                        key_code: 0,
-                        unicode_char: wparam as u32,
-                        repeat: (lparam & (1isize << 30)) != 0,
-                        timestamp_ns: 0,
-                    }),
-                );
-                0
-            }
+            WM_KEYDOWN | WM_CHAR | WM_DEADCHAR => 0,
             WM_KEYUP => {
                 push_win_event(
                     hwnd,
@@ -9601,48 +9566,7 @@ mod angle_host {
                     (vk as u8) + 32
                 }
             }
-            0xBA => {
-                if shift {
-                    b':'
-                } else {
-                    b';'
-                }
-            }
-            0xBB => {
-                if shift {
-                    b'+'
-                } else {
-                    b'='
-                }
-            }
-            0xBC => {
-                if shift {
-                    b'<'
-                } else {
-                    b','
-                }
-            }
-            0xBD => {
-                if shift {
-                    b'_'
-                } else {
-                    b'-'
-                }
-            }
-            0xBE => {
-                if shift {
-                    b'>'
-                } else {
-                    b'.'
-                }
-            }
-            0xBF => {
-                if shift {
-                    b'?'
-                } else {
-                    b'/'
-                }
-            }
+            0x60..=0x69 if !shift => b'0' + (vk - 0x60) as u8,
             _ => return None,
         };
         Some(u32::from(ch))
@@ -9704,6 +9628,7 @@ mod angle_host {
         ex_style: u32,
         close_requested: bool,
         pending_size: Option<(u32, u32)>,
+        pending_high_surrogate: Option<u16>,
     }
 
     impl HiddenWindow {
@@ -9787,6 +9712,7 @@ mod angle_host {
                 ex_style,
                 close_requested: false,
                 pending_size: None,
+                pending_high_surrogate: None,
             };
             if !visible && !win.is_hidden() {
                 return Err(GlesError::AngleUnavailable(
@@ -9878,6 +9804,25 @@ mod angle_host {
             Ok(())
         }
 
+        fn decode_wm_char_unit(&mut self, unit: u16) -> Option<u32> {
+            if (0xD800..=0xDBFF).contains(&unit) {
+                self.pending_high_surrogate = Some(unit);
+                return None;
+            }
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                let hi = self.pending_high_surrogate.take()?;
+                let cp = 0x1_0000
+                    + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+                return char::from_u32(cp).map(|c| c as u32);
+            }
+            self.pending_high_surrogate = None;
+            if unit >= 0x20 && unit != 0x7F {
+                char::from_u32(u32::from(unit)).map(|c| c as u32)
+            } else {
+                Some(0)
+            }
+        }
+
         fn pump_events(&mut self, queue: &mut InputEventQueue) -> usize {
             let mut msg = Msg {
                 hwnd: ptr::null_mut(),
@@ -9888,17 +9833,112 @@ mod angle_host {
                 pt: Point { x: 0, y: 0 },
                 l_private: 0,
             };
-            let mut count = 0usize;
+            let mut active_keydown_slot: Option<usize> = None;
             for _ in 0..256 {
                 let got = unsafe { PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) };
                 if got == 0 {
                     break;
+                }
+                if msg.message == WM_KEYDOWN {
+                    let vk = msg.wparam as u32;
+                    let repeat = (msg.lparam & (1isize << 30)) != 0;
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                    let ctrl = (unsafe { GetKeyState(VK_CONTROL) } as u16 & 0x8000) != 0;
+                    let alt = (unsafe { GetKeyState(VK_MENU) } as u16 & 0x8000) != 0;
+                    let fallback_char = if ctrl || alt || vk == VK_PACKET {
+                        0
+                    } else {
+                        let shift = (unsafe { GetKeyState(VK_SHIFT) } as u16 & 0x8000) != 0;
+                        vk_to_ascii_char(vk, shift).unwrap_or_else(|| {
+                            let mapped =
+                                unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
+                            if (0x20..0x7F).contains(&mapped) {
+                                if !shift && (b'A' as u32..=b'Z' as u32).contains(&mapped) {
+                                    mapped + 32
+                                } else {
+                                    mapped
+                                }
+                            } else {
+                                0
+                            }
+                        })
+                    };
+                    let mut q = WIN_EVENT_QUEUE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if q.len() < 1024 {
+                        let slot = q.len();
+                        q.push_back((
+                            self.hwnd as usize,
+                            QueuedWinEvent::Input(InputEvent::Key {
+                                action: KeyAction::Down,
+                                key_code: vk,
+                                unicode_char: fallback_char,
+                                repeat,
+                                timestamp_ns: 0,
+                            }),
+                        ));
+                        active_keydown_slot = Some(slot);
+                    }
+                    continue;
+                }
+                if msg.message == WM_CHAR {
+                    let repeat = (msg.lparam & (1isize << 30)) != 0;
+                    if let Some(cp) = self.decode_wm_char_unit(msg.wparam as u16) {
+                        if let Some(slot) = active_keydown_slot {
+                            let mut q = WIN_EVENT_QUEUE
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some((
+                                id,
+                                QueuedWinEvent::Input(InputEvent::Key {
+                                    unicode_char: dst, ..
+                                }),
+                            )) = q.get_mut(slot)
+                                && *id == self.hwnd as usize
+                            {
+                                *dst = cp;
+                            }
+                        } else if cp >= 0x20 {
+                            push_win_event(
+                                self.hwnd,
+                                QueuedWinEvent::Input(InputEvent::Key {
+                                    action: KeyAction::Down,
+                                    key_code: 0,
+                                    unicode_char: cp,
+                                    repeat,
+                                    timestamp_ns: 0,
+                                }),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if msg.message == WM_DEADCHAR {
+                    if let Some(slot) = active_keydown_slot {
+                        let mut q = WIN_EVENT_QUEUE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some((
+                            id,
+                            QueuedWinEvent::Input(InputEvent::Key {
+                                unicode_char: dst, ..
+                            }),
+                        )) = q.get_mut(slot)
+                            && *id == self.hwnd as usize
+                        {
+                            *dst = 0;
+                        }
+                    }
+                    continue;
                 }
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
+            let mut count = 0usize;
             let my_id = self.hwnd as usize;
             let mut drained = WIN_EVENT_QUEUE
                 .lock()

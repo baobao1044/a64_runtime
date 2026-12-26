@@ -478,6 +478,7 @@ struct OpenElem {
     ns_idx: u32,
     name_idx: u32,
     include_layout: Option<u32>,
+    explicit_visibility: Option<u8>,
     node: InflatedNode,
 }
 
@@ -731,6 +732,7 @@ fn inflate_layout_inner<'r>(
                 let mut layout_width = None;
                 let mut layout_height = None;
                 let mut visibility = VISIBILITY_VISIBLE;
+                let mut explicit_visibility = None;
                 let mut include_layout = None;
                 let mut stub_layout = None;
                 let mut stub_inflated_id = None;
@@ -891,6 +893,7 @@ fn inflate_layout_inner<'r>(
                             }
                             _ => VISIBILITY_VISIBLE,
                         };
+                        explicit_visibility = Some(visibility);
                     } else if res_id == ATTR_ORIENTATION || attr_name == "orientation" {
                         orientation = match val_type {
                             TYPE_INT_DEC | TYPE_INT_HEX => match val_data {
@@ -930,6 +933,7 @@ fn inflate_layout_inner<'r>(
                     ns_idx,
                     name_idx,
                     include_layout,
+                    explicit_visibility,
                     node: InflatedNode {
                         tag,
                         id,
@@ -992,10 +996,16 @@ fn inflate_layout_inner<'r>(
                     };
                     if let Some(mut inc_root) = inc_tree {
                         if inc_root.tag == "merge" {
-                            if open.node.visibility != VISIBILITY_VISIBLE {
-                                for ch in &mut inc_root.children {
-                                    if ch.visibility == VISIBILITY_VISIBLE {
-                                        ch.visibility = open.node.visibility;
+                            if let Some(inc_vis) = open.explicit_visibility {
+                                if inc_vis == VISIBILITY_GONE {
+                                    for ch in &mut inc_root.children {
+                                        ch.visibility = VISIBILITY_GONE;
+                                    }
+                                } else if inc_vis == VISIBILITY_INVISIBLE {
+                                    for ch in &mut inc_root.children {
+                                        if ch.visibility == VISIBILITY_VISIBLE {
+                                            ch.visibility = VISIBILITY_INVISIBLE;
+                                        }
                                     }
                                 }
                             }
@@ -1014,8 +1024,8 @@ fn inflate_layout_inner<'r>(
                             if open.node.layout_height.is_some() {
                                 inc_root.layout_height = open.node.layout_height;
                             }
-                            if open.node.visibility != VISIBILITY_VISIBLE {
-                                inc_root.visibility = open.node.visibility;
+                            if let Some(inc_vis) = open.explicit_visibility {
+                                inc_root.visibility = inc_vis;
                             }
                             if let Some(parent) = elem_stack.last_mut() {
                                 parent.node.children.push(inc_root);
@@ -1841,5 +1851,96 @@ mod tests {
         // GONE child ("AI Mode") must be excluded from first_text() and collect_texts().
         assert_eq!(tree.first_text(), Some("Go"));
         assert_eq!(tree.collect_texts(), vec!["Go"]);
+
+        // <include android:visibility="visible"/> must override an included GONE root,
+        // and <include android:visibility="gone"/> on a <merge> must override INVISIBLE children.
+        let inc_strings = [
+            "visibility",
+            "layout",
+            "android",
+            ANDROID_NS,
+            "LinearLayout",
+            "include",
+            "merge",
+            "Button",
+        ];
+        let mut inc_map = Vec::new();
+        for id in [ATTR_VISIBILITY, 0] {
+            inc_map.extend_from_slice(&id.to_le_bytes());
+        }
+        let inc_pool = string_pool(&inc_strings, false, true);
+        let inc_res_map = chunk(RES_XML_RESOURCE_MAP_TYPE, &[], &inc_map);
+        // Included layout 0x7f0c0100: root Button with android:visibility="gone" (2)
+        let hidden_child_doc = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&inc_pool);
+            b.extend_from_slice(&inc_res_map);
+            b.extend_from_slice(&start_ns(2, 3));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                7,
+                &[(3, 0, NO_INDEX, TYPE_INT_DEC, 2)],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 7));
+            b.extend_from_slice(&end_ns(2, 3));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        // Included layout 0x7f0c0101: <merge> with an INVISIBLE (1) Button child
+        let merge_invis_doc = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&inc_pool);
+            b.extend_from_slice(&inc_res_map);
+            b.extend_from_slice(&start_ns(2, 3));
+            b.extend_from_slice(&start_elem(NO_INDEX, 6, &[]));
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                7,
+                &[(3, 0, NO_INDEX, TYPE_INT_DEC, 1)],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 7));
+            b.extend_from_slice(&end_elem(NO_INDEX, 6));
+            b.extend_from_slice(&end_ns(2, 3));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        let parent_doc = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&inc_pool);
+            b.extend_from_slice(&inc_res_map);
+            b.extend_from_slice(&start_ns(2, 3));
+            b.extend_from_slice(&start_elem(NO_INDEX, 4, &[]));
+            // <include layout="0x7f0c0100" android:visibility="visible" (0) />
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                5,
+                &[
+                    (3, 0, NO_INDEX, TYPE_INT_DEC, 0),
+                    (NO_INDEX, 1, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0100),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 5));
+            // <include layout="0x7f0c0101" android:visibility="gone" (2) />
+            b.extend_from_slice(&start_elem(
+                NO_INDEX,
+                5,
+                &[
+                    (3, 0, NO_INDEX, TYPE_INT_DEC, 2),
+                    (NO_INDEX, 1, NO_INDEX, TYPE_REFERENCE, 0x7f0c_0101),
+                ],
+            ));
+            b.extend_from_slice(&end_elem(NO_INDEX, 5));
+            b.extend_from_slice(&end_elem(NO_INDEX, 4));
+            b.extend_from_slice(&end_ns(2, 3));
+            chunk(RES_XML_TYPE, &[], &b)
+        };
+        let (inc_tree, _) =
+            inflate_layout_with_includes(&parent_doc, None, |id| match id {
+                0x7f0c_0100 => Ok(Some(hidden_child_doc.clone())),
+                0x7f0c_0101 => Ok(Some(merge_invis_doc.clone())),
+                _ => Ok(None),
+            })
+            .unwrap();
+        assert_eq!(inc_tree.children.len(), 2);
+        assert_eq!(inc_tree.children[0].visibility, VISIBILITY_VISIBLE);
+        assert_eq!(inc_tree.children[1].visibility, VISIBILITY_GONE);
     }
 }

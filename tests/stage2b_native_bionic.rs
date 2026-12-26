@@ -6232,10 +6232,20 @@ fn fdroid_chromium_libchrome_so_audit_probe() {
     );
 
     // Full sandboxed link inside GuestMemory (zero host execution!).
-    let bridge = BionicJniBridge::link(&[("libchrome.so", &so)])
+    let mut bridge = BionicJniBridge::link(&[("libchrome.so", &so)])
         .expect("full link of libchrome.so with 293,283 relocs + 684/684 imports");
     assert!(
         bridge.lookup_symbol("JNI_OnLoad").is_some(),
         "expected JNI_OnLoad export in linked libchrome.so"
     );
+
+    // Execute all 3 DT_INIT_ARRAY constructors of libchrome.so inside DbtEngine (including BFM/BFI).
+    let init_entries = bridge.init_array_entries();
+    assert_eq!(init_entries.len(), 3);
+    for (idx, &entry_va) in init_entries.iter().enumerate() {
+        let out = bridge
+            .call(entry_va, &[], 200_000)
+            .unwrap_or_else(|e| panic!("libchrome.so DT_INIT_ARRAY[{idx}] ({entry_va:#x}) failed: {e}"));
+        assert!(out.instructions > 0);
+    }
 }

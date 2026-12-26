@@ -5844,6 +5844,25 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             mem.read(0x8_0000, &mut sw_fb).unwrap();
             assert_eq!(gpu_fb, sw_fb);
 
+            // Verify Win32 WM_CHAR ASCII (< 0x80), Vietnamese Unicode ('ờ' = 0x1EDD),
+            // and UTF-16 surrogate pair (0xD83D + 0xDE00 = U+1F600) delivery without loss or duplication!
+            gpu.post_window_message(0x0102, b'/' as usize, 0).unwrap();
+            gpu.post_window_message(0x0102, 0x1EDD, 0).unwrap();
+            gpu.post_window_message(0x0102, 0xD83D, 0).unwrap();
+            gpu.post_window_message(0x0102, 0xDE00, 0).unwrap();
+            let _ = gpu.pump_window_events(&mut q).unwrap();
+            let mut chars = Vec::new();
+            while let Some(ev) = q.poll() {
+                if let a64_runtime::guest_gles_bridge::InputEvent::Key {
+                    unicode_char,
+                    ..
+                } = ev
+                {
+                    chars.push(unicode_char);
+                }
+            }
+            assert_eq!(chars, vec![u32::from(b'/'), 0x1EDD, 0x1F600]);
+
             // Post real Win32 WM_KEYDOWN VK_ESCAPE (0x1B) -> clean exit signal!
             gpu.post_window_message(0x0100, 0x1B, 0).unwrap();
             let _ = gpu.pump_window_events(&mut q).unwrap();
@@ -5855,7 +5874,8 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
         }
     }
 
-    // 2. Real Roblox-Silicate post-onResume verification (zero duplicate Loading subtree!).
+    // 2. Real Roblox-Silicate post-onResume verification (zero duplicate Loading subtree
+    //    and main ImageView splash canvas taller than compact bottom LoadingBar!).
     let roblox_path = Path::new(r"c:\Users\Admin\Downloads\Roblox-Silicate-2.750.2046-arm64.apk");
     if roblox_path.is_file() {
         let bytes = std::fs::read(roblox_path).unwrap();
@@ -5876,6 +5896,11 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             "Loading node must appear exactly once in Roblox ui_tree"
         );
         let scene = build_probe_ui_scene(&rep, 512, 384);
+        let splash_img = scene
+            .boxes
+            .iter()
+            .find(|b| b.label == "ImageView")
+            .expect("Roblox splash ImageView");
         let loading_boxes: Vec<_> = scene
             .boxes
             .iter()
@@ -5892,10 +5917,16 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             loading_boxes[0].y, dot1_boxes[0].y,
             "Loading and dotImage1 must share one horizontal LoadingBar row"
         );
+        assert!(
+            splash_img.h > 200 && loading_boxes[0].h <= 60,
+            "expected large splash ImageView above compact LoadingBar: img={splash_img:?} loading={:?}",
+            loading_boxes[0]
+        );
     }
 
     // 3. Real F-Droid Chromium post-onResume verification (GONE views filtered, top omnibox +
-    //    full browser content viewport, and live interactive omnibox typing into UrlBarApi26!).
+    //    full browser content viewport, and live interactive omnibox typing/Enter/Backspace into
+    //    UrlBarApi26 executing real TextWatchers with zero Vm stops!).
     let chrome_path =
         Path::new(r"c:\Users\Admin\Downloads\org.chromium.chrome.fdroid_819506004.apk");
     if chrome_path.is_file() {
@@ -5959,7 +5990,7 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
             "expected top omnibox above main compositor viewport: url={url_box:?} comp={comp_box:?}"
         );
 
-        // Live click url_bar + type "example.org" into Chromium's live UrlBarApi26 inside Vm!
+        // Live click url_bar + type "example.org" + Enter + Backspace into Chromium's live UrlBarApi26!
         let _ = ui
             .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Touch {
                 action: a64_runtime::guest_gles_bridge::TouchAction::Down,
@@ -5969,6 +6000,12 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
                 timestamp_ns: 0,
             })
             .unwrap();
+        assert!(
+            ui.report().stop.is_none(),
+            "clicking Chromium url_bar stopped Vm: {:?}",
+            ui.report().stop
+        );
+        let steps_before_typing = ui.report().executed_steps;
         for ch in "example.org".chars() {
             let step = ui
                 .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Key {
@@ -5980,10 +6017,52 @@ fn wave20_win32_interactive_ui_event_pump_and_roblox_chromium_verification() {
                 })
                 .unwrap();
             assert!(step.vm_dispatched);
+            assert!(
+                ui.report().stop.is_none(),
+                "typing {ch:?} stopped Chromium Vm: {:?}",
+                ui.report().stop
+            );
         }
+        assert!(
+            ui.report().executed_steps > steps_before_typing + 50,
+            "expected Chromium UrlBarApi26 TextWatchers to execute guest bytecode: before={steps_before_typing} after={}",
+            ui.report().executed_steps
+        );
         assert!(
             ui.scene().boxes.iter().any(|b| b.label == "example.org"),
             "live omnibox typing did not update Chromium url_bar box: {:?}",
+            ui.scene()
+                .boxes
+                .iter()
+                .map(|b| &b.label)
+                .collect::<Vec<_>>()
+        );
+        // Submit (VK_RETURN = 0x0D) and rapid Backspace (0x08) past empty must keep Vm healthy!
+        let enter_out = ui
+            .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Key {
+                action: a64_runtime::guest_gles_bridge::KeyAction::Down,
+                key_code: 0x0D,
+                unicode_char: 0,
+                repeat: false,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        assert!(enter_out.vm_dispatched && ui.report().stop.is_none());
+        for _ in 0..15 {
+            let _ = ui
+                .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Key {
+                    action: a64_runtime::guest_gles_bridge::KeyAction::Down,
+                    key_code: 0x08,
+                    unicode_char: 0,
+                    repeat: false,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+        }
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "url_bar"),
+            "url_bar disappeared or failed to clear after 15x VK_BACK: {:?}",
             ui.scene()
                 .boxes
                 .iter()

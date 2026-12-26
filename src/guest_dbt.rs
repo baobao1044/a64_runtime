@@ -284,6 +284,13 @@ pub enum DbtOp {
         imms: u8,
         signed: bool,
     },
+    BitfieldInsert {
+        width: Width,
+        rd: u8,
+        rn: u8,
+        immr: u8,
+        imms: u8,
+    },
     CondSelect {
         width: Width,
         rd: u8,
@@ -792,6 +799,27 @@ fn eval_bitfield_move(width: Width, src: u64, immr: u8, imms: u8, signed: bool) 
             (Width::X64, false) => ((v << low) >> low) << dst_shift,
             (Width::X64, true) => (((v << low) as i64 >> low) << dst_shift) as u64,
         }
+    }
+}
+
+#[inline]
+fn eval_bitfield_insert(width: Width, dst: u64, src: u64, immr: u8, imms: u8) -> u64 {
+    let bits = if width == Width::X64 { 64u32 } else { 32u32 };
+    let wmask_all = width_mask(width);
+    let d = dst & wmask_all;
+    let v = src & wmask_all;
+    let r = u32::from(immr);
+    let s = u32::from(imms);
+    if s >= r {
+        let w = s - r + 1;
+        let fmask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        (d & !fmask) | ((v >> r) & fmask)
+    } else {
+        let w = s + 1;
+        let lsb = bits - r;
+        let smask = (1u64 << w) - 1;
+        let dmask = smask << lsb;
+        (d & !dmask) | ((v & smask) << lsb)
     }
 }
 
@@ -2740,9 +2768,11 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
         return Ok(DbtOp::Adr { rd, offset });
     }
 
-    // SBFM (0x1300_0000) / UBFM (0x5300_0000): sf opc(2) 100110 N immr(6) imms(6) Rn Rd
-    // Covers LSL/LSR/ASR/UXTB/UXTH/SXTB/SXTH/SXTW and general bitfield extract/insert.
-    if word & 0x7f80_0000 == 0x1300_0000 || word & 0x7f80_0000 == 0x5300_0000 {
+    // SBFM (0x1300_0000) / BFM (0x3300_0000) / UBFM (0x5300_0000):
+    // sf opc(2) 100110 N immr(6) imms(6) Rn Rd
+    // Covers LSL/LSR/ASR/UXTB/UXTH/SXTB/SXTH/SXTW/BFI/BFXIL/BFC and general bitfield ops.
+    let bf_opc = word & 0x7f80_0000;
+    if bf_opc == 0x1300_0000 || bf_opc == 0x3300_0000 || bf_opc == 0x5300_0000 {
         let n_bit = word & (1 << 22) != 0;
         let immr = ((word >> 16) & 0x3f) as u8;
         let imms = ((word >> 10) & 0x3f) as u8;
@@ -2754,6 +2784,15 @@ pub fn decode_dbt(word: u32) -> Result<DbtOp, DecodeError> {
                 return Err(DecodeError::ReservedEncoding(word));
             }
             _ => {}
+        }
+        if bf_opc == 0x3300_0000 {
+            return Ok(DbtOp::BitfieldInsert {
+                width,
+                rd,
+                rn,
+                immr,
+                imms,
+            });
         }
         return Ok(DbtOp::BitfieldMove {
             width,
@@ -3342,6 +3381,19 @@ pub fn step_dbt_with_vec(
                 next.advance_pc(4).map_err(pc_fault)?;
                 let src = cpu.read(reg(rn, Zr)?, width);
                 let val = eval_bitfield_move(width, src, immr, imms, signed);
+                next.write(reg(rd, Zr)?, width, val);
+            }
+            DbtOp::BitfieldInsert {
+                width,
+                rd,
+                rn,
+                immr,
+                imms,
+            } => {
+                next.advance_pc(4).map_err(pc_fault)?;
+                let dst = cpu.read(reg(rd, Zr)?, width);
+                let src = cpu.read(reg(rn, Zr)?, width);
+                let val = eval_bitfield_insert(width, dst, src, immr, imms);
                 next.write(reg(rd, Zr)?, width, val);
             }
             DbtOp::CondSelect {
@@ -6638,6 +6690,56 @@ mod win64 {
                     self.emit_shr_rax(w64, low, signed);
                     self.emit_shl_rax(w64, dst_shift);
                 }
+            }
+            self.emit_store_reg_rax(rd, false);
+        }
+
+        fn emit_bitfield_insert(&mut self, width: Width, rd: u8, rn: u8, immr: u8, imms: u8) {
+            if rd == 31 {
+                return;
+            }
+            let w64 = width == Width::X64;
+            let bits = if w64 { 64u32 } else { 32u32 };
+            let r = u32::from(immr);
+            let s = u32::from(imms);
+            self.emit_load_reg_rax(rn, false, w64);
+            if s >= r {
+                let w = s - r + 1;
+                if w >= bits {
+                    if immr != 0 {
+                        self.emit_shr_rax(w64, immr, false);
+                    }
+                    self.emit_store_reg_rax(rd, false);
+                    return;
+                }
+                if immr != 0 {
+                    self.emit_shr_rax(w64, immr, false);
+                }
+                let fmask = (1u64 << w) - 1;
+                let keep = (!fmask) & width_mask(width);
+                self.push(&[0x48, 0xb9]); // movabs rcx, fmask
+                self.push(&fmask.to_le_bytes());
+                self.push(&[0x48, 0x21, 0xc8]); // and rax, rcx
+                self.emit_load_reg_rdx(rd, false, w64);
+                self.push(&[0x48, 0xb9]); // movabs rcx, keep
+                self.push(&keep.to_le_bytes());
+                self.push(&[0x48, 0x21, 0xca]); // and rdx, rcx
+                self.push(&[0x48, 0x09, 0xd0]); // or rax, rdx
+            } else {
+                let w = s + 1;
+                let lsb = (bits - r) as u8;
+                let smask = (1u64 << w) - 1;
+                let dmask = smask << u32::from(lsb);
+                let keep = (!dmask) & width_mask(width);
+                self.push(&[0x48, 0xb9]); // movabs rcx, smask
+                self.push(&smask.to_le_bytes());
+                self.push(&[0x48, 0x21, 0xc8]); // and rax, rcx
+                self.emit_shl_rax(w64, lsb);
+                self.emit_load_reg_rdx(rd, false, w64);
+                self.push(&[0x48, 0xb9]); // movabs rcx, keep
+                self.push(&keep.to_le_bytes());
+                self.push(&[0x48, 0x21, 0xca]); // and rdx, rcx
+                self.push(&[0x48, 0x09, 0xd0]); // or rax, rdx
             }
             self.emit_store_reg_rax(rd, false);
         }
@@ -9996,6 +10098,15 @@ mod win64 {
                         signed,
                     }) => {
                         em.emit_bitfield_move(width, rd, rn, immr, imms, signed);
+                    }
+                    BlockOp::Op(DbtOp::BitfieldInsert {
+                        width,
+                        rd,
+                        rn,
+                        immr,
+                        imms,
+                    }) => {
+                        em.emit_bitfield_insert(width, rd, rn, immr, imms);
                     }
                     BlockOp::Op(DbtOp::CondSelect {
                         width,
