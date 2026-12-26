@@ -5882,3 +5882,133 @@ fn wave22_ext_simd_struct_lane_fp16_parity_and_reserved_rejection() {
     dmem.read(DATA, &mut d_out).unwrap();
     assert_eq!(d_out, r_out);
 }
+
+#[test]
+fn wave22_review_ld1r_to_ld4r_post_index_page_fault_atomicity_and_fp16_3src_decode() {
+    // Valid ARMv8.2-FP16 3-source scalar FMADD Hd, Hn, Hm, Ha must be Unsupported, not ReservedEncoding.
+    assert_eq!(
+        decode_dbt_ext(0x1fc2_0020),
+        Err(DecodeError::Unsupported(0x1fc2_0020))
+    );
+    // LD1R with S=1 (0x4d40_d800) or L=0 (0x4d00_c800) must be ReservedEncoding.
+    assert_eq!(
+        decode_dbt_ext(0x4d40_d800),
+        Err(DecodeError::ReservedEncoding(0x4d40_d800))
+    );
+    assert_eq!(
+        decode_dbt_ext(0x4d00_c800),
+        Err(DecodeError::ReservedEncoding(0x4d00_c800))
+    );
+
+    // 1) LD1R..LD4R replicate (non-post, #imm post-index Rm==31, and Xm post-index Rm!=31)
+    //    plus LD3/LD2 lane post-index interpreter vs Win64 JIT parity:
+    let words = [
+        0x4d40_c920, // LD1R {V0.4S}, [X9]
+        0x0dff_c121, // LD2R {V1.8B, V2.8B}, [X9], #2
+        0x0de8_c523, // LD3R {V3.4H, V4.4H, V5.4H}, [X9], X8
+        0x4dff_ed26, // LD4R {V6.2D - V9.2D}, [X9], #32
+        0x4de8_914a, // LD2  {V10.S, V11.S}[2], [X10], X8
+        RET,
+    ];
+    let mut init_mem = [0u8; 128];
+    for (i, slot) in init_mem.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(17).wrapping_add(0x21);
+    }
+    let nzcv = Nzcv {
+        n: false,
+        z: false,
+        c: true,
+        v: false,
+    };
+    let (mut rcpu, mut rmem) = setup(&words, &init_mem, nzcv);
+    let (mut dcpu, mut dmem) = setup(&words, &init_mem, nzcv);
+    let mut rvec = VecRegs::default();
+    rvec.hi[1] = u64::MAX;
+    rvec.hi[2] = u64::MAX;
+    rvec.lo[10] = 0x1111_2222_3333_4444;
+    rvec.hi[10] = 0x5555_6666_7777_8888;
+    rvec.lo[11] = 0x9999_aaaa_bbbb_cccc;
+    rvec.hi[11] = 0xdddd_eeee_ffff_0123;
+    let mut dvec = rvec;
+    for cpu in [&mut rcpu, &mut dcpu] {
+        cpu.write(x(8), Width::X64, 12);
+        cpu.write(x(9), Width::X64, DATA);
+        cpu.write(x(10), Width::X64, DATA + 48);
+    }
+    let mut engine = DbtEngine::new();
+    engine.set_extended_isa(true);
+    run_dbt_ref_with_vec_ext(&mut rcpu, &mut rmem, EXIT, 32, &mut rvec).unwrap();
+    let rep = engine
+        .run_with_vec(&mut dcpu, &mut dmem, EXIT, 32, &mut dvec)
+        .unwrap();
+    assert_eq!(rep.interpreter_steps, 0);
+    assert_eq!(dcpu, rcpu);
+    assert_eq!(dvec, rvec);
+    assert_eq!(dvec.hi[1], 0, "LD2R 8B must zero upper 64 bits");
+    assert_eq!(dvec.hi[2], 0, "LD2R 8B must zero upper 64 bits");
+    assert_eq!(dcpu.read(x(9), Width::X64), DATA + 2 + 12 + 32);
+    assert_eq!(dcpu.read(x(10), Width::X64), DATA + 48 + 12);
+    let s0 = u32::from_le_bytes(init_mem[0..4].try_into().unwrap());
+    let expected_s0 = u64::from(s0) | (u64::from(s0) << 32);
+    assert_eq!(dvec.lo[0], expected_s0);
+    assert_eq!(dvec.hi[0], expected_s0);
+
+    // 2) Fault-atomicity across page permission boundary (RW page followed by read-only page):
+    //    - LD3 {V0.16B-V2.16B}, [X9], #48 straddling RW -> unmapped boundary must not update V0..V2 or X9.
+    //    - ST3 {V0.16B-V2.16B}, [X9], X8 straddling RW -> RO boundary must not write prefix bytes or update X9.
+    for (fault_word, base_addr) in [
+        (0x4cdf_4120u32, 0x30_1fd8u64), // LD3 {V0.16B-V2.16B}, [X9], #48 (40B in RW+RO, 8B unmapped)
+        (0x4c88_4120u32, 0x30_0ff0u64), // ST3 {V0.16B-V2.16B}, [X9], X8  (16B in RW, 32B in RO)
+    ] {
+        let code_bytes: Vec<u8> = [fault_word, RET]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let rw_init = [0x5au8; 0x1000];
+        let ro_init = [0xa5u8; 0x1000];
+        let make_mem = || {
+            let mut m = GuestMemory::new();
+            m.map(CODE, 0x1000, Perms::READ_EXECUTE, &code_bytes)
+                .unwrap();
+            m.map(0x30_0000, 0x1000, Perms::READ_WRITE, &rw_init)
+                .unwrap();
+            m.map(0x30_1000, 0x1000, Perms::READ, &ro_init).unwrap();
+            m
+        };
+        let mut r_m = make_mem();
+        let mut d_m = make_mem();
+
+        let mut r_c = CpuState::default();
+        r_c.set_pc(CODE).unwrap();
+        r_c.write(x(30), Width::X64, EXIT);
+        r_c.write(x(8), Width::X64, 64);
+        r_c.write(x(9), Width::X64, base_addr);
+        let mut d_c = r_c.clone();
+
+        let mut r_v = VecRegs::default();
+        for idx in 0..3 {
+            r_v.lo[idx] = 0xdead_beef_cafe_0000 + idx as u64;
+            r_v.hi[idx] = 0x1234_5678_9abc_0000 + idx as u64;
+        }
+        let orig_v = r_v;
+        let mut d_v = r_v;
+
+        let r_err = run_dbt_ref_with_vec_ext(&mut r_c, &mut r_m, EXIT, 8, &mut r_v).unwrap_err();
+        let mut eng = DbtEngine::new();
+        eng.set_extended_isa(true);
+        let d_err = eng
+            .run_with_vec(&mut d_c, &mut d_m, EXIT, 8, &mut d_v)
+            .unwrap_err();
+        assert_eq!(d_err, r_err);
+        assert_eq!(d_c.read(x(9), Width::X64), base_addr);
+        assert_eq!(r_c.read(x(9), Width::X64), base_addr);
+        assert_eq!(d_v, orig_v);
+        assert_eq!(r_v, orig_v);
+        let mut rw_after_r = [0u8; 0x1000];
+        let mut rw_after_d = [0u8; 0x1000];
+        r_m.read(0x30_0000, &mut rw_after_r).unwrap();
+        d_m.read(0x30_0000, &mut rw_after_d).unwrap();
+        assert_eq!(rw_after_r, rw_init);
+        assert_eq!(rw_after_d, rw_init);
+    }
+}

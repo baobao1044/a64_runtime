@@ -42,7 +42,7 @@ APK / Split Set
   │     AArch64 -> Win64 x86-64 dynamic binary translator:
   │     W^X 64 KiB RxArena slabs (VirtualProtect + FlushInstructionCache),
   │     intra-slab block chaining, 512 MiB GuestMemory software TLB,
-  │     scalar FP16/FP32/FP64, 128-bit NEON SIMD (LD1..4/ST1..4 structure & lane, FCVTN/FCVTL),
+  │     scalar FP16/FP32/FP64, 128-bit NEON SIMD (LD1..4/LD1R..4R/ST1..4 structure, lane & replicate, FCVTN/FCVTL),
   │     EL0 counter/cache MRS, ARMv8.3/8.5 HINT NOPs,
   │     DbtEngine::run_with_traps() for BRK and Bionic/EGL/GLES trap stubs
   │

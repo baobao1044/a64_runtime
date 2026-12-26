@@ -855,6 +855,14 @@ pub enum ExtSimdMemOp {
         rt: u8,
         rn: u8,
     },
+    SingleReplicate {
+        q: bool,
+        selem: u8,
+        elem: VecElemSize,
+        rt: u8,
+        rn: u8,
+        post: VecPostIndex,
+    },
 }
 
 #[inline]
@@ -1119,6 +1127,20 @@ impl ExtSimdMemOp {
                     | (((offset as u16) as u32) << 16),
                 (rt as u32) | ((rn as u32) << 8),
             ),
+            Self::SingleReplicate {
+                q,
+                selem,
+                elem,
+                rt,
+                rn,
+                post,
+            } => (
+                3 | ((q as u32) << 2)
+                    | ((selem as u32) << 4)
+                    | (elem_to_u32(elem) << 12)
+                    | (post_to_u32(post) << 16),
+                (rt as u32) | ((rn as u32) << 8),
+            ),
         }
     }
 
@@ -1145,11 +1167,19 @@ impl ExtSimdMemOp {
                 rt,
                 rn,
             },
-            _ => Self::ScalarBh {
+            2 => Self::ScalarBh {
                 load: (a >> 3) & 1 != 0,
                 size: ((a >> 4) & 0xf) as u8,
                 mode: ((a >> 8) & 0xf) as u8,
                 offset: ((a >> 16) as u16) as i16,
+                rt,
+                rn,
+            },
+            _ => Self::SingleReplicate {
+                q: (a >> 2) & 1 != 0,
+                selem: ((a >> 4) & 0xf) as u8,
+                elem: elem_from_u32(a >> 12),
+                post: post_from_u32(a >> 16),
                 rt,
                 rn,
             },
@@ -1882,6 +1912,50 @@ fn exec_ext_simd_mem(
             }
             if mode == 1 || mode == 2 {
                 write_base(rn, wb_addr, regs, sp);
+            }
+            Ok(())
+        }
+        ExtSimdMemOp::SingleReplicate {
+            q,
+            selem,
+            elem,
+            rt,
+            rn,
+            post,
+        } => {
+            let eb = match elem {
+                VecElemSize::B8 => 1usize,
+                VecElemSize::H16 => 2,
+                VecElemSize::S32 => 4,
+                VecElemSize::D64 => 8,
+            };
+            let selem_u = usize::from(selem);
+            let total_bytes = selem_u * eb;
+            let addr = read_base(rn, regs, *sp);
+            let mut mem_buf = [0u8; 32];
+            mem.read(addr, &mut mem_buf[..total_bytes])?;
+            for s in 0..selem_u {
+                let ri = (usize::from(rt) + s) & 31;
+                let mut lane64 = [0u8; 8];
+                for chunk in lane64.chunks_exact_mut(eb) {
+                    chunk.copy_from_slice(&mem_buf[s * eb..(s + 1) * eb]);
+                }
+                let v64 = u64::from_le_bytes(lane64);
+                fp_regs[ri] = [v64, if q { v64 } else { 0 }];
+            }
+            match post {
+                VecPostIndex::None => {}
+                VecPostIndex::Imm => {
+                    write_base(rn, addr.wrapping_add(total_bytes as u64), regs, sp)
+                }
+                VecPostIndex::Reg(rm) => {
+                    let inc = if (rm & 31) == 31 {
+                        0
+                    } else {
+                        regs[usize::from(rm & 31)]
+                    };
+                    write_base(rn, addr.wrapping_add(inc), regs, sp);
+                }
             }
             Ok(())
         }
@@ -4370,7 +4444,7 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 post,
             }));
         }
-        // AdvSIMD load/store single structure (LD1..4 / ST1..4 lane, non-post & post-index):
+        // AdvSIMD load/store single structure (LD1..4 / ST1..4 lane & LD1R..LD4R replicate):
         // 0 Q 001101 P L R Rm(5) opcode(3) S(1) size(2) Rn Rt
         if word & 0xbf00_0000 == 0x0d00_0000 {
             let post_bit = word & (1 << 23) != 0;
@@ -4384,6 +4458,26 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
             let s_bit = (word >> 12) & 1;
             let size = (word >> 10) & 3;
             let selem = (((opcode & 1) << 1) | r_bit) as u8 + 1;
+            let post = if !post_bit {
+                VecPostIndex::None
+            } else if rm == 31 {
+                VecPostIndex::Imm
+            } else {
+                VecPostIndex::Reg(rm)
+            };
+            if opcode >> 1 == 3 {
+                if !load || s_bit != 0 {
+                    return Err(DecodeError::ReservedEncoding(word));
+                }
+                return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::SingleReplicate {
+                    q: q != 0,
+                    selem,
+                    elem: elem_from_u32(size),
+                    rt: rd,
+                    rn,
+                    post,
+                }));
+            }
             let (elem, index) = match opcode >> 1 {
                 0 => (VecElemSize::B8, ((q << 3) | (s_bit << 2) | size) as u8),
                 1 if size & 1 == 0 => (
@@ -4393,13 +4487,6 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 2 if size == 0 => (VecElemSize::S32, ((q << 1) | s_bit) as u8),
                 2 if size == 1 && s_bit == 0 => (VecElemSize::D64, q as u8),
                 _ => return Err(DecodeError::ReservedEncoding(word)),
-            };
-            let post = if !post_bit {
-                VecPostIndex::None
-            } else if rm == 31 {
-                VecPostIndex::Imm
-            } else {
-                VecPostIndex::Reg(rm)
             };
             return Ok(DbtOp::ExtSimdMem(ExtSimdMemOp::SingleLane {
                 load,
@@ -4432,15 +4519,17 @@ fn decode_dbt_inner(word: u32, extended_isa: bool) -> Result<DbtOp, DecodeError>
                 rn,
             }));
         }
+        // Scalar FP data-processing (3 source) unallocated ftype == 10 (000 11111 10 ...):
+        // Note: ftype == 11 (0x1fc0_0000) is ARMv8.2-FP16 FMADD/FMSUB and stays Unsupported.
+        if word & 0xffc0_0000 == 0x1f80_0000 {
+            return Err(DecodeError::ReservedEncoding(word));
+        }
         // AdvSIMD vector & scalar FMLA / FMLS / scalar FMUL (by element, S/D):
         // vector: 0 Q 0 01111 1 sz L M Rm(4) opcode(4) H 0 Rn Rd
         // scalar: 0 1 0 11111 1 sz L M Rm(4) opcode(4) H 0 Rn Rd
-        if word & 0xaf80_0400 == 0x0f80_0000 {
+        if (word & 0xbf80_0400 == 0x0f80_0000) || (word & 0xff80_0400 == 0x5f80_0000) {
             let scalar = word & (1 << 28) != 0;
             let q = word & (1 << 30) != 0;
-            if scalar && !q {
-                return Err(DecodeError::ReservedEncoding(word));
-            }
             let double = word & (1 << 22) != 0;
             let l = ((word >> 21) & 1) as u8;
             let h = ((word >> 11) & 1) as u8;

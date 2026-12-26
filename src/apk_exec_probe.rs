@@ -702,7 +702,7 @@ impl<'a> DexImage<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Value {
     Null,
     Int(i32),
@@ -1648,6 +1648,7 @@ struct Vm<'a> {
     stop: Option<ProbeStop>,
 }
 
+#[derive(Debug, PartialEq)]
 enum CallOutcome {
     Returned(Option<Value>),
     Thrown(Value),
@@ -34853,6 +34854,9 @@ impl<'a> Vm<'a> {
     }
 
     fn sync_jni_arrays_from_bridge(&mut self, b_idx: usize) {
+        if let Some(b) = self.jni_bridges.get_mut(b_idx) {
+            b.flush_pinned_prim_arrays_to_jarrays();
+        }
         let prim_list: Vec<(usize, String, u64)> = self
             .jni_synced_prim_arrays
             .iter()
@@ -34936,6 +34940,61 @@ impl<'a> Vm<'a> {
                 {
                     harr.items = mapped;
                 }
+            }
+        }
+    }
+
+    fn sync_dalvik_arrays_to_bridge(&mut self, b_idx: usize) {
+        let prim_list: Vec<(usize, u64)> = self
+            .jni_synced_prim_arrays
+            .iter()
+            .filter(|&&(bi, _, _, _)| bi == b_idx)
+            .map(|&(_, aid, _, h)| (aid, h))
+            .collect();
+        for (aid, jarr_h) in prim_list {
+            let Some(bytes) = self
+                .arrays
+                .get(aid)
+                .and_then(Self::serialize_prim_array_bytes)
+                .map(|(_, _, b)| b)
+            else {
+                continue;
+            };
+            if let Some(b) = self.jni_bridges.get_mut(b_idx) {
+                b.update_prim_jarray_bytes(jarr_h, &bytes);
+            }
+        }
+        if let Some(b) = self.jni_bridges.get_mut(b_idx) {
+            b.refresh_pinned_prim_arrays_from_jarrays();
+        }
+
+        let obj_list: Vec<(usize, u64)> = self
+            .jni_synced_obj_arrays
+            .iter()
+            .filter(|&&(bi, _, _)| bi == b_idx)
+            .map(|&(_, aid, h)| (aid, h))
+            .collect();
+        for (aid, jarr_h) in obj_list {
+            let Some((elem_desc, items)) = self.arrays.get(aid).map(|a| {
+                (
+                    a.desc
+                        .strip_prefix('[')
+                        .unwrap_or("Ljava/lang/Object;")
+                        .to_owned(),
+                    a.items.clone(),
+                )
+            }) else {
+                continue;
+            };
+            let mut handles = Vec::with_capacity(items.len());
+            for ev in &items {
+                handles.push(
+                    self.dalvik_val_to_jni_raw(b_idx, ev, &elem_desc)
+                        .unwrap_or(0),
+                );
+            }
+            if let Some(b) = self.jni_bridges.get_mut(b_idx) {
+                b.update_object_jarray_elems(jarr_h, &handles);
             }
         }
     }
@@ -35229,7 +35288,7 @@ impl<'a> Vm<'a> {
         let Some((param_descs, ret_desc)) = parse_jni_param_descriptors(proto) else {
             return Ok(None);
         };
-        if param_descs.len() > 16 {
+        if param_descs.len() > 64 {
             return Ok(None);
         }
 
@@ -35293,6 +35352,9 @@ impl<'a> Vm<'a> {
                 }
             }
             reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
+        }
+        if stack_args.len() > 64 {
+            return Ok(None);
         }
 
         self.jni_reentry_depth += 1;
@@ -35476,8 +35538,22 @@ impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
         _bridge_idx: usize,
         class_name: &str,
     ) -> Result<u64, (String, String)> {
+        if class_name.starts_with('[') || class_name == "java/lang/Class" {
+            return Err((
+                "java/lang/InstantiationException".to_owned(),
+                format!("cannot instantiate {class_name}"),
+            ));
+        }
         let desc = Self::jni_name_to_desc(class_name);
-        if self.class_owner.contains_key(&desc) {
+        if let Some(&owner) = self.class_owner.get(&desc) {
+            if let Some(meta) = self.images[owner].classes.get(&desc)
+                && (meta.access_flags & (0x0200 | 0x0400)) != 0
+            {
+                return Err((
+                    "java/lang/InstantiationException".to_owned(),
+                    format!("cannot instantiate abstract or interface {class_name}"),
+                ));
+            }
             match self.ensure_clinit(&desc, "<jni>", "AllocObject", 0, self.jni_reentry_depth) {
                 Ok(CallOutcome::Returned(_)) => {}
                 Ok(CallOutcome::Thrown(exc)) => return Err(self.extract_thrown_jni_pair(exc)),
@@ -35713,39 +35789,72 @@ impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
                         }
                     }
                 }
-            } else if !is_static
-                && cls != "Ljava/lang/Object;"
-                && matches!(
-                    name,
-                    "getMessage"
-                        | "getLocalizedMessage"
-                        | "printStackTrace"
-                        | "getCause"
-                        | "initCause"
-                        | "findViewById"
-                        | "getPackageName"
-                        | "getApplicationContext"
-                        | "getFilesDir"
-                        | "getCacheDir"
-                        | "getResources"
-                        | "getAssets"
-                        | "getClassLoader"
-                        | "getSystemService"
-                        | "getWindow"
-                        | "getIntent"
-                        | "setContentView"
-                        | "finish"
-                        | "runOnUiThread"
-                        | "getId"
-                        | "getWidth"
-                        | "getHeight"
-                        | "getVisibility"
-                        | "setVisibility"
-                        | "invalidate"
-                        | "post"
-                )
-            {
-                return true;
+            } else if cls != "Ljava/lang/Object;" {
+                if !is_static
+                    && (name == "<init>"
+                        || matches!(
+                            name,
+                            "getMessage"
+                                | "getLocalizedMessage"
+                                | "printStackTrace"
+                                | "getCause"
+                                | "initCause"
+                                | "length"
+                                | "isEmpty"
+                                | "charAt"
+                                | "substring"
+                                | "getBytes"
+                                | "append"
+                                | "size"
+                                | "get"
+                                | "add"
+                                | "put"
+                                | "containsKey"
+                                | "intValue"
+                                | "longValue"
+                                | "floatValue"
+                                | "doubleValue"
+                                | "booleanValue"
+                                | "getName"
+                                | "getSimpleName"
+                                | "findViewById"
+                                | "getPackageName"
+                                | "getApplicationContext"
+                                | "getFilesDir"
+                                | "getCacheDir"
+                                | "getResources"
+                                | "getAssets"
+                                | "getClassLoader"
+                                | "getSystemService"
+                                | "getWindow"
+                                | "getIntent"
+                                | "setContentView"
+                                | "finish"
+                                | "runOnUiThread"
+                                | "getId"
+                                | "getWidth"
+                                | "getHeight"
+                                | "getVisibility"
+                                | "setVisibility"
+                                | "invalidate"
+                                | "post"
+                        ))
+                {
+                    return true;
+                }
+                if is_static
+                    && matches!(
+                        name,
+                        "valueOf"
+                            | "parseInt"
+                            | "parseLong"
+                            | "currentTimeMillis"
+                            | "nanoTime"
+                            | "getProperty"
+                    )
+                {
+                    return true;
+                }
             }
             if name == "<init>" {
                 break;
@@ -35822,6 +35931,7 @@ impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
         let outcome = self
             .invoke("<jni>", "CallMethod", 0, op, &msig, &dalvik_args, depth)
             .map_err(|e| ("java/lang/RuntimeException".to_owned(), e.0))?;
+        self.sync_dalvik_arrays_to_bridge(bridge_idx);
         match outcome {
             CallOutcome::Returned(None) => Ok(0),
             CallOutcome::Returned(Some(v)) => self.dalvik_val_to_jni_raw(bridge_idx, &v, ret_desc),
@@ -35865,6 +35975,54 @@ impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
             return Some(0x5000_0000u64 + (oid as u64));
         }
         None
+    }
+
+    fn clear_pending_throwable(&mut self, _bridge_idx: usize) {
+        self.last_jni_thrown = None;
+    }
+
+    fn throw_new(
+        &mut self,
+        _bridge_idx: usize,
+        class_name: &str,
+        message: &str,
+    ) -> (String, String) {
+        self.last_jni_thrown = None;
+        let desc = Self::jni_name_to_desc(class_name);
+        if self.class_owner.contains_key(&desc)
+            && self.has_method(class_name, "<init>", "(Ljava/lang/String;)V", false)
+            && let Ok(CallOutcome::Returned(_)) =
+                self.ensure_clinit(&desc, "<jni>", "ThrowNew", 0, self.jni_reentry_depth)
+            && let Ok(oid) = self.alloc(&desc)
+        {
+            if let Some(obj) = self.heap.get_mut(oid) {
+                obj.fields.insert(
+                    (
+                        "Ljava/lang/Throwable;".to_owned(),
+                        "detailMessage".to_owned(),
+                    ),
+                    Value::Str(message.to_owned()),
+                );
+            }
+            let init_sig = MethodSig {
+                class: desc.clone(),
+                name: "<init>".to_owned(),
+                proto: "(Ljava/lang/String;)V".to_owned(),
+            };
+            let init_args = [Value::Obj(oid), Value::Str(message.to_owned())];
+            let depth = self.jni_reentry_depth + 1;
+            match self.invoke("<jni>", "ThrowNew", 0, 0x70, &init_sig, &init_args, depth) {
+                Ok(CallOutcome::Returned(_)) => {
+                    return self.extract_thrown_jni_pair(Value::Obj(oid));
+                }
+                Ok(CallOutcome::Thrown(exc)) => return self.extract_thrown_jni_pair(exc),
+                _ => {}
+            }
+        }
+        if let Ok(exc) = self.alloc_exception(&desc, message) {
+            return self.extract_thrown_jni_pair(exc);
+        }
+        (class_name.to_owned(), message.to_owned())
     }
 }
 
@@ -41772,5 +41930,843 @@ mod tests {
             stop_reason.contains("Lcom/example/Boom;"),
             "expected uncaught Lcom/example/Boom; from (*env)->Throw, got: {stop_reason:?}"
         );
+    }
+
+    #[test]
+    fn wave22_review_pinned_array_sync_mixed_overflow_subclass_static_and_thrownew_freshness() {
+        use crate::bionic_jni_bridge::{BionicJniBridge, JNI_ENV_ADDR};
+
+        // Build DEX with:
+        // - Boom extends RuntimeException { int code; <init>(int c) { code=c; } <init>(String m) { code=404; } }
+        // - abstract AbsOnly extends Object { <init>() {} }
+        // - Base extends Object { static int sBase; static int baseStatic() { return sBase + 7; } }
+        // - Main extends Base {
+        //     int[] mArr;
+        //     int inspectAndMutate() { int first = mArr[0]; mArr[1] = 888; return first; }
+        //     int throwBoom73() { throw new Boom(73); }
+        //     static int javaMixed(int a1,int a2,int a3,int a4,int a5,int a6,
+        //                          double d1,double d2,double d3,double d4,double d5,double d6,double d7,double d8,double d9,
+        //                          int a7) { return a1 + a6 + a7 + (int)d1 + (int)d9; }
+        //     native int nativePinned(int[] arr);
+        //     static native int nativeMixed18(int i1,int i2,int i3,int i4,int i5,int i6,int i7,
+        //                                     double d1,double d2,double d3,double d4,double d5,double d6,double d7,double d8,double d9,
+        //                                     int i8,int i9);
+        //     native int nativeStaticAndAbstract();
+        //     native int nativeClearThenThrowNew();
+        //   }
+        let mut db = DexBuilder::new();
+        let obj_init = db.method_id("Ljava/lang/Object;", "<init>", "V", &[]);
+        let rt_init_v = db.method_id("Ljava/lang/RuntimeException;", "<init>", "V", &[]);
+        let rt_init_s = db.method_id(
+            "Ljava/lang/RuntimeException;",
+            "<init>",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        let f_boom_code = db.field_id("Lcom/example/Boom;", "code", "I", false);
+        let boom_init_i = db.method_id("Lcom/example/Boom;", "<init>", "V", &["I"]);
+        let boom_init_s =
+            db.method_id("Lcom/example/Boom;", "<init>", "V", &["Ljava/lang/String;"]);
+        let boom_ty = db.type_id("Lcom/example/Boom;");
+
+        let abs_init = db.method_id("Lcom/example/AbsOnly;", "<init>", "V", &[]);
+        let f_sbase = db.field_id("Lcom/example/Base;", "sBase", "I", true);
+        let base_init = db.method_id("Lcom/example/Base;", "<init>", "V", &[]);
+        let base_static = db.method_id("Lcom/example/Base;", "baseStatic", "I", &[]);
+
+        let f_marr = db.field_id("Lcom/example/Main;", "mArr", "[I", false);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let main_inspect = db.method_id("Lcom/example/Main;", "inspectAndMutate", "I", &[]);
+        let main_throw73 = db.method_id("Lcom/example/Main;", "throwBoom73", "I", &[]);
+        let java_mixed = db.method_id(
+            "Lcom/example/Main;",
+            "javaMixed",
+            "I",
+            &[
+                "I", "I", "I", "I", "I", "I", "D", "D", "D", "D", "D", "D", "D", "D", "D", "I",
+            ],
+        );
+        let nat_pinned = db.method_id("Lcom/example/Main;", "nativePinned", "I", &["[I"]);
+        let nat_mixed18 = db.method_id(
+            "Lcom/example/Main;",
+            "nativeMixed18",
+            "I",
+            &[
+                "I", "I", "I", "I", "I", "I", "I", "D", "D", "D", "D", "D", "D", "D", "D", "D",
+                "I", "I",
+            ],
+        );
+        let nat_sub_abs = db.method_id("Lcom/example/Main;", "nativeStaticAndAbstract", "I", &[]);
+        let nat_thrownew = db.method_id("Lcom/example/Main;", "nativeClearThenThrowNew", "I", &[]);
+
+        let s_boom_msg = db.str_id("boom") as u16;
+
+        let insns_boom_i = [
+            0x2070,
+            rt_init_s,
+            0x0001, // placeholder overridden below: invoke RuntimeException.<init>()V
+            0x1259,
+            f_boom_code,
+            0x000e,
+        ];
+        let _ = insns_boom_i;
+        let insns_boom_init_i = [
+            0x1070,
+            rt_init_v,
+            0x0001, // invoke-direct {v1}, RuntimeException.<init>()V
+            0x001a,
+            s_boom_msg, // const-string v0, "boom"
+            0x2070,
+            rt_init_s,
+            0x0001, // invoke-direct {v1, v0}, RuntimeException.<init>(String)V
+            0x1259,
+            f_boom_code, // iput v2, v1, Boom.code
+            0x000e,
+        ];
+        let insns_boom_init_s = [
+            0x2070,
+            rt_init_s,
+            0x0021, // invoke-direct {v1, v2}, RuntimeException.<init>(String)V
+            0x0013,
+            404, // const/16 v0, 404
+            0x1059,
+            f_boom_code, // iput v0, v1, Boom.code
+            0x000e,
+        ];
+        let insns_abs_init = [0x1070, obj_init, 0x0000, 0x000e];
+        let insns_base_init = [0x1070, obj_init, 0x0000, 0x000e];
+        let insns_base_static = [
+            0x0060, f_sbase, // sget v0, Base.sBase
+            0x00d8, 0x0700, // add-int/lit8 v0, v0, 7
+            0x000f, // return v0
+        ];
+        let insns_main_init = [0x1070, base_init, 0x0000, 0x000e];
+        // inspectAndMutate(this=v3):
+        //   v0 = this.mArr; v1 = 0; v2 = v0[0]; v1 = 1; const v4=888 -> aput; return v2!
+        let insns_inspect = [
+            0x4054, f_marr, // iget-object v0, v4, Main.mArr
+            0x0112, // const/4 v1, 0
+            0x0244, 0x0100, // aget v2, v0, v1
+            0x1112, // const/4 v1, 1
+            0x0313, 888, // const/16 v3, 888
+            0x034b, 0x0100, // aput v3, v0, v1
+            0x020f, // return v2
+        ];
+        let insns_throw73 = [
+            0x0022,
+            boom_ty,
+            0x0113,
+            73,
+            0x2070,
+            boom_init_i,
+            0x0010,
+            0x0027,
+        ];
+        // javaMixed: 6 ints (v1..v6), 9 doubles (v7..v24 = 18 regs), 1 int (v25) -> 25 ins, 26 regs (v0 scratch):
+        //   v0 = v1 + v6 + v25 + (int)d1(v7..v8) + (int)d9(v23..v24)
+        let insns_java_mixed = [
+            0x0090, 0x0601, // add-int v0, v1, v6
+            0x0090, 0x1900, // add-int v0, v0, v25
+            0x718a, // double-to-int v1, v7
+            0x0090, 0x0100, // add-int v0, v0, v1
+            0x0105, 0x0017, // move-wide/from16 v1, v23
+            0x118a, // double-to-int v1, v1
+            0x0090, 0x0100, // add-int v0, v0, v1
+            0x000f, // return v0
+        ];
+
+        let mut boom_direct = vec![
+            DexMethodSpec {
+                mid: boom_init_i,
+                registers: 3,
+                ins: 2,
+                insns: &insns_boom_init_i,
+            },
+            DexMethodSpec {
+                mid: boom_init_s,
+                registers: 3,
+                ins: 2,
+                insns: &insns_boom_init_s,
+            },
+        ];
+        boom_direct.sort_by_key(|m| m.mid);
+
+        let mut main_direct = vec![
+            DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &insns_main_init,
+            },
+            DexMethodSpec {
+                mid: java_mixed,
+                registers: 26,
+                ins: 25,
+                insns: &insns_java_mixed,
+            },
+            DexMethodSpec {
+                mid: nat_mixed18,
+                registers: 0xFFFF, // ACC_PUBLIC | ACC_STATIC | ACC_NATIVE
+                ins: 27,
+                insns: &[],
+            },
+        ];
+        main_direct.sort_by_key(|m| m.mid);
+
+        let mut main_virtual = vec![
+            DexMethodSpec {
+                mid: main_inspect,
+                registers: 5,
+                ins: 1,
+                insns: &insns_inspect,
+            },
+            DexMethodSpec {
+                mid: main_throw73,
+                registers: 2,
+                ins: 1,
+                insns: &insns_throw73,
+            },
+            DexMethodSpec {
+                mid: nat_pinned,
+                registers: 0xFFFE,
+                ins: 2,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: nat_sub_abs,
+                registers: 0xFFFE,
+                ins: 1,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: nat_thrownew,
+                registers: 0xFFFE,
+                ins: 1,
+                insns: &[],
+            },
+        ];
+        main_virtual.sort_by_key(|m| m.mid);
+
+        let dex = db.build(&[
+            DexClassSpec {
+                desc: "Lcom/example/Boom;",
+                super_desc: "Ljava/lang/RuntimeException;",
+                direct_methods: boom_direct,
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/AbsOnly;",
+                super_desc: "Ljava/lang/Object;",
+                direct_methods: vec![DexMethodSpec {
+                    mid: abs_init,
+                    registers: 1,
+                    ins: 1,
+                    insns: &insns_abs_init,
+                }],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Base;",
+                super_desc: "Ljava/lang/Object;",
+                direct_methods: vec![
+                    DexMethodSpec {
+                        mid: base_init,
+                        registers: 1,
+                        ins: 1,
+                        insns: &insns_base_init,
+                    },
+                    DexMethodSpec {
+                        mid: base_static,
+                        registers: 1,
+                        ins: 0,
+                        insns: &insns_base_static,
+                    },
+                ],
+                virtual_methods: vec![],
+            },
+            DexClassSpec {
+                desc: "Lcom/example/Main;",
+                super_desc: "Lcom/example/Base;",
+                direct_methods: main_direct,
+                virtual_methods: main_virtual,
+            },
+        ]);
+
+        // Build minimal AArch64 ET_DYN `libreview.so` exporting the 4 native methods:
+        let so_bytes = {
+            let mut b = vec![0u8; 0x3000];
+            let p16 =
+                |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[6] = 1;
+            p16(&mut b, 16, 3);
+            p16(&mut b, 18, 183);
+            p32(&mut b, 20, 1);
+            p64(&mut b, 32, 64);
+            p16(&mut b, 52, 64);
+            p16(&mut b, 54, 56);
+            p16(&mut b, 56, 3);
+            // RX 0x0000..0x2000, RW 0x2000..0x3000, PT_DYNAMIC 0x2000..0x2100
+            p32(&mut b, 64, 1);
+            p32(&mut b, 68, 5);
+            p64(&mut b, 96, 0x2000);
+            p64(&mut b, 104, 0x2000);
+            p64(&mut b, 112, 0x1000);
+            let rw = 64 + 56;
+            p32(&mut b, rw, 1);
+            p32(&mut b, rw + 4, 6);
+            p64(&mut b, rw + 8, 0x2000);
+            p64(&mut b, rw + 16, 0x2000);
+            p64(&mut b, rw + 24, 0x2000);
+            p64(&mut b, rw + 32, 0x1000);
+            p64(&mut b, rw + 40, 0x1000);
+            p64(&mut b, rw + 48, 0x1000);
+            let dy = 64 + 112;
+            p32(&mut b, dy, 2);
+            p32(&mut b, dy + 4, 6);
+            p64(&mut b, dy + 8, 0x2000);
+            p64(&mut b, dy + 16, 0x2000);
+            p64(&mut b, dy + 24, 0x2000);
+            p64(&mut b, dy + 32, 0x100);
+            p64(&mut b, dy + 40, 0x100);
+            p64(&mut b, dy + 48, 8);
+
+            let mut strtab = vec![0u8];
+            let mut push_s = |s: &str| -> u32 {
+                let o = strtab.len() as u32;
+                strtab.extend_from_slice(s.as_bytes());
+                strtab.push(0);
+                o
+            };
+            let soname_off = push_s("libreview.so") as u64;
+            let s1 = push_s("Java_com_example_Main_nativePinned");
+            let s2 = push_s("Java_com_example_Main_nativeMixed18");
+            let s3 = push_s("Java_com_example_Main_nativeStaticAndAbstract");
+            let s4 = push_s("Java_com_example_Main_nativeClearThenThrowNew");
+            b[0x0300..0x0300 + strtab.len()].copy_from_slice(&strtab);
+
+            let wsym = |buf: &mut [u8], idx: usize, noff: u32, va: u64| {
+                let o = 0x0200 + idx * 24;
+                p32(buf, o, noff);
+                buf[o + 4] = 0x12;
+                p16(buf, o + 6, 1);
+                p64(buf, o + 8, va);
+                p64(buf, o + 16, 128);
+            };
+            wsym(&mut b, 1, s1, 0x1000);
+            wsym(&mut b, 2, s2, 0x1200);
+            wsym(&mut b, 3, s3, 0x1400);
+            wsym(&mut b, 4, s4, 0x1700);
+            // ELF SYSV hash (nbucket=1, nchain=5):
+            p32(&mut b, 0x0400, 1);
+            p32(&mut b, 0x0404, 5);
+            p32(&mut b, 0x0408, 1);
+            p32(&mut b, 0x0410, 2);
+            p32(&mut b, 0x0414, 3);
+            p32(&mut b, 0x0418, 4);
+
+            let put_cstr = |buf: &mut [u8], off: usize, s: &str| {
+                buf[off..off + s.len()].copy_from_slice(s.as_bytes());
+                buf[off + s.len()] = 0;
+            };
+            put_cstr(&mut b, 0x2200, "com/example/Main");
+            put_cstr(&mut b, 0x2220, "inspectAndMutate");
+            put_cstr(&mut b, 0x2240, "()I");
+            put_cstr(&mut b, 0x2250, "javaMixed");
+            put_cstr(&mut b, 0x2268, "(IIIIIIDDDDDDDDDI)I");
+            put_cstr(&mut b, 0x2290, "com/example/Base");
+            put_cstr(&mut b, 0x22b0, "sBase");
+            put_cstr(&mut b, 0x22c0, "I");
+            put_cstr(&mut b, 0x22c8, "baseStatic");
+            put_cstr(&mut b, 0x22e0, "com/example/AbsOnly");
+            put_cstr(&mut b, 0x2300, "java/lang/String");
+            put_cstr(&mut b, 0x2320, "length");
+            put_cstr(&mut b, 0x2330, "hello_strict");
+            put_cstr(&mut b, 0x2350, "throwBoom73");
+            put_cstr(&mut b, 0x2368, "com/example/Boom");
+            put_cstr(&mut b, 0x2380, "boom");
+            put_cstr(&mut b, 0x2390, "code");
+            p64(&mut b, 0x23a0, (90.0f64).to_bits());
+            p64(&mut b, 0x23a8, (10.0f64).to_bits());
+
+            let add_x_imm = |rd: u32, rn: u32, imm: u32| -> u32 {
+                0x9100_0000 | ((imm & 0xfff) << 10) | (rn << 5) | rd
+            };
+            let mov_x = |rd: u32, rm: u32| -> u32 { 0xaa00_03e0 | (rm << 16) | rd };
+            let movz_w = |rd: u32, imm: u32| -> u32 { 0x5280_0000 | ((imm & 0xffff) << 5) | rd };
+            let ldr_x8_slot = |slot: u32| -> u32 { 0xf940_0108 | (slot << 10) };
+
+            // 1) 0x1000: nativePinned(env=X0, thiz=X1, arr=X2) -> jint:
+            //    ptr = GetPrimitiveArrayCritical(env, arr, NULL) (slot 222)
+            //    ptr[0] = 555
+            //    first = CallIntMethod(env, thiz, inspectAndMutate) -> Dalvik sees 555 and sets arr[1] = 888!
+            //    mid_elem = ptr[1] (must already be 888 in pinned guest buffer!)
+            //    ptr[2] = 999
+            //    ReleasePrimitiveArrayCritical(env, arr, ptr, 0) (slot 223)
+            //    return first * 1000 + mid_elem (= 555888)
+            let code_pinned = [
+                0xd101_43ff, // SUB SP, SP, #80
+                0xa900_7bfd,
+                0xa901_53f3,
+                0xa902_5bf5,
+                0xa903_63f7,
+                mov_x(19, 0),     // X19 = env
+                mov_x(20, 1),     // X20 = thiz
+                mov_x(21, 2),     // X21 = arr
+                0xb000_0016,      // ADRP X22, +1 page (0x2000)
+                mov_x(1, 21),     // X1 = arr
+                movz_w(2, 0),     // isCopy = NULL
+                0xf940_0268,      // LDR X8, [X19]
+                ldr_x8_slot(222), // GetPrimitiveArrayCritical
+                0xd63f_0100,
+                mov_x(23, 0), // X23 = pinned ptr
+                movz_w(9, 555),
+                0xb900_02e9, // STR W9, [X23, #0]
+                // FindClass("com/example/Main") -> GetMethodID("inspectAndMutate","()I") -> CallIntMethod:
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x200),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                add_x_imm(2, 22, 0x220),
+                add_x_imm(3, 22, 0x240),
+                0xf940_0268,
+                ldr_x8_slot(33),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(49), // CallIntMethod
+                0xd63f_0100,
+                mov_x(24, 0), // W24 = first (555)
+                0xb940_06ea,  // LDR W10, [X23, #4] -> must be 888!
+                movz_w(11, 999),
+                0xb900_0aeb, // STR W11, [X23, #8] -> ptr[2] = 999
+                mov_x(0, 19),
+                mov_x(1, 21),
+                mov_x(2, 23),
+                movz_w(3, 0),
+                0xf940_0268,
+                ldr_x8_slot(223), // ReleasePrimitiveArrayCritical(..., 0)
+                0xd63f_0100,
+                movz_w(9, 1000),
+                0x1b09_2b00, // MADD W0, W24, W9, W10 -> 555 * 1000 + 888 = 555888
+                0xa943_63f7,
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa940_7bfd,
+                0x9101_43ff,
+                0xd65f_03c0,
+            ];
+            for (i, w) in code_pinned.into_iter().enumerate() {
+                p32(&mut b, 0x1000 + i * 4, w);
+            }
+
+            // 2) 0x1200: nativeMixed18(env=X0, cls=X1, i1..i6=X2..X7, d1..d8=D0..D7,
+            //                          [SP+0]=i7(7), [SP+8]=d9(90.0), [SP+16]=i8(8), [SP+24]=i9(9)):
+            //    Verifies mixed stack slots AND calls CallStaticIntMethod(env, cls, javaMixed,
+            //    a1..a5 in X3..X7, d1..d8 in D0..D7, and stack [a6=60, d9=90.0, a7=70])!
+            let code_mixed = [
+                0xf940_03e9, // LDR X9,  [SP, #0]   -> i7 (7)
+                0xfd40_07ea, // LDR D10, [SP, #8]   -> d9 (90.0)
+                0xf940_0beb, // LDR X11, [SP, #16]  -> i8 (8)
+                0xf940_0fec, // LDR X12, [SP, #24]  -> i9 (9)
+                0x1e60_0158, // FCVTZS W24, D10     -> 90 ( wait: save callee-saved first!)
+                0xd102_03ff, // SUB SP, SP, #128
+                0xa904_7bfd, // STP X29, X30, [SP, #64]
+                0xa905_53f3, // STP X19, X20, [SP, #80]
+                0xa906_5bf5, // STP X21, X22, [SP, #96]
+                0xa907_63f7, // STP X23, X24, [SP, #112]
+                // Re-load incoming stack args from [SP + 128 + off]:
+                0xf940_43f5, // LDR X21, [SP, #128]     -> i7 (7)
+                0xfd40_47ea, // LDR D10, [SP, #136]     -> d9 (90.0)
+                0x1e78_0156, // FCVTZS W22, D10         -> 90
+                0xf940_4bf7, // LDR X23, [SP, #144]     -> i8 (8)
+                0xf940_4ff8, // LDR X24, [SP, #152]     -> i9 (9)
+                0x0b16_02b5, // ADD W21, W21, W22       -> 97
+                0x0b17_02b5, // ADD W21, W21, W23       -> 105
+                0x0b18_02b5, // ADD W21, W21, W24       -> 114
+                mov_x(19, 0),
+                mov_x(20, 1),
+                0xb000_0016, // ADRP X22, +1 page (0x2000)
+                // GetStaticMethodID(env, cls, "javaMixed", "(IIIIIIDDDDDDDDDI)I") (slot 113):
+                add_x_imm(2, 22, 0x250),
+                add_x_imm(3, 22, 0x268),
+                0xf940_0268,
+                ldr_x8_slot(113),
+                0xd63f_0100,
+                mov_x(2, 0), // X2 = mid
+                // CallStaticIntMethod(env=X0, cls=X1, mid=X2, a1=10..a5=50 in X3..X7,
+                //   d1=10.0..d8=80.0 in D0..D7, [SP+0]=a6(60), [SP+8]=d9(90.0), [SP+16]=a7(70)):
+                mov_x(0, 19),
+                mov_x(1, 20),
+                movz_w(3, 10),
+                movz_w(4, 20),
+                movz_w(5, 30),
+                movz_w(6, 40),
+                movz_w(7, 50),
+                0xfd41_d6c0, // LDR D0, [X22, #0x3a8] (10.0f64)
+                0x1e60_1001, // FMOV D1, #2.0
+                0x1e60_1002,
+                0x1e60_1003,
+                0x1e60_1004,
+                0x1e60_1005,
+                0x1e60_1006,
+                0x1e60_1007,
+                movz_w(9, 60),
+                0xf900_03e9, // STR X9, [SP, #0]  (a6 = 60)
+                0xf941_d2ca, // LDR X10, [X22, #0x3a0] (90.0f64 bits)
+                0xf900_07ea, // STR X10, [SP, #8] (d9 = 90.0)
+                movz_w(9, 70),
+                0xf900_0be9, // STR X9, [SP, #16] (a7 = 70)
+                0xf940_0268,
+                ldr_x8_slot(114), // CallStaticIntMethod
+                0xd63f_0100,
+                // W0 = javaMixed(10,..,60, 10.0..90.0, 70) = 10 + 60 + 70 + 10 + 90 = 240
+                // Return W0 * 1000 + W21 = 240114!
+                movz_w(9, 1000),
+                0x1b09_5400, // MADD W0, W0, W9, W21
+                0xa947_63f7,
+                0xa946_5bf5,
+                0xa945_53f3,
+                0xa944_7bfd,
+                0x9102_03ff,
+                0xd65f_03c0,
+            ];
+            let _ = code_mixed;
+            // Remove the 5 scratch instructions before SUB SP:
+            let code_mixed_clean = &code_mixed[5..];
+            for (i, &w) in code_mixed_clean.iter().enumerate() {
+                p32(&mut b, 0x1200 + i * 4, w);
+            }
+
+            // 3) 0x1400: nativeStaticAndAbstract(env=X0, thiz=X1):
+            //    - Subclass static access: fid = GetStaticFieldID(Base, "sBase", "I"),
+            //      mid = GetStaticMethodID(Base, "baseStatic", "()I"),
+            //      SetStaticIntField(Main, fid, 300), v1 = GetStaticIntField(Main, fid) (300),
+            //      v2 = CallStaticIntMethod(Main, mid) (307)!
+            //    - AllocObject(AbsOnly) -> returns 0 with pending InstantiationException (ExceptionCheck==1), ExceptionClear!
+            //    - Strict String.length() with auto_resolve_jni_metadata == false -> 12!
+            //    Returns v1 + v2 + exc_chk * 100 + str_len = 300 + 307 + 100 + 12 = 719!
+            let code_sub_abs = [
+                0xd101_83ff, // SUB SP, SP, #96
+                0xa900_7bfd,
+                0xa901_53f3,
+                0xa902_5bf5,
+                0xa903_63f7,
+                0xa904_6bf9,
+                mov_x(19, 0), // env
+                0xb000_0016,  // ADRP X22, +1 page (0x2000)
+                // GetObjectClass(thiz) -> Main jclass in X20
+                0xf940_0268,
+                ldr_x8_slot(31),
+                0xd63f_0100,
+                mov_x(20, 0),
+                // FindClass("com/example/Base") -> X21
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x290),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(21, 0),
+                // GetStaticFieldID(Base, "sBase", "I") -> X23 (slot 144)
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x2b0),
+                add_x_imm(3, 22, 0x2c0),
+                0xf940_0268,
+                ldr_x8_slot(144),
+                0xd63f_0100,
+                mov_x(23, 0),
+                // SetStaticIntField(Main_subclass!, fid, 300) (slot 159)
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                movz_w(3, 300),
+                0xf940_0268,
+                ldr_x8_slot(159),
+                0xd63f_0100,
+                // GetStaticIntField(Main_subclass!, fid) -> W24 (300) (slot 150)
+                mov_x(0, 19),
+                mov_x(1, 20),
+                mov_x(2, 23),
+                0xf940_0268,
+                ldr_x8_slot(150),
+                0xd63f_0100,
+                mov_x(24, 0),
+                // GetStaticMethodID(Base, "baseStatic", "()I") -> X23 (slot 113)
+                mov_x(0, 19),
+                mov_x(1, 21),
+                add_x_imm(2, 22, 0x2c8),
+                add_x_imm(3, 22, 0x240),
+                0xf940_0268,
+                ldr_x8_slot(113),
+                0xd63f_0100,
+                // CallStaticIntMethod(Main_subclass!, mid) -> 307 (slot 114)
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(114),
+                0xd63f_0100,
+                0x0b00_0318, // ADD W24, W24, W0 -> 607
+                // FindClass("com/example/AbsOnly") -> AllocObject (slot 27) -> must fail with InstantiationException!
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x2e0),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(27),
+                0xd63f_0100,
+                // ExceptionCheck (slot 228) -> 1; ExceptionClear (slot 17)
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(228),
+                0xd63f_0100,
+                movz_w(9, 100),
+                0x1b09_6018, // MADD W24, W0, W9, W24 -> 707
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(17),
+                0xd63f_0100,
+                // Strict framework String.length(): FindClass("java/lang/String") -> GetMethodID("length","()I")
+                // -> NewStringUTF("hello_strict") (slot 167) -> CallIntMethod -> 12
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x300),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                add_x_imm(2, 22, 0x320),
+                add_x_imm(3, 22, 0x240),
+                0xf940_0268,
+                ldr_x8_slot(33),
+                0xd63f_0100,
+                mov_x(25, 0), // lenMid
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x330),
+                0xf940_0268,
+                ldr_x8_slot(167),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                mov_x(2, 25),
+                0xf940_0268,
+                ldr_x8_slot(49),
+                0xd63f_0100,
+                0x0b00_0300, // ADD W0, W24, W0 -> 719
+                0xa944_6bf9,
+                0xa943_63f7,
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa940_7bfd,
+                0x9101_83ff,
+                0xd65f_03c0,
+            ];
+            for (i, w) in code_sub_abs.into_iter().enumerate() {
+                p32(&mut b, 0x1400 + i * 4, w);
+            }
+
+            // 4) 0x1700: nativeClearThenThrowNew(env=X0, thiz=X1):
+            //    - CallIntMethod(thiz, throwBoom73) -> throws Boom{code=73, msg="boom"}
+            //    - ExceptionClear(env)
+            //    - ThrowNew(env, Boom, "boom") (slot 14) -> must run Boom.<init>(String) setting code=404
+            //      and NEVER resurrect cleared Boom{code=73}!
+            let code_thrownew = [
+                0xd101_03ff,
+                0xa900_7bfd,
+                0xa901_53f3,
+                0xa902_5bf5,
+                mov_x(19, 0),
+                mov_x(20, 1),
+                0xb000_0016, // ADRP X22, +1 page (0x2000)
+                // GetObjectClass(thiz) -> GetMethodID("throwBoom73","()I") -> CallIntMethod
+                0xf940_0268,
+                ldr_x8_slot(31),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                add_x_imm(2, 22, 0x350),
+                add_x_imm(3, 22, 0x240),
+                0xf940_0268,
+                ldr_x8_slot(33),
+                0xd63f_0100,
+                mov_x(2, 0),
+                mov_x(0, 19),
+                mov_x(1, 20),
+                0xf940_0268,
+                ldr_x8_slot(49),
+                0xd63f_0100,
+                // ExceptionClear (slot 17)
+                mov_x(0, 19),
+                0xf940_0268,
+                ldr_x8_slot(17),
+                0xd63f_0100,
+                // FindClass("com/example/Boom") -> ThrowNew(env, Boom, "boom") (slot 14)
+                mov_x(0, 19),
+                add_x_imm(1, 22, 0x368),
+                0xf940_0268,
+                ldr_x8_slot(6),
+                0xd63f_0100,
+                mov_x(1, 0),
+                mov_x(0, 19),
+                add_x_imm(2, 22, 0x380),
+                0xf940_0268,
+                ldr_x8_slot(14),
+                0xd63f_0100,
+                movz_w(0, 0),
+                0xa942_5bf5,
+                0xa941_53f3,
+                0xa940_7bfd,
+                0x9101_03ff,
+                0xd65f_03c0,
+            ];
+            for (i, w) in code_thrownew.into_iter().enumerate() {
+                p32(&mut b, 0x1700 + i * 4, w);
+            }
+
+            let dyn_entries: &[(u64, u64)] = &[
+                (14, soname_off),
+                (5, 0x0300),
+                (10, strtab.len() as u64),
+                (6, 0x0200),
+                (11, 24),
+                (4, 0x0400),
+                (0, 0),
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                p64(&mut b, 0x2000 + i * 16, tag);
+                p64(&mut b, 0x2008 + i * 16, val);
+            }
+            b
+        };
+
+        let mut img = DexImage::parse(0, &dex).expect("parse DEX");
+        // Mark AbsOnly as ACC_ABSTRACT (0x0400) to verify AllocObject InstantiationException:
+        img.classes
+            .get_mut("Lcom/example/AbsOnly;")
+            .unwrap()
+            .access_flags |= 0x0400;
+        let images = [img];
+        let mut vm = Vm::new("com.example".into(), &[], &images, None, 100_000).unwrap();
+        let mut bridge = BionicJniBridge::link(&[("libreview.so", &so_bytes)]).unwrap();
+        // Keep auto_resolve_jni_metadata = FALSE (strict mode!)
+        bridge.set_auto_resolve_jni_metadata(false);
+        assert_eq!(JNI_ENV_ADDR, 0x2000_0000);
+        vm.jni_bridges.push(bridge);
+
+        let main_oid = vm.alloc("Lcom/example/Main;").unwrap();
+        let arr_aid = vm.alloc_array("[I", 3).unwrap();
+        vm.arrays[arr_aid].items = vec![Value::Int(10), Value::Int(20), Value::Int(30)];
+        vm.heap[main_oid].fields.insert(
+            ("Lcom/example/Main;".into(), "mArr".into()),
+            Value::Arr(arr_aid),
+        );
+
+        // 1. Pinned GetPrimitiveArrayCritical <-> nested Dalvik array mutation sync:
+        let out_pin = vm
+            .try_dispatch_jni_native(
+                "<test>",
+                "t1",
+                0,
+                "Lcom/example/Main;",
+                "nativePinned",
+                "([I)I",
+                false,
+                &[Value::Obj(main_oid), Value::Arr(arr_aid)],
+            )
+            .unwrap()
+            .expect("dispatch nativePinned");
+        assert_eq!(out_pin, CallOutcome::Returned(Some(Value::Int(555_888))));
+        assert_eq!(
+            vm.arrays[arr_aid].items,
+            vec![Value::Int(555), Value::Int(888), Value::Int(999)],
+            "pinned writes and nested Dalvik array mutation must both survive"
+        );
+
+        // 2. 18-parameter mixed >8 GPR + >8 FP stack overflow in both directions:
+        let mut mixed_args = Vec::new();
+        for i in 1..=7 {
+            mixed_args.push(Value::Int(i));
+        }
+        for d in 1..=9 {
+            let bits = ((d as f64) * 10.0).to_bits();
+            mixed_args.push(Value::Int(bits as i32));
+            mixed_args.push(Value::Int((bits >> 32) as i32));
+        }
+        mixed_args.push(Value::Int(8));
+        mixed_args.push(Value::Int(9));
+        let out_mix = vm
+            .try_dispatch_jni_native(
+                "<test>",
+                "t2",
+                0,
+                "Lcom/example/Main;",
+                "nativeMixed18",
+                "(IIIIIIIDDDDDDDDDII)I",
+                true,
+                &mixed_args,
+            )
+            .unwrap()
+            .expect("dispatch 18-arg nativeMixed18");
+        assert_eq!(out_mix, CallOutcome::Returned(Some(Value::Int(240_114))));
+
+        // 3. Subclass jclass static field/method access + abstract AllocObject InstantiationException
+        //    + strict auto_resolve_jni_metadata=false framework String.length():
+        let out_sub = vm
+            .try_dispatch_jni_native(
+                "<test>",
+                "t3",
+                0,
+                "Lcom/example/Main;",
+                "nativeStaticAndAbstract",
+                "()I",
+                false,
+                &[Value::Obj(main_oid)],
+            )
+            .unwrap()
+            .expect("dispatch nativeStaticAndAbstract");
+        assert_eq!(out_sub, CallOutcome::Returned(Some(Value::Int(719))));
+
+        // 4. ExceptionClear + ThrowNew(Boom, "boom") must construct fresh Boom{code=404}, NOT stale Boom{code=73}:
+        let out_tn = vm
+            .try_dispatch_jni_native(
+                "<test>",
+                "t4",
+                0,
+                "Lcom/example/Main;",
+                "nativeClearThenThrowNew",
+                "()I",
+                false,
+                &[Value::Obj(main_oid)],
+            )
+            .unwrap()
+            .expect("dispatch nativeClearThenThrowNew");
+        match out_tn {
+            CallOutcome::Thrown(Value::Obj(exc_oid)) => {
+                assert_eq!(vm.heap[exc_oid].class, "Lcom/example/Boom;");
+                assert_eq!(
+                    vm.heap[exc_oid]
+                        .fields
+                        .get(&("Lcom/example/Boom;".into(), "code".into())),
+                    Some(&Value::Int(404)),
+                    "ThrowNew after ExceptionClear must run Boom.<init>(String) on a fresh HeapObj, not resurrect cleared Boom(73)"
+                );
+            }
+            other => panic!("expected Thrown(Boom(404)), got {other:?}"),
+        }
     }
 }

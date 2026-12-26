@@ -2554,6 +2554,15 @@ pub trait JniHostCallbacks {
     fn pending_throwable_handle(&mut self, _bridge_idx: usize) -> Option<u64> {
         None
     }
+    fn clear_pending_throwable(&mut self, _bridge_idx: usize) {}
+    fn throw_new(
+        &mut self,
+        _bridge_idx: usize,
+        class_name: &str,
+        message: &str,
+    ) -> (String, String) {
+        (class_name.to_owned(), message.to_owned())
+    }
 }
 
 enum BridgeRef<'a> {
@@ -6839,6 +6848,38 @@ impl BionicJniBridge {
         }
     }
 
+    pub fn flush_pinned_prim_arrays_to_jarrays(&mut self) {
+        let pins = self.array_pins.clone();
+        for (h, buf) in pins {
+            let byte_len = match self.jarrays.get(&h) {
+                Some(JArrayData::Prim { bytes, .. }) => bytes.len(),
+                _ => continue,
+            };
+            if byte_len == 0 {
+                continue;
+            }
+            let mut tmp = vec![0u8; byte_len];
+            if self.arena.memory().read(buf, &mut tmp).is_ok()
+                && let Some(JArrayData::Prim { bytes, .. }) = self.jarrays.get_mut(&h)
+            {
+                *bytes = tmp;
+            }
+        }
+    }
+
+    pub fn refresh_pinned_prim_arrays_from_jarrays(&mut self) {
+        let pins = self.array_pins.clone();
+        for (h, buf) in pins {
+            let Some(JArrayData::Prim { bytes, .. }) = self.jarrays.get(&h) else {
+                continue;
+            };
+            if !bytes.is_empty() {
+                let raw = bytes.clone();
+                let _ = self.arena.write(buf, &raw);
+            }
+        }
+    }
+
     pub fn update_object_jarray_elems(&mut self, handle: u64, new_elems: &[u64]) -> bool {
         match self.jarrays.get_mut(&handle) {
             Some(JArrayData::Objects(elems)) if elems.len() == new_elems.len() => {
@@ -7323,6 +7364,9 @@ impl BionicJniBridge {
         let entries = self.init_array_entries();
         let mut total = 0u64;
         for entry in entries {
+            if self.exit_status.is_some() {
+                break;
+            }
             let outcome = self.call(entry, &[], budget)?;
             total = total.saturating_add(outcome.instructions);
             budget = budget.saturating_sub(outcome.instructions);
@@ -7337,7 +7381,18 @@ impl BionicJniBridge {
         args: &[u64],
         budget: u64,
     ) -> Result<BridgeOutcome, BridgeError> {
-        self.call_with_sp(entry_va, args, STACK_TOP, budget)
+        let sp_val = if self.call_stack_floor < STACK_TOP {
+            let next_sp = (self.call_stack_floor.saturating_sub(256)) & !15;
+            if next_sp < STACK_BASE + 4096 {
+                return Err(BridgeError::InvalidArgument(
+                    "re-entrant guest JNI stack exhausted",
+                ));
+            }
+            next_sp
+        } else {
+            STACK_TOP
+        };
+        self.call_with_sp(entry_va, args, sp_val, budget)
     }
 
     /// Call a guest AArch64 function with full AAPCS64 GPR (`X0..X7`), FP/SIMD (`D0..D7`),
@@ -7350,7 +7405,7 @@ impl BionicJniBridge {
         stack_args: &[u64],
         budget: u64,
     ) -> Result<(BridgeOutcome, u64), BridgeError> {
-        if gpr_args.len() > 8 || fp_args.len() > 8 || stack_args.len() > 16 {
+        if gpr_args.len() > 8 || fp_args.len() > 8 || stack_args.len() > 64 {
             return Err(BridgeError::InvalidArgument(
                 "AAPCS64 call argument count exceeds bounded cap",
             ));
@@ -7385,7 +7440,7 @@ impl BionicJniBridge {
         stack_args: &[u64],
         budget: u64,
     ) -> Result<(BridgeOutcome, u64), BridgeError> {
-        if gpr_args.len() > 8 || fp_args.len() > 8 || stack_args.len() > 16 {
+        if gpr_args.len() > 8 || fp_args.len() > 8 || stack_args.len() > 64 {
             return Err(BridgeError::InvalidArgument(
                 "AAPCS64 call argument count exceeds bounded cap",
             ));
@@ -7860,6 +7915,36 @@ impl BionicJniBridge {
                 }
                 Ok(None)
             }
+            TrapId::JniThrowNew => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                let (cls_name, msg) = {
+                    let b = host.bridge_mut(b_idx);
+                    let cls = b
+                        .jclasses
+                        .get(&a1)
+                        .ok_or(BridgeError::InvalidJClass(a1))?
+                        .clone();
+                    let m = if a2 == 0 {
+                        String::new()
+                    } else {
+                        read_guest_cstr(b.arena.memory(), a2)?
+                    };
+                    (cls, m)
+                };
+                let pair = host.throw_new(b_idx, &cls_name, &msg);
+                host.bridge_mut(b_idx).pending_exception = Some(pair);
+                Ok(Some(0))
+            }
+            TrapId::JniExceptionClear => {
+                if a0 != JNI_ENV_ADDR {
+                    return Err(BridgeError::InvalidJniEnv(a0));
+                }
+                host.bridge_mut(b_idx).pending_exception = None;
+                host.clear_pending_throwable(b_idx);
+                Ok(Some(0))
+            }
             TrapId::JniExceptionOccurred => {
                 if a0 != JNI_ENV_ADDR {
                     return Err(BridgeError::InvalidJniEnv(a0));
@@ -7991,14 +8076,18 @@ impl BionicJniBridge {
                 };
                 let ctor_info = {
                     let b = host.bridge_mut(b_idx);
-                    b.jmethods
-                        .get(&a2)
-                        .map(|e| (e.is_static, e.name.clone(), e.sig.clone()))
+                    b.jmethods.get(&a2).and_then(|e| {
+                        let c_cls = b.jclasses.get(&e.class_handle)?.clone();
+                        Some((e.is_static, c_cls, e.name.clone(), e.sig.clone()))
+                    })
                 };
-                let Some((is_static, ctor_name, ctor_sig)) = ctor_info else {
+                let Some((is_static, ctor_cls, ctor_name, ctor_sig)) = ctor_info else {
                     return Err(BridgeError::InvalidMethodId(a2));
                 };
-                if is_static {
+                if is_static
+                    || ctor_name != "<init>"
+                    || !host.is_assignable_from(&cls_name, &ctor_cls)
+                {
                     return Err(BridgeError::InvalidMethodId(a2));
                 }
                 let unpacked = {
@@ -8077,7 +8166,7 @@ impl BionicJniBridge {
                         | TrapId::JniGetStaticFloatField
                         | TrapId::JniGetStaticDoubleField
                 );
-                let (cls_name, fname, fsig) = {
+                let (cls_name, caller_cls, fname, fsig) = {
                     let b = host.bridge_mut(b_idx);
                     let entry = b
                         .jfields
@@ -8087,16 +8176,29 @@ impl BionicJniBridge {
                     if entry.is_static != is_static {
                         return Err(BridgeError::InvalidFieldId(a2));
                     }
-                    if is_static && entry.class_handle != a1 {
-                        return Err(BridgeError::InvalidJClass(a1));
-                    }
                     let cls_name = b
                         .jclasses
                         .get(&entry.class_handle)
                         .ok_or(BridgeError::InvalidJClass(entry.class_handle))?
                         .clone();
-                    (cls_name, entry.name, entry.sig)
+                    let caller_cls = if is_static {
+                        Some(
+                            b.jclasses
+                                .get(&a1)
+                                .ok_or(BridgeError::InvalidJClass(a1))?
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
+                    (cls_name, caller_cls, entry.name, entry.sig)
                 };
+                if let Some(ref ccls) = caller_cls
+                    && ccls != &cls_name
+                    && !host.is_assignable_from(ccls, &cls_name)
+                {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
                 if !is_static && a1 == 0 {
                     host.bridge_mut(b_idx).pending_exception = Some((
                         "java/lang/NullPointerException".to_owned(),
@@ -8142,7 +8244,7 @@ impl BionicJniBridge {
                         | TrapId::JniSetStaticFloatField
                         | TrapId::JniSetStaticDoubleField
                 );
-                let (cls_name, fname, fsig) = {
+                let (cls_name, caller_cls, fname, fsig) = {
                     let b = host.bridge_mut(b_idx);
                     let entry = b
                         .jfields
@@ -8152,16 +8254,29 @@ impl BionicJniBridge {
                     if entry.is_static != is_static {
                         return Err(BridgeError::InvalidFieldId(a2));
                     }
-                    if is_static && entry.class_handle != a1 {
-                        return Err(BridgeError::InvalidJClass(a1));
-                    }
                     let cls_name = b
                         .jclasses
                         .get(&entry.class_handle)
                         .ok_or(BridgeError::InvalidJClass(entry.class_handle))?
                         .clone();
-                    (cls_name, entry.name, entry.sig)
+                    let caller_cls = if is_static {
+                        Some(
+                            b.jclasses
+                                .get(&a1)
+                                .ok_or(BridgeError::InvalidJClass(a1))?
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
+                    (cls_name, caller_cls, entry.name, entry.sig)
                 };
+                if let Some(ref ccls) = caller_cls
+                    && ccls != &cls_name
+                    && !host.is_assignable_from(ccls, &cls_name)
+                {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
                 if !is_static && a1 == 0 {
                     host.bridge_mut(b_idx).pending_exception = Some((
                         "java/lang/NullPointerException".to_owned(),
@@ -8267,7 +8382,7 @@ impl BionicJniBridge {
                     | TrapId::JniCallStaticMethodA => JniCallForm::JValueArray,
                     _ => JniCallForm::Varargs,
                 };
-                let (mid, has_custom_cb, target_cls_name, mname, msig, unpacked) = {
+                let (mid, has_custom_cb, target_cls_name, static_caller_cls, mname, msig, unpacked) = {
                     let b = host.bridge_mut(b_idx);
                     if b.pending_exception.is_some() {
                         return Err(BridgeError::InvalidArgument(
@@ -8289,10 +8404,20 @@ impl BionicJniBridge {
                     if entry.is_static != is_static {
                         return Err(BridgeError::InvalidMethodId(mid));
                     }
-                    if is_static && entry.class_handle != a1 {
-                        return Err(BridgeError::InvalidJClass(a1));
-                    }
+                    let static_caller_cls = if is_static {
+                        Some(
+                            b.jclasses
+                                .get(&a1)
+                                .ok_or(BridgeError::InvalidJClass(a1))?
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
                     if entry.callback.is_some() {
+                        if is_static && entry.class_handle != a1 {
+                            return Err(BridgeError::InvalidJClass(a1));
+                        }
                         return Ok(None);
                     }
                     let cls_h = if nonvirt { a2 } else { entry.class_handle };
@@ -8312,9 +8437,23 @@ impl BionicJniBridge {
                         form,
                         first_reg,
                     )?;
-                    (mid, false, cls_name, mname, msig, unpacked)
+                    (
+                        mid,
+                        false,
+                        cls_name,
+                        static_caller_cls,
+                        mname,
+                        msig,
+                        unpacked,
+                    )
                 };
                 let _ = (mid, has_custom_cb);
+                if let Some(ref ccls) = static_caller_cls
+                    && ccls != &target_cls_name
+                    && !host.is_assignable_from(ccls, &target_cls_name)
+                {
+                    return Err(BridgeError::InvalidJClass(a1));
+                }
                 if !is_static && a1 == 0 {
                     host.bridge_mut(b_idx).pending_exception = Some((
                         "java/lang/NullPointerException".to_owned(),
