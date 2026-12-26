@@ -15,6 +15,7 @@ pub mod manifest;
 pub mod native;
 pub mod reference;
 pub mod text_frame;
+pub mod ui_assets;
 pub mod ui_preview;
 pub mod ui_vm;
 

@@ -299,12 +299,36 @@ pub fn read_res_xml<'a>(apk: &'a [u8], path: &str) -> R<Cow<'a, [u8]>> {
     )?)
 }
 
+/// Read an exact `res/...` member (STORE or raw DEFLATE) with strict path
+/// validation and bounded plain (`1..=8 MiB`) and compressed (`<=16 MiB`) sizes.
+/// Returns a zero-copy borrow for STORE or a CRC-checked inflated buffer.
+pub fn read_res_entry<'a>(apk: &'a [u8], path: &str) -> R<Cow<'a, [u8]>> {
+    if !path.starts_with("res/")
+        || path.len() > MAX_RES_XML_PATH
+        || path.contains('\\')
+        || !path.is_ascii()
+        || path.bytes().any(|b| b < 32 || b == 127)
+        || path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(ApkError("invalid resource entry path"));
+    }
+    decode_member(find_root(
+        apk,
+        path.as_bytes(),
+        "resource entry not found",
+        ReadMode::ResEntry,
+    )?)
+}
+
 #[derive(Clone, Copy)]
 enum ReadMode {
     StoredOnly(&'static str),
     AllowDeflate,
     SmallAsset,
     ResXml,
+    ResEntry,
     JniPltLibrary,
     ResourceTable,
 }
@@ -482,6 +506,7 @@ fn scan_zip<'a>(
                 ReadMode::AllowDeflate
                 | ReadMode::SmallAsset
                 | ReadMode::ResXml
+                | ReadMode::ResEntry
                 | ReadMode::JniPltLibrary
                 | ReadMode::ResourceTable => {
                     "unsupported ZIP method (only STORE and DEFLATE supported)"
@@ -572,6 +597,18 @@ fn scan_zip<'a>(
                     {
                         return Err(ApkError(
                             "layout XML DEFLATE input must be nonempty and <=128 MiB",
+                        ));
+                    }
+                }
+                ReadMode::ResEntry => {
+                    const MAX_RES_ENTRY: usize = 8 * 1024 * 1024;
+                    if size == 0 || size as usize > MAX_RES_ENTRY {
+                        return Err(ApkError("resource entry must be nonempty and <=8 MiB"));
+                    }
+                    if method == 8 && (pack == 0 || pack as usize > crate::deflate::MAX_COMPRESSED)
+                    {
+                        return Err(ApkError(
+                            "resource entry DEFLATE input must be nonempty and <=128 MiB",
                         ));
                     }
                 }

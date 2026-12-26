@@ -834,6 +834,13 @@ struct HeapObj {
     orientation: Option<String>,
     layout_width: Option<String>,
     layout_height: Option<String>,
+    bg_color: Option<[u8; 4]>,
+    bg_drawable: Option<u32>,
+    text_color: Option<[u8; 4]>,
+    hint_color: Option<[u8; 4]>,
+    src_drawable: Option<u32>,
+    tint_color: Option<[u8; 4]>,
+    content_desc: Option<String>,
     listener: Option<usize>,
     text_watchers: Vec<usize>,
     editor_action_listener: Option<usize>,
@@ -856,6 +863,13 @@ impl HeapObj {
             orientation: None,
             layout_width: None,
             layout_height: None,
+            bg_color: None,
+            bg_drawable: None,
+            text_color: None,
+            hint_color: None,
+            src_drawable: None,
+            tint_color: None,
+            content_desc: None,
             listener: None,
             text_watchers: Vec::new(),
             editor_action_listener: None,
@@ -2033,6 +2047,13 @@ impl<'a> Vm<'a> {
             orientation: node.orientation.clone(),
             layout_width: node.layout_width.clone(),
             layout_height: node.layout_height.clone(),
+            bg_color: node.bg_color,
+            bg_drawable: node.bg_drawable,
+            text_color: node.text_color,
+            hint_color: node.hint_color,
+            src_drawable: node.src_drawable,
+            tint_color: node.tint_color,
+            content_desc: node.content_desc.clone(),
             listener: None,
             text_watchers: Vec::new(),
             editor_action_listener: None,
@@ -2111,6 +2132,13 @@ impl<'a> Vm<'a> {
             layout_width: obj.layout_width.clone(),
             layout_height: obj.layout_height.clone(),
             visibility: obj.visibility,
+            bg_color: obj.bg_color,
+            bg_drawable: obj.bg_drawable,
+            text_color: obj.text_color,
+            hint_color: obj.hint_color,
+            src_drawable: obj.src_drawable,
+            tint_color: obj.tint_color,
+            content_desc: obj.content_desc.clone(),
             children,
         })
     }
@@ -36678,9 +36706,23 @@ fn boot_vm_lifecycle_ext<'a>(
             app_ok = matches!(app_create_out, CallOutcome::Returned(_));
         }
     }
+    let act_obj = vm.alloc(&launcher_desc)?;
+    vm.activity_obj = Some(act_obj);
     if app_ok {
-        let obj = vm.alloc(&launcher_desc)?;
-        vm.activity_obj = Some(obj);
+        let base_ctx_id = if let Some(app_id) = vm.application_obj {
+            app_id
+        } else {
+            vm.alloc("Landroid/content/Context;")?
+        };
+        if let Some(obj) = vm.heap.get_mut(act_obj) {
+            obj.fields.insert(
+                (
+                    "Landroid/content/ContextWrapper;".to_owned(),
+                    "mBase".into(),
+                ),
+                Value::Obj(base_ctx_id),
+            );
+        }
         let init_out = match vm.ensure_clinit(&launcher_desc, &launcher_desc, "<entry>", 0, 0)? {
             CallOutcome::Returned(_) => {
                 let init_sig = MethodSig {
@@ -36694,13 +36736,43 @@ fn boot_vm_lifecycle_ext<'a>(
                     0,
                     0x70,
                     &init_sig,
-                    &[Value::Obj(obj)],
+                    &[Value::Obj(act_obj)],
                     0,
                 )?
             }
             other => other,
         };
-        let create_out = match init_out {
+        let attach_out = match init_out {
+            CallOutcome::Returned(_) => {
+                if vm
+                    .resolve_virtual(
+                        &launcher_desc,
+                        "attachBaseContext",
+                        "(Landroid/content/Context;)V",
+                    )?
+                    .is_some()
+                {
+                    let sig = MethodSig {
+                        class: launcher_desc.clone(),
+                        name: "attachBaseContext".into(),
+                        proto: "(Landroid/content/Context;)V".into(),
+                    };
+                    vm.invoke(
+                        &launcher_desc,
+                        "<entry>",
+                        0,
+                        0x6e,
+                        &sig,
+                        &[Value::Obj(act_obj), Value::Obj(base_ctx_id)],
+                        0,
+                    )?
+                } else {
+                    CallOutcome::Returned(None)
+                }
+            }
+            other => other,
+        };
+        let create_out = match attach_out {
             CallOutcome::Returned(_) => {
                 if vm
                     .resolve_virtual(&launcher_desc, "onCreate", "(Landroid/os/Bundle;)V")?
@@ -36717,7 +36789,7 @@ fn boot_vm_lifecycle_ext<'a>(
                         0,
                         0x6e,
                         &sig,
-                        &[Value::Obj(obj), Value::Null],
+                        &[Value::Obj(act_obj), Value::Null],
                         0,
                     )?
                 } else {
@@ -36726,51 +36798,67 @@ fn boot_vm_lifecycle_ext<'a>(
             }
             other => other,
         };
-        if matches!(create_out, CallOutcome::Returned(_)) {
-            if vm
-                .resolve_virtual(&launcher_desc, "onStart", "()V")?
-                .is_some()
-            {
-                let sig = MethodSig {
-                    class: launcher_desc.clone(),
-                    name: "onStart".into(),
-                    proto: "()V".into(),
-                };
-                let _ = vm.invoke(
+        match create_out {
+            CallOutcome::Returned(_) => {
+                for phase in ["onStart", "onResume"] {
+                    let finishing = vm
+                        .heap
+                        .get(act_obj)
+                        .and_then(|o| {
+                            o.fields
+                                .get(&("Landroid/app/Activity;".to_owned(), "finishing".into()))
+                        })
+                        .map_or(0, Value::as_i32)
+                        != 0;
+                    if vm.stop.is_some() || finishing {
+                        break;
+                    }
+                    if vm.resolve_virtual(&launcher_desc, phase, "()V")?.is_some() {
+                        let sig = MethodSig {
+                            class: launcher_desc.clone(),
+                            name: phase.into(),
+                            proto: "()V".into(),
+                        };
+                        if let CallOutcome::Thrown(exc) = vm.invoke(
+                            &launcher_desc,
+                            "<entry>",
+                            0,
+                            0x6e,
+                            &sig,
+                            &[Value::Obj(act_obj)],
+                            0,
+                        )? {
+                            let desc = vm
+                                .value_class_desc(&exc)
+                                .unwrap_or_else(|| "exception".into());
+                            vm.stop_at(
+                                &launcher_desc,
+                                &format!("{phase}()V"),
+                                0,
+                                format!("unhandled exception {desc}"),
+                            );
+                        }
+                    }
+                }
+                if vm.stop.is_none() {
+                    vm.pump_ui_runnables()?;
+                }
+            }
+            CallOutcome::Thrown(exc) => {
+                let desc = vm
+                    .value_class_desc(&exc)
+                    .unwrap_or_else(|| "exception".into());
+                vm.stop_at(
                     &launcher_desc,
-                    "<entry>",
+                    "onCreate(Landroid/os/Bundle;)V",
                     0,
-                    0x6e,
-                    &sig,
-                    &[Value::Obj(obj)],
-                    0,
-                )?;
+                    format!("unhandled exception {desc}"),
+                );
             }
-            if vm.stop.is_none()
-                && vm
-                    .resolve_virtual(&launcher_desc, "onResume", "()V")?
-                    .is_some()
-            {
-                let sig = MethodSig {
-                    class: launcher_desc.clone(),
-                    name: "onResume".into(),
-                    proto: "()V".into(),
-                };
-                let _ = vm.invoke(
-                    &launcher_desc,
-                    "<entry>",
-                    0,
-                    0x6e,
-                    &sig,
-                    &[Value::Obj(obj)],
-                    0,
-                )?;
-            }
-            if vm.stop.is_none() {
-                let _ = vm.pump_ui_runnables();
-            }
+            CallOutcome::Stopped => {}
         }
     }
+    vm.refresh_ui_tree();
     Ok((vm, launcher.to_owned(), launcher_unit, super_chain))
 }
 

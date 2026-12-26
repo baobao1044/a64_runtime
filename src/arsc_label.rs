@@ -527,6 +527,209 @@ impl<'a> ValidatedArsc<'a> {
             _ => Err(Unsupported("resource value is not TYPE_INT_BOOLEAN")),
         }
     }
+
+    /// Resolve a color resource ID (`TYPE_INT_COLOR_*`, types `0x1c..=0x1f`) to `[r, g, b, a]`,
+    /// following `TYPE_REFERENCE` hops up to `MAX_REF_DEPTH`. Prevalidated tables only.
+    pub fn resolve_color(&self, resource_id: u32) -> Option<[u8; 4]> {
+        let mut cur = resource_id;
+        let mut visited = Vec::with_capacity(MAX_REF_DEPTH + 1);
+        visited.push(cur);
+        for _ in 0..=MAX_REF_DEPTH {
+            let (ty, val) = self.read_raw_typed_value(cur)?;
+            match ty {
+                0x1c | 0x1d => return Some(decode_arsc_color(ty, val)),
+                0x1e | 0x1f => return Some(decode_arsc_color(ty, val)),
+                0x01 => {
+                    if val == 0 || visited.contains(&val) {
+                        return None;
+                    }
+                    visited.push(val);
+                    cur = val;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Resolve a `res/...` file path string for `drawable`, `mipmap`, `color`, or `layout`
+    /// resource IDs, following `TYPE_REFERENCE` hops up to `MAX_REF_DEPTH`.
+    pub fn resolve_resource_path(&self, resource_id: u32) -> Option<String> {
+        let mut cur = resource_id;
+        let mut visited = Vec::with_capacity(MAX_REF_DEPTH + 1);
+        visited.push(cur);
+        for _ in 0..=MAX_REF_DEPTH {
+            let (ty, val) = self.read_raw_typed_value(cur)?;
+            match ty {
+                0x03 => {
+                    let mut pos = 0;
+                    let top = Chunk::take(self.table, &mut pos).ok()?;
+                    let mut p = top.header;
+                    let global =
+                        Pool::parse_prevalidated(Chunk::take(top.bytes, &mut p).ok()?).ok()?;
+                    let s = global.get(usize::try_from(val).ok()?).ok()?;
+                    if s.is_empty()
+                        || s.len() > 256
+                        || !s.starts_with("res/")
+                        || s.contains('\\')
+                        || s.split('/')
+                            .any(|part| part.is_empty() || part == "." || part == "..")
+                    {
+                        return None;
+                    }
+                    return Some(s);
+                }
+                0x01 => {
+                    if val == 0 || visited.contains(&val) {
+                        return None;
+                    }
+                    visited.push(val);
+                    cur = val;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn read_raw_typed_value(&self, resource_id: u32) -> Option<(u8, u32)> {
+        let target_pkg = (resource_id >> 24) as u8;
+        let type_id = (resource_id >> 16) as u8;
+        let entry = (resource_id & 0xffff) as usize;
+        if target_pkg == 0 || type_id == 0 {
+            return None;
+        }
+        let mut pos = 0;
+        let top = Chunk::take(self.table, &mut pos).ok()?;
+        let pkg_count = u32_at(self.table, 8).ok()?;
+        let mut p = top.header;
+        let _global = Chunk::take(top.bytes, &mut p).ok()?;
+        let mut selected = None;
+        for _ in 0..pkg_count {
+            let pkg_chunk = Chunk::take(top.bytes, &mut p).ok()?;
+            let pid = u8::try_from(u32_at(pkg_chunk.bytes, 8).ok()?).ok()?;
+            if pid == target_pkg {
+                selected = Some(pkg_chunk);
+                break;
+            }
+        }
+        let package = selected?;
+        let b = package.bytes;
+        let mut pp = package.header;
+        let _types = Chunk::take(b, &mut pp).ok()?;
+        let _keys = Chunk::take(b, &mut pp).ok()?;
+        let mut default_ty = None;
+        let mut en_tys = Vec::new();
+        let mut other_tys = Vec::new();
+        while pp < b.len() {
+            let chunk = Chunk::take(b, &mut pp).ok()?;
+            if chunk.kind != TYPE || chunk.header < 24 || chunk.bytes[8] != type_id {
+                continue;
+            }
+            let tflags = chunk.bytes[9];
+            if !matches!(tflags, 0 | 1) || u16_at(chunk.bytes, 10).ok()? != 0 {
+                continue;
+            }
+            let config = word(chunk.bytes, 20).ok()?;
+            if !(28..=64).contains(&config) || chunk.header != 20 + config {
+                continue;
+            }
+            if chunk.bytes[24..chunk.header].iter().all(|&n| n == 0) {
+                default_ty = Some(chunk);
+            } else if chunk.bytes.get(28..30) == Some(b"en") {
+                en_tys.push(chunk);
+            } else {
+                other_tys.push(chunk);
+            }
+        }
+        for ty in default_ty
+            .into_iter()
+            .chain(en_tys.into_iter())
+            .chain(other_tys.into_iter())
+        {
+            let tb = ty.bytes;
+            let tflags = tb[9];
+            let count = word(tb, 12).ok()?;
+            let data_start = word(tb, 16).ok()?;
+            if data_start != ty.header + count * 4 || data_start > tb.len() {
+                continue;
+            }
+            let off = if tflags == 0 {
+                if entry >= count {
+                    continue;
+                }
+                let raw = u32_at(tb, ty.header + entry * 4).ok()?;
+                if raw == NO_ENTRY {
+                    continue;
+                }
+                usize::try_from(raw).ok()?
+            } else {
+                let mut found = None;
+                for i in 0..count {
+                    let rec = at(tb, ty.header + i * 4, 4).ok()?;
+                    let idx = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+                    let off4 = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+                    if idx == entry {
+                        found = Some(off4 * 4);
+                        break;
+                    }
+                }
+                match found {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            if !off.is_multiple_of(4) {
+                continue;
+            }
+            let data = &tb[data_start..];
+            let Ok(record) = at(data, off, 16) else {
+                continue;
+            };
+            let flags = u16_at(record, 2).ok()?;
+            if flags & !0x0002 != 0 {
+                continue;
+            }
+            if u16_at(record, 0).ok()? != 8 || u16_at(record, 8).ok()? != 8 || record[10] != 0 {
+                continue;
+            }
+            return Some((record[11], u32_at(record, 12).ok()?));
+        }
+        None
+    }
+}
+
+/// Convert an Android `Res_value` color integer (`0xAARRGGBB`) to `[r, g, b, a]`.
+pub fn decode_arsc_color(val_type: u8, data: u32) -> [u8; 4] {
+    match val_type {
+        0x1c => {
+            let a = ((data >> 24) & 0xff) as u8;
+            let r = ((data >> 16) & 0xff) as u8;
+            let g = ((data >> 8) & 0xff) as u8;
+            let b = (data & 0xff) as u8;
+            [r, g, b, a]
+        }
+        0x1d => {
+            let r = ((data >> 16) & 0xff) as u8;
+            let g = ((data >> 8) & 0xff) as u8;
+            let b = (data & 0xff) as u8;
+            [r, g, b, 255]
+        }
+        0x1e => {
+            let a = (((data >> 12) & 0xf) * 17) as u8;
+            let r = (((data >> 8) & 0xf) * 17) as u8;
+            let g = (((data >> 4) & 0xf) * 17) as u8;
+            let b = ((data & 0xf) * 17) as u8;
+            [r, g, b, a]
+        }
+        0x1f => {
+            let r = (((data >> 8) & 0xf) * 17) as u8;
+            let g = (((data >> 4) & 0xf) * 17) as u8;
+            let b = ((data & 0xf) * 17) as u8;
+            [r, g, b, 255]
+        }
+        _ => [0, 0, 0, 0],
+    }
 }
 
 fn validate_layout_path(s: String) -> R<String> {

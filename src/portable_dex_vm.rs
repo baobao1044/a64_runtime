@@ -7424,6 +7424,13 @@ mod tests {
             layout_width: Some("wrap_content".into()),
             layout_height: Some("wrap_content".into()),
             visibility: 0,
+            bg_color: None,
+            bg_drawable: None,
+            text_color: None,
+            hint_color: None,
+            src_drawable: None,
+            tint_color: None,
+            content_desc: None,
             children: Vec::new(),
         };
         let mut root = node("LinearLayout", None);

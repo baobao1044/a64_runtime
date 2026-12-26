@@ -5804,7 +5804,7 @@ fn wave16_final_16_symbols_and_utf8_strftime_getopt_setjmp() {
     let consumer = include_bytes!("../fixtures/arm_alloc/libconsumer.so");
     let mut bridge = BionicJniBridge::link(&[("libconsumer.so", consumer)]).unwrap();
     let imports = BionicJniBridge::bionic_imports();
-    assert_eq!(imports.len(), 904);
+    assert_eq!(imports.len(), 922);
 
     let data = 0x5000_0000u64;
     bridge

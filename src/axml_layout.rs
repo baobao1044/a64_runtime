@@ -18,17 +18,23 @@ const NO_INDEX: u32 = u32::MAX;
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 
 const ATTR_TEXT_SIZE: u32 = 0x0101_0095;
+const ATTR_TEXT_COLOR: u32 = 0x0101_0098;
+const ATTR_TEXT_COLOR_HINT: u32 = 0x0101_009a;
 const ATTR_GRAVITY: u32 = 0x0101_00af;
 const ATTR_ORIENTATION: u32 = 0x0101_00c4;
 const ATTR_ID: u32 = 0x0101_00d0;
+const ATTR_BACKGROUND: u32 = 0x0101_00d4;
 const ATTR_PADDING: u32 = 0x0101_00d5;
 const ATTR_VISIBILITY: u32 = 0x0101_00dc;
 const ATTR_LAYOUT: u32 = 0x0101_00f2;
 const ATTR_INFLATED_ID: u32 = 0x0101_00f3;
 const ATTR_LAYOUT_WIDTH: u32 = 0x0101_00f4;
 const ATTR_LAYOUT_HEIGHT: u32 = 0x0101_00f5;
+const ATTR_SRC: u32 = 0x0101_0119;
+const ATTR_TINT: u32 = 0x0101_0121;
 const ATTR_TEXT: u32 = 0x0101_014f;
 const ATTR_HINT: u32 = 0x0101_0150;
+const ATTR_CONTENT_DESCRIPTION: u32 = 0x0101_0273;
 const ATTR_TEXT_ALL_CAPS: u32 = 0x0101_038c;
 
 pub const VISIBILITY_VISIBLE: u8 = 0;
@@ -68,6 +74,13 @@ pub struct InflatedNode {
     pub layout_width: Option<String>,
     pub layout_height: Option<String>,
     pub visibility: u8,
+    pub bg_color: Option<[u8; 4]>,
+    pub bg_drawable: Option<u32>,
+    pub text_color: Option<[u8; 4]>,
+    pub hint_color: Option<[u8; 4]>,
+    pub src_drawable: Option<u32>,
+    pub tint_color: Option<[u8; 4]>,
+    pub content_desc: Option<String>,
     pub children: Vec<InflatedNode>,
 }
 
@@ -732,6 +745,13 @@ fn inflate_layout_inner<'r>(
                 let mut layout_width = None;
                 let mut layout_height = None;
                 let mut visibility = VISIBILITY_VISIBLE;
+                let mut bg_color = None;
+                let mut bg_drawable = None;
+                let mut text_color = None;
+                let mut hint_color = None;
+                let mut src_drawable = None;
+                let mut tint_color = None;
+                let mut content_desc = None;
                 let mut explicit_visibility = None;
                 let mut include_layout = None;
                 let mut stub_layout = None;
@@ -798,6 +818,21 @@ fn inflate_layout_inner<'r>(
                             return Err(AxmlError::Format(
                                 "unsupported portable layout attribute namespace",
                             ));
+                        }
+                        if attr_name == "srcCompat" && val_type == TYPE_REFERENCE && val_data != 0 {
+                            src_drawable = Some(val_data);
+                        } else if attr_name == "tint" {
+                            if matches!(val_type, 0x1c..=0x1f) {
+                                tint_color =
+                                    Some(arsc_label::decode_arsc_color(val_type, val_data));
+                            } else if val_type == TYPE_REFERENCE
+                                && val_data != 0
+                                && let Some(table) = resources
+                                && let Ok(v) =
+                                    validated.get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                            {
+                                tint_color = v.resolve_color(val_data);
+                            }
                         }
                         continue;
                     }
@@ -910,6 +945,61 @@ fn inflate_layout_inner<'r>(
                         layout_width = decode_layout_dim(sp, val_type, val_data)?;
                     } else if res_id == ATTR_LAYOUT_HEIGHT || attr_name == "layout_height" {
                         layout_height = decode_layout_dim(sp, val_type, val_data)?;
+                    } else if res_id == ATTR_BACKGROUND || attr_name == "background" {
+                        if matches!(val_type, 0x1c..=0x1f) {
+                            bg_color = Some(arsc_label::decode_arsc_color(val_type, val_data));
+                        } else if val_type == TYPE_REFERENCE && val_data != 0 {
+                            bg_drawable = Some(val_data);
+                            if let Some(table) = resources
+                                && let Ok(v) =
+                                    validated.get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                                && let Some(c) = v.resolve_color(val_data)
+                            {
+                                bg_color = Some(c);
+                            }
+                        }
+                    } else if res_id == ATTR_TEXT_COLOR || attr_name == "textColor" {
+                        if matches!(val_type, 0x1c..=0x1f) {
+                            text_color = Some(arsc_label::decode_arsc_color(val_type, val_data));
+                        } else if val_type == TYPE_REFERENCE
+                            && val_data != 0
+                            && let Some(table) = resources
+                            && let Ok(v) =
+                                validated.get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                        {
+                            text_color = v.resolve_color(val_data);
+                        }
+                    } else if res_id == ATTR_TEXT_COLOR_HINT || attr_name == "textColorHint" {
+                        if matches!(val_type, 0x1c..=0x1f) {
+                            hint_color = Some(arsc_label::decode_arsc_color(val_type, val_data));
+                        } else if val_type == TYPE_REFERENCE
+                            && val_data != 0
+                            && let Some(table) = resources
+                            && let Ok(v) =
+                                validated.get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                        {
+                            hint_color = v.resolve_color(val_data);
+                        }
+                    } else if res_id == ATTR_SRC || attr_name == "src" || attr_name == "srcCompat" {
+                        if val_type == TYPE_REFERENCE && val_data != 0 {
+                            src_drawable = Some(val_data);
+                        }
+                    } else if res_id == ATTR_TINT || attr_name == "tint" {
+                        if matches!(val_type, 0x1c..=0x1f) {
+                            tint_color = Some(arsc_label::decode_arsc_color(val_type, val_data));
+                        } else if val_type == TYPE_REFERENCE
+                            && val_data != 0
+                            && let Some(table) = resources
+                            && let Ok(v) =
+                                validated.get_or_init(|| arsc_label::ValidatedArsc::new(table))
+                        {
+                            tint_color = v.resolve_color(val_data);
+                        }
+                    } else if res_id == ATTR_CONTENT_DESCRIPTION
+                        || attr_name == "contentDescription"
+                    {
+                        content_desc =
+                            resolve_axml_text_attr(sp, resources, validated, val_type, val_data)?;
                     }
                 }
 
@@ -946,6 +1036,13 @@ fn inflate_layout_inner<'r>(
                         layout_width,
                         layout_height,
                         visibility,
+                        bg_color,
+                        bg_drawable,
+                        text_color,
+                        hint_color,
+                        src_drawable,
+                        tint_color,
+                        content_desc,
                         children: Vec::new(),
                     },
                 });

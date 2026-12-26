@@ -9133,6 +9133,597 @@ pub fn draw_text_rgba8(
     }
 }
 
+/// 5x7 mixed-case glyph bitmap (row 0 = top, bit 4 = left). Lowercase glyphs include
+/// readable x-height and descenders (`g`, `j`, `p`, `q`, `y`).
+fn glyph_mixed_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x0F, 0x01, 0x11, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        other => glyph_5x7(other),
+    }
+}
+
+/// Measure pixel width of `draw_mixed_text_rgba8` output.
+pub fn measure_mixed_text_px(text: &str, scale: u32) -> i32 {
+    let n = text.chars().count();
+    if n == 0 || scale == 0 {
+        return 0;
+    }
+    ((n * 6).saturating_sub(1) * scale as usize) as i32
+}
+
+/// Draw crisp mixed-case 5x7 ASCII bitmap text into a top-down RGBA8 buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mixed_text_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale: u32,
+    text: &str,
+    rgba: [u8; 4],
+) {
+    if scale == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let s = scale as i32;
+    let mut cx = x;
+    let mut cy = y;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cx = x;
+            cy = cy.saturating_add(9 * s);
+            continue;
+        }
+        let rows = glyph_mixed_5x7(ch);
+        for (ry, row_bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (row_bits & (1u8 << (4 - rx))) != 0 {
+                    fill_rect_rgba8(
+                        buf,
+                        width,
+                        height,
+                        cx.saturating_add((rx * scale) as i32),
+                        cy.saturating_add((ry as u32 * scale) as i32),
+                        scale,
+                        scale,
+                        rgba,
+                    );
+                }
+            }
+        }
+        cx = cx.saturating_add(6 * s);
+    }
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let cx = x + hw;
+    let cy = y + hh;
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// Draw an anti-aliased rounded rectangle fill in a top-down RGBA8 buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    rgba: [u8; 4],
+) {
+    if width == 0 || height == 0 || w == 0 || h == 0 || rgba[3] == 0 {
+        return;
+    }
+    let r = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
+    if r < 0.5 {
+        fill_rect_rgba8(buf, width, height, x, y, w, h, rgba);
+        return;
+    }
+    let x0 = i64::from(x).max(0);
+    let y0 = i64::from(y).max(0);
+    let x1 = (i64::from(x) + i64::from(w)).min(i64::from(width));
+    let y1 = (i64::from(y) + i64::from(h)).min(i64::from(height));
+    let fx = x as f32;
+    let fy = y as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pfx, pfy, fx, fy, fw, fh, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (f32::from(rgba[3]) * cov).round() as u8;
+                if a > 0 {
+                    blend_pixel_rgba8(buf, width, px, py, [rgba[0], rgba[1], rgba[2], a]);
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased rounded rectangle border in a top-down RGBA8 buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_rounded_rect_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    radius: f32,
+    thickness: f32,
+    rgba: [u8; 4],
+) {
+    if width == 0 || height == 0 || w == 0 || h == 0 || thickness <= 0.0 || rgba[3] == 0 {
+        return;
+    }
+    let r = radius.clamp(0.0, (w.min(h) as f32) * 0.5);
+    let x0 = i64::from(x).max(0);
+    let y0 = i64::from(y).max(0);
+    let x1 = (i64::from(x) + i64::from(w)).min(i64::from(width));
+    let y1 = (i64::from(y) + i64::from(h)).min(i64::from(height));
+    let fx = x as f32;
+    let fy = y as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pfx, pfy, fx, fy, fw, fh, r);
+            if d <= 0.5 && d >= -thickness - 0.5 {
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (d + thickness + 0.5).clamp(0.0, 1.0);
+                let cov = outer.min(inner);
+                if cov > 0.0 {
+                    let a = (f32::from(rgba[3]) * cov).round() as u8;
+                    if a > 0 {
+                        blend_pixel_rgba8(buf, width, px, py, [rgba[0], rgba[1], rgba[2], a]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Blit a top-down RGBA8 bitmap scaled to fit `(x, y, w, h)` with optional RGBA tint multiplication.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_bitmap_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    tint: Option<[u8; 4]>,
+) {
+    if width == 0
+        || height == 0
+        || w == 0
+        || h == 0
+        || src_w == 0
+        || src_h == 0
+        || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4
+    {
+        return;
+    }
+    let scale = (w as f32 / src_w as f32).min(h as f32 / src_h as f32);
+    let dw = (src_w as f32 * scale).round().max(1.0) as i32;
+    let dh = (src_h as f32 * scale).round().max(1.0) as i32;
+    let ox = x + (w as i32 - dw) / 2;
+    let oy = y + (h as i32 - dh) / 2;
+    let x0 = i64::from(ox).max(0);
+    let y0 = i64::from(oy).max(0);
+    let x1 = (i64::from(ox) + i64::from(dw)).min(i64::from(width));
+    let y1 = (i64::from(oy) + i64::from(dh)).min(i64::from(height));
+    for py in y0..y1 {
+        let sy = (((py - i64::from(oy)) as f32 + 0.5) * src_h as f32 / dh as f32)
+            .clamp(0.0, (src_h - 1) as f32) as usize;
+        for px in x0..x1 {
+            let sx = (((px - i64::from(ox)) as f32 + 0.5) * src_w as f32 / dw as f32)
+                .clamp(0.0, (src_w - 1) as f32) as usize;
+            let off = (sy * src_w as usize + sx) * 4;
+            let mut r = src_rgba[off];
+            let mut g = src_rgba[off + 1];
+            let mut b = src_rgba[off + 2];
+            let mut a = src_rgba[off + 3];
+            if let Some(t) = tint {
+                r = ((u16::from(r) * u16::from(t[0])) / 255) as u8;
+                g = ((u16::from(g) * u16::from(t[1])) / 255) as u8;
+                b = ((u16::from(b) * u16::from(t[2])) / 255) as u8;
+                a = ((u16::from(a) * u16::from(t[3])) / 255) as u8;
+            }
+            if a > 0 {
+                blend_pixel_rgba8(buf, width, px, py, [r, g, b, a]);
+            }
+        }
+    }
+}
+
+/// Standard Android & browser procedural icon glyphs for controls without static XML bitmaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RichIconKind {
+    Back,
+    Forward,
+    Home,
+    Recents,
+    Search,
+    Shield,
+    MenuDots,
+    TabsBadge,
+    Reload,
+    Close,
+    Lock,
+    Plus,
+}
+
+fn draw_line_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    rgba: [u8; 4],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    let minx = (x0.min(x1) - radius - 1.0).max(0.0) as i64;
+    let maxx = (x0.max(x1) + radius + 1.0).min(width as f32 - 1.0) as i64;
+    let miny = (y0.min(y1) - radius - 1.0).max(0.0) as i64;
+    let maxy = (y0.max(y1) + radius + 1.0).min(height as f32 - 1.0) as i64;
+    for py in miny..=maxy {
+        let fy = py as f32 + 0.5;
+        for px in minx..=maxx {
+            let fx = px as f32 + 0.5;
+            let t = if len2 > 1e-5 {
+                (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dist = ((fx - (x0 + t * dx)).powi(2) + (fy - (y0 + t * dy)).powi(2)).sqrt();
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (f32::from(rgba[3]) * cov).round() as u8;
+                if a > 0 {
+                    blend_pixel_rgba8(buf, width, px, py, [rgba[0], rgba[1], rgba[2], a]);
+                }
+            }
+        }
+    }
+}
+
+/// Draw a crisp procedural icon centered inside `(cx, cy)` with approximate box size `size`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_semantic_icon_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    kind: RichIconKind,
+    cx: i32,
+    cy: i32,
+    size: u32,
+    rgba: [u8; 4],
+) {
+    let s = (size as f32).max(8.0);
+    let r = (s * 0.08).max(0.8);
+    let fx = cx as f32;
+    let fy = cy as f32;
+    let h = s * 0.36;
+    match kind {
+        RichIconKind::Back => {
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx + h * 0.4,
+                fy - h,
+                fx - h * 0.6,
+                fy,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - h * 0.6,
+                fy,
+                fx + h * 0.4,
+                fy + h,
+                r,
+                rgba,
+            );
+        }
+        RichIconKind::Forward => {
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - h * 0.4,
+                fy - h,
+                fx + h * 0.6,
+                fy,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx + h * 0.6,
+                fy,
+                fx - h * 0.4,
+                fy + h,
+                r,
+                rgba,
+            );
+        }
+        RichIconKind::Home => {
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (h * 0.85) as i32,
+                cy - (h * 0.85) as i32,
+                (h * 1.7) as u32,
+                (h * 1.7) as u32,
+                h,
+                r * 1.4,
+                rgba,
+            );
+        }
+        RichIconKind::Recents => {
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (h * 0.85) as i32,
+                cy - (h * 0.85) as i32,
+                (h * 1.7) as u32,
+                (h * 1.7) as u32,
+                2.0,
+                r * 1.3,
+                rgba,
+            );
+        }
+        RichIconKind::Search => {
+            let cr = (h * 0.62) as i32;
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - cr - 1,
+                cy - cr - 1,
+                (cr * 2) as u32,
+                (cr * 2) as u32,
+                cr as f32,
+                r * 1.2,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx + h * 0.35,
+                fy + h * 0.35,
+                fx + h * 0.95,
+                fy + h * 0.95,
+                r,
+                rgba,
+            );
+        }
+        RichIconKind::Shield => {
+            let top = fy - h * 0.95;
+            let mid = fy + h * 0.1;
+            let bot = fy + h * 0.95;
+            let w = h * 0.78;
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - w,
+                top + 1.0,
+                fx + w,
+                top + 1.0,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - w,
+                top + 1.0,
+                fx - w * 0.85,
+                mid,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx + w,
+                top + 1.0,
+                fx + w * 0.85,
+                mid,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(buf, width, height, fx - w * 0.85, mid, fx, bot, r, rgba);
+            draw_line_rgba8(buf, width, height, fx + w * 0.85, mid, fx, bot, r, rgba);
+        }
+        RichIconKind::MenuDots => {
+            for dy in [-h * 0.75, 0.0, h * 0.75] {
+                fill_rounded_rect_rgba8(
+                    buf,
+                    width,
+                    height,
+                    (fx - r * 1.2) as i32,
+                    (fy + dy - r * 1.2) as i32,
+                    (r * 2.4).max(2.0) as u32,
+                    (r * 2.4).max(2.0) as u32,
+                    r * 1.2,
+                    rgba,
+                );
+            }
+        }
+        RichIconKind::TabsBadge => {
+            let bw = (h * 1.8) as u32;
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (bw / 2) as i32,
+                cy - (bw / 2) as i32,
+                bw,
+                bw,
+                2.5,
+                r * 1.2,
+                rgba,
+            );
+            draw_mixed_text_rgba8(buf, width, height, cx - 2, cy - 3, 1, "1", rgba);
+        }
+        RichIconKind::Reload => {
+            let bw = (h * 1.7) as u32;
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (bw / 2) as i32,
+                cy - (bw / 2) as i32,
+                bw,
+                bw,
+                bw as f32 * 0.5,
+                r * 1.2,
+                rgba,
+            );
+        }
+        RichIconKind::Close => {
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - h * 0.7,
+                fy - h * 0.7,
+                fx + h * 0.7,
+                fy + h * 0.7,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx + h * 0.7,
+                fy - h * 0.7,
+                fx - h * 0.7,
+                fy + h * 0.7,
+                r,
+                rgba,
+            );
+        }
+        RichIconKind::Lock => {
+            let bw = (h * 1.4) as u32;
+            let bh = (h * 1.1) as u32;
+            fill_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (bw / 2) as i32,
+                cy - 1,
+                bw,
+                bh,
+                2.0,
+                rgba,
+            );
+            let sw = (h * 0.85) as u32;
+            stroke_rounded_rect_rgba8(
+                buf,
+                width,
+                height,
+                cx - (sw / 2) as i32,
+                cy - (h * 0.85) as i32,
+                sw,
+                (h * 0.9) as u32,
+                sw as f32 * 0.5,
+                r,
+                rgba,
+            );
+        }
+        RichIconKind::Plus => {
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx - h * 0.75,
+                fy,
+                fx + h * 0.75,
+                fy,
+                r,
+                rgba,
+            );
+            draw_line_rgba8(
+                buf,
+                width,
+                height,
+                fx,
+                fy - h * 0.75,
+                fx,
+                fy + h * 0.75,
+                r,
+                rgba,
+            );
+        }
+    }
+}
+
 /// Declarative UI rectangle + border + 5x7 ASCII label for top-down RGBA8 rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiBox {

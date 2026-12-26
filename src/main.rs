@@ -267,11 +267,25 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let mut bmp_out: Option<std::path::PathBuf> = None;
     let mut fuel: Option<u64> = None;
     let mut headless = false;
+    let mut requested_size: Option<(u32, u32)> = None;
 
-    for arg in args {
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
         let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
         if s == "--headless" {
             headless = true;
+        } else if s == "--size" {
+            let dim = iter
+                .next()
+                .ok_or("missing value for --size (expected WxH)")?;
+            let ds = dim.to_str().ok_or("invalid UTF-8 --size")?;
+            let (ws, hs) = ds
+                .split_once('x')
+                .or_else(|| ds.split_once('X'))
+                .ok_or("--size must be formatted as WxH (e.g. 480x854)")?;
+            let pw = ws.parse::<u32>()?.clamp(64, MAX_SURFACE_DIM);
+            let ph = hs.parse::<u32>()?.clamp(64, MAX_SURFACE_DIM);
+            requested_size = Some((pw, ph));
         } else if apk_path.is_none() {
             apk_path = Some(std::path::PathBuf::from(arg));
         } else if let Ok(parsed) = s.parse::<u64>() {
@@ -285,8 +299,9 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
             return Err(format!("unexpected apk-run-ui argument: {s}").into());
         }
     }
-    let path =
-        apk_path.ok_or("usage: a64_runtime apk-run-ui <file.apk> [out.bmp] [fuel] [--headless]")?;
+    let path = apk_path.ok_or(
+        "usage: a64_runtime apk-run-ui <file.apk> [out.bmp] [fuel] [--size WxH] [--headless]",
+    )?;
     let fuel = fuel.unwrap_or(DEFAULT_FUEL);
     if fuel == 0 || fuel > MAX_FUEL {
         return Err(format!("fuel must be within 1..={MAX_FUEL}").into());
@@ -305,7 +320,8 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         return Err("probe APK exceeds 512 MiB".into());
     }
 
-    let (mut w, mut h) = (512u32.min(MAX_SURFACE_DIM), 384u32.min(MAX_SURFACE_DIM));
+    let (mut w, mut h) =
+        requested_size.unwrap_or((512u32.min(MAX_SURFACE_DIM), 384u32.min(MAX_SURFACE_DIM)));
     let mut ui = ApkUiController::boot(bytes, fuel, w, h)?;
     {
         let report = ui.report();
