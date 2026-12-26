@@ -6610,6 +6610,149 @@ fn wave21_javavm_invoke_interface_and_libroblox_jni_onload() {
     bridge.memory().read(out_va, &mut formatted).unwrap();
     assert_eq!(&formatted, b"tag=ok:77\0");
 
+    // Verify __vsnprintf_chk FORTIFY bounds check, __android_log_vprint(va_list),
+    // vfprintf(stderr, fmt, va_list), and AAPCS64 libm IEEE-754 frexp/ldexp/ilogb/remainder.
+    assert!(matches!(
+        bridge.call(
+            imports["__vsnprintf_chk"],
+            &[out_va, 16, 0, 8, fmt_va, va_struct],
+            100,
+        ),
+        Err(BridgeError::Aborted { .. })
+    ));
+    assert_eq!(
+        bridge
+            .call(
+                imports["__vsnprintf_chk"],
+                &[out_va, 8, 0, 8, fmt_va, va_struct],
+                100,
+            )
+            .unwrap()
+            .x0,
+        9
+    );
+    let mut trunc_chk = [0u8; 8];
+    bridge.memory().read(out_va, &mut trunc_chk).unwrap();
+    assert_eq!(&trunc_chk, b"tag=ok:\0");
+
+    let tag_va = scratch + 0x480;
+    bridge.memory_mut().write(tag_va, b"VLOG\0").unwrap();
+    assert_eq!(
+        bridge
+            .call(
+                imports["__android_log_vprint"],
+                &[4, tag_va, fmt_va, va_struct],
+                100,
+            )
+            .unwrap()
+            .x0,
+        9
+    );
+    assert!(
+        bridge
+            .logcat()
+            .iter()
+            .any(|(p, t, m)| *p == 4 && t == "VLOG" && m == "tag=ok:77"),
+        "expected __android_log_vprint va_list entry in logcat, got {:?}",
+        bridge.logcat()
+    );
+
+    bridge.clear_output();
+    assert_eq!(
+        bridge
+            .call(
+                imports["vfprintf"],
+                &[sf_addr + 304, fmt_va, va_struct],
+                100,
+            )
+            .unwrap()
+            .x0,
+        9
+    );
+    assert_eq!(bridge.stderr(), b"tag=ok:77");
+
+    bridge.set_libm_aapcs64(true);
+    let exp_out = scratch + 0x4a0;
+    let (_, frexp_max_d0) = bridge
+        .call_aapcs64(
+            imports["frexp"],
+            &[exp_out],
+            &[f64::MAX.to_bits()],
+            &[],
+            64,
+        )
+        .unwrap();
+    let frexp_max_m = f64::from_bits(frexp_max_d0);
+    let frexp_max_e = bridge.memory().read_u32(exp_out).unwrap() as i32;
+    assert_eq!(frexp_max_e, 1024);
+    assert!((0.5..1.0).contains(&frexp_max_m) && frexp_max_m > 0.999_999_999);
+
+    let (_, frexp_sub_d0) = bridge
+        .call_aapcs64(imports["frexp"], &[exp_out], &[1u64], &[], 64)
+        .unwrap();
+    assert_eq!(f64::from_bits(frexp_sub_d0), 0.5);
+    assert_eq!(bridge.memory().read_u32(exp_out).unwrap() as i32, -1073);
+
+    let (_, frexpf_max_s0) = bridge
+        .call_aapcs64(
+            imports["frexpf"],
+            &[exp_out],
+            &[u64::from(f32::MAX.to_bits())],
+            &[],
+            64,
+        )
+        .unwrap();
+    let frexpf_max_m = f32::from_bits(frexpf_max_s0 as u32);
+    assert_eq!(bridge.memory().read_u32(exp_out).unwrap() as i32, 128);
+    assert!((0.5..1.0).contains(&frexpf_max_m) && frexpf_max_m > 0.999_999);
+
+    let (_, ldexp_zero_d0) = bridge
+        .call_aapcs64(imports["ldexp"], &[2000], &[0.0f64.to_bits()], &[], 64)
+        .unwrap();
+    assert_eq!(f64::from_bits(ldexp_zero_d0), 0.0);
+    let (_, ldexp_half_d0) = bridge
+        .call_aapcs64(imports["ldexp"], &[1024], &[0.5f64.to_bits()], &[], 64)
+        .unwrap();
+    assert_eq!(f64::from_bits(ldexp_half_d0), 2.0f64.powi(1023));
+    let (_, ldexp_max_neg_d0) = bridge
+        .call_aapcs64(
+            imports["ldexp"],
+            &[(-2000i32) as u32 as u64],
+            &[f64::MAX.to_bits()],
+            &[],
+            64,
+        )
+        .unwrap();
+    let scaled_down = f64::from_bits(ldexp_max_neg_d0);
+    assert!(scaled_down.is_finite() && scaled_down > 0.0);
+
+    let (ilogb_max, _) = bridge
+        .call_aapcs64(imports["ilogb"], &[], &[f64::MAX.to_bits()], &[], 64)
+        .unwrap();
+    assert_eq!(ilogb_max.x0 as i32, 1023);
+    let (ilogbf_max, _) = bridge
+        .call_aapcs64(
+            imports["ilogbf"],
+            &[],
+            &[u64::from(f32::MAX.to_bits())],
+            &[],
+            64,
+        )
+        .unwrap();
+    assert_eq!(ilogbf_max.x0 as i32, 127);
+
+    let (_, rem_inf_d0) = bridge
+        .call_aapcs64(
+            imports["remainder"],
+            &[],
+            &[3.0f64.to_bits(), f64::INFINITY.to_bits()],
+            &[],
+            64,
+        )
+        .unwrap();
+    assert_eq!(f64::from_bits(rem_inf_d0), 3.0);
+    bridge.set_libm_aapcs64(false);
+
     // 2. Real libroblox.so JNI_OnLoad(JAVA_VM_ADDR, 0) inside DbtEngine (sandboxed, zero host exec).
     let roblox_apk_path =
         std::path::Path::new(r"c:\Users\Admin\Downloads\Roblox-Silicate-2.750.2046-arm64.apk");

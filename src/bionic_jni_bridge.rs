@@ -1089,10 +1089,12 @@ pub enum TrapId {
     JniNewDirectByteBuffer = 595,
     JniGetDirectBufferAddress = 596,
     JniGetDirectBufferCapacity = 597,
+    AndroidLogVprint = 598,
+    VfprintfStub = 599,
 }
 
 impl TrapId {
-    const ALL: [Self; 597] = [
+    const ALL: [Self; 599] = [
         Self::Malloc,
         Self::Free,
         Self::Calloc,
@@ -1690,6 +1692,8 @@ impl TrapId {
         Self::JniNewDirectByteBuffer,
         Self::JniGetDirectBufferAddress,
         Self::JniGetDirectBufferCapacity,
+        Self::AndroidLogVprint,
+        Self::VfprintfStub,
     ];
 
     fn from_imm(imm: u16) -> Option<Self> {
@@ -2291,6 +2295,8 @@ impl TrapId {
             595 => Some(Self::JniNewDirectByteBuffer),
             596 => Some(Self::JniGetDirectBufferAddress),
             597 => Some(Self::JniGetDirectBufferCapacity),
+            598 => Some(Self::AndroidLogVprint),
+            599 => Some(Self::VfprintfStub),
             _ => None,
         }
     }
@@ -3108,6 +3114,70 @@ fn is_writable_vfs_prefix(norm_path: &str) -> bool {
     norm_path.starts_with("/data/")
         || norm_path.starts_with("/tmp/")
         || norm_path.starts_with("/cache/")
+}
+
+fn frexp_ieee_f64(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let mut bits = x.to_bits();
+    let mut exp_bias = 1022i32;
+    if ((bits >> 52) & 0x7ff) == 0 {
+        bits = (x * f64::from_bits(0x4350_0000_0000_0000)).to_bits();
+        exp_bias += 54;
+    }
+    let e = (((bits >> 52) & 0x7ff) as i32) - exp_bias;
+    let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (0x3feu64 << 52);
+    (f64::from_bits(mant_bits), e)
+}
+
+fn frexp_ieee_f32(x: f32) -> (f32, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let mut bits = x.to_bits();
+    let mut exp_bias = 126i32;
+    if ((bits >> 23) & 0xff) == 0 {
+        bits = (x * f32::from_bits(0x4c00_0000)).to_bits();
+        exp_bias += 25;
+    }
+    let e = (((bits >> 23) & 0xff) as i32) - exp_bias;
+    let mant_bits = (bits & 0x807f_ffff) | (0x7eu32 << 23);
+    (f32::from_bits(mant_bits), e)
+}
+
+fn ldexp_ieee_f64(mut x: f64, exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let mut n = exp.clamp(-2100, 2100);
+    for _ in 0..3 {
+        if n == 0 {
+            break;
+        }
+        let step = n.clamp(-1022, 1023);
+        let scale = f64::from_bits(((step + 1023) as u64) << 52);
+        x *= scale;
+        n -= step;
+    }
+    x
+}
+
+fn ldexp_ieee_f32(mut x: f32, exp: i32) -> f32 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let mut n = exp.clamp(-300, 300);
+    for _ in 0..3 {
+        if n == 0 {
+            break;
+        }
+        let step = n.clamp(-126, 127);
+        let scale = f32::from_bits(((step + 127) as u32) << 23);
+        x *= scale;
+        n -= step;
+    }
+    x
 }
 
 fn read_aarch64_va_list_args(mem: &GuestMemory, va_list_ptr: u64) -> Option<[u64; 6]> {
@@ -4733,7 +4803,7 @@ impl BionicJniBridge {
             ("ungetwc".to_owned(), TrapId::ReturnNeg1.stub_addr()),
             ("printf".to_owned(), TrapId::PrintfStub.stub_addr()),
             ("fprintf".to_owned(), TrapId::FprintfStub.stub_addr()),
-            ("vfprintf".to_owned(), TrapId::FprintfStub.stub_addr()),
+            ("vfprintf".to_owned(), TrapId::VfprintfStub.stub_addr()),
             ("vsnprintf".to_owned(), TrapId::VsnprintfPlain.stub_addr()),
             ("sscanf".to_owned(), TrapId::ReturnZero.stub_addr()),
             ("vsscanf".to_owned(), TrapId::ReturnZero.stub_addr()),
@@ -4869,7 +4939,7 @@ impl BionicJniBridge {
             ),
             (
                 "__android_log_vprint".to_owned(),
-                TrapId::AndroidLogPrint.stub_addr(),
+                TrapId::AndroidLogVprint.stub_addr(),
             ),
             ("strlcpy".to_owned(), TrapId::Strlcpy.stub_addr()),
             ("__memchr_chk".to_owned(), TrapId::MemchrChk.stub_addr()),
@@ -6510,6 +6580,55 @@ impl BionicJniBridge {
         self.jstrings.get(&handle).map(String::as_str)
     }
 
+    pub fn alloc_prim_jarray_with_bytes(
+        &mut self,
+        len: usize,
+        elem_size: usize,
+        bytes: Vec<u8>,
+    ) -> Result<u64, BridgeError> {
+        let byte_len = len
+            .checked_mul(elem_size)
+            .filter(|&n| n == bytes.len() && n <= MAX_JARRAY_BYTES)
+            .ok_or(BridgeError::InvalidArgument("prim jarray byte size mismatch"))?;
+        let _ = byte_len;
+        if len > MAX_JARRAY_ELEMS || self.jarrays.len() >= MAX_JARRAYS {
+            return Err(BridgeError::InvalidArgument("JNI jarray table full"));
+        }
+        let h = self.next_jarray;
+        self.next_jarray = self.next_jarray.saturating_add(1);
+        self.jarrays
+            .insert(h, JArrayData::Prim { len, elem_size, bytes });
+        Ok(h)
+    }
+
+    pub fn read_prim_jarray_bytes(&self, handle: u64) -> Option<(usize, usize, &[u8])> {
+        match self.jarrays.get(&handle) {
+            Some(JArrayData::Prim {
+                len,
+                elem_size,
+                bytes,
+            }) => Some((*len, *elem_size, bytes.as_slice())),
+            _ => None,
+        }
+    }
+
+    pub fn alloc_object_jarray(&mut self, elems: Vec<u64>) -> Result<u64, BridgeError> {
+        if elems.len() > MAX_JARRAY_ELEMS || self.jarrays.len() >= MAX_JARRAYS {
+            return Err(BridgeError::InvalidArgument("JNI jarray table full"));
+        }
+        let h = self.next_jarray;
+        self.next_jarray = self.next_jarray.saturating_add(1);
+        self.jarrays.insert(h, JArrayData::Objects(elems));
+        Ok(h)
+    }
+
+    pub fn read_object_jarray(&self, handle: u64) -> Option<&[u64]> {
+        match self.jarrays.get(&handle) {
+            Some(JArrayData::Objects(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn global_ref_count(&self) -> usize {
         self.global_refs.values().copied().sum()
     }
@@ -6912,6 +7031,31 @@ impl BionicJniBridge {
         self.call_with_sp(entry_va, args, STACK_TOP, budget)
     }
 
+    /// Call a guest AArch64 function with full AAPCS64 GPR (`X0..X7`), FP/SIMD (`D0..D7`),
+    /// and 8-byte stack overflow slots, returning `(BridgeOutcome, d0_bits)`.
+    pub fn call_aapcs64(
+        &mut self,
+        entry_va: u64,
+        gpr_args: &[u64],
+        fp_args: &[u64],
+        stack_args: &[u64],
+        budget: u64,
+    ) -> Result<(BridgeOutcome, u64), BridgeError> {
+        if gpr_args.len() > 8 || fp_args.len() > 8 || stack_args.len() > 16 {
+            return Err(BridgeError::InvalidArgument(
+                "AAPCS64 call argument count exceeds bounded cap",
+            ));
+        }
+        let stack_frame = ((stack_args.len() * 8 + 15) & !15) as u64;
+        let sp_val = STACK_TOP - stack_frame;
+        for (i, &slot) in stack_args.iter().enumerate() {
+            self.arena
+                .memory_mut()
+                .write_u64(sp_val + (i as u64) * 8, slot)?;
+        }
+        self.call_with_sp_and_fp(entry_va, gpr_args, fp_args, sp_val, budget)
+    }
+
     fn call_with_sp(
         &mut self,
         entry_va: u64,
@@ -6919,7 +7063,19 @@ impl BionicJniBridge {
         stack_ptr: u64,
         budget: u64,
     ) -> Result<BridgeOutcome, BridgeError> {
-        if args.len() > 8 {
+        self.call_with_sp_and_fp(entry_va, args, &[], stack_ptr, budget)
+            .map(|(out, _)| out)
+    }
+
+    fn call_with_sp_and_fp(
+        &mut self,
+        entry_va: u64,
+        args: &[u64],
+        fp_args: &[u64],
+        stack_ptr: u64,
+        budget: u64,
+    ) -> Result<(BridgeOutcome, u64), BridgeError> {
+        if args.len() > 8 || fp_args.len() > 8 {
             return Err(BridgeError::InvalidArgument(
                 "AAPCS64 register arguments capped at 8",
             ));
@@ -6946,6 +7102,9 @@ impl BionicJniBridge {
         // D8..D15 and Q0..Q31 survive Bionic/JNI traps; `expose_fp` below still restricts
         // which modeled traps read/write FP argument registers.
         let mut vecs = VecRegs::default();
+        for (i, &fval) in fp_args.iter().enumerate() {
+            vecs.lo[i] = fval;
+        }
 
         loop {
             let slice_budget = remaining.min(crate::guest_machine::MAX_STEPS);
@@ -6991,13 +7150,16 @@ impl BionicJniBridge {
             match stop {
                 DbtStop::Returned(report) => {
                     total_instructions = total_instructions.saturating_add(report.instructions);
-                    return Ok(BridgeOutcome {
-                        x0: report.x0,
-                        instructions: total_instructions,
-                        trap_calls,
-                        live_alloc_bytes: self.arena.live_bytes(),
-                        live_alloc_count: self.arena.allocated_count(),
-                    });
+                    return Ok((
+                        BridgeOutcome {
+                            x0: report.x0,
+                            instructions: total_instructions,
+                            trap_calls,
+                            live_alloc_bytes: self.arena.live_bytes(),
+                            live_alloc_count: self.arena.allocated_count(),
+                        },
+                        vecs.lo[0],
+                    ));
                 }
                 DbtStop::Trap { imm, pc, report } => {
                     total_instructions = total_instructions.saturating_add(report.instructions);
@@ -7024,25 +7186,31 @@ impl BionicJniBridge {
                         &mut trap_calls,
                     )?;
                     if let Some(status) = self.exit_status {
-                        return Ok(BridgeOutcome {
-                            x0: (status as u32) as u64,
-                            instructions: total_instructions,
-                            trap_calls,
-                            live_alloc_bytes: self.arena.live_bytes(),
-                            live_alloc_count: self.arena.allocated_count(),
-                        });
+                        return Ok((
+                            BridgeOutcome {
+                                x0: (status as u32) as u64,
+                                instructions: total_instructions,
+                                trap_calls,
+                                live_alloc_bytes: self.arena.live_bytes(),
+                                live_alloc_count: self.arena.allocated_count(),
+                            },
+                            vecs.lo[0],
+                        ));
                     }
                     cpu.write(x(0), Width::X64, ret);
                     let lr = cpu.read(x(30), Width::X64);
                     cpu.set_pc(lr)?;
                     if lr == RETURN_SENTINEL {
-                        return Ok(BridgeOutcome {
-                            x0: ret,
-                            instructions: total_instructions,
-                            trap_calls,
-                            live_alloc_bytes: self.arena.live_bytes(),
-                            live_alloc_count: self.arena.allocated_count(),
-                        });
+                        return Ok((
+                            BridgeOutcome {
+                                x0: ret,
+                                instructions: total_instructions,
+                                trap_calls,
+                                live_alloc_bytes: self.arena.live_bytes(),
+                                live_alloc_count: self.arena.allocated_count(),
+                            },
+                            vecs.lo[0],
+                        ));
                     }
                 }
             }
@@ -7089,7 +7257,7 @@ impl BionicJniBridge {
             TrapId::LibmExp2 => set_d0(regs, d0.exp2()),
             TrapId::LibmExpm1 => set_d0(regs, d0.exp_m1()),
             TrapId::LibmFmod => set_d0(regs, d0 % d1),
-            TrapId::LibmLdexp | TrapId::LibmScalbn => set_d0(regs, d0 * 2.0f64.powi(a0 as i32)),
+            TrapId::LibmLdexp | TrapId::LibmScalbn => set_d0(regs, ldexp_ieee_f64(d0, a0 as i32)),
             TrapId::LibmLog10 => set_d0(regs, d0.log10()),
             TrapId::LibmLog2 => set_d0(regs, d0.log2()),
             TrapId::LibmRound | TrapId::LibmRoundl => set_d0(regs, d0.round()),
@@ -7106,6 +7274,8 @@ impl BionicJniBridge {
             TrapId::LibmRemainder => {
                 let r = if d0.is_nan() || d1.is_nan() || d0.is_infinite() || d1 == 0.0 {
                     f64::NAN
+                } else if d1.is_infinite() {
+                    d0
                 } else {
                     d0 - (d0 / d1).round_ties_even() * d1
                 };
@@ -7125,12 +7295,7 @@ impl BionicJniBridge {
             }
             TrapId::LibmNan => set_d0(regs, f64::NAN),
             TrapId::LibmFrexp => {
-                let (m, exp) = if d0 == 0.0 || !d0.is_finite() {
-                    (d0, 0i32)
-                } else {
-                    let e = d0.abs().log2().floor() as i32 + 1;
-                    (d0 / 2.0f64.powi(e), e)
-                };
+                let (m, exp) = frexp_ieee_f64(d0);
                 if a0 != 0 {
                     self.arena.memory_mut().write_u32(a0, exp as u32)?;
                 }
@@ -7158,7 +7323,7 @@ impl BionicJniBridge {
                 } else if !d0.is_finite() {
                     u64::from(i32::MAX as u32)
                 } else {
-                    i64::from(d0.abs().log2().floor() as i32) as u64
+                    i64::from(frexp_ieee_f64(d0).1 - 1) as u64
                 };
                 return Ok(Some(res));
             }
@@ -7175,14 +7340,20 @@ impl BionicJniBridge {
             TrapId::LibmExpm1f => set_s0(regs, s0.exp_m1()),
             TrapId::LibmFmodf => set_s0(regs, s0 % s1),
             TrapId::LibmHypotf => set_s0(regs, s0.hypot(s1)),
-            TrapId::LibmLdexpf => set_s0(regs, s0 * 2.0f32.powi(a0 as i32)),
+            TrapId::LibmLdexpf => set_s0(regs, ldexp_ieee_f32(s0, a0 as i32)),
             TrapId::LibmLogf => set_s0(regs, s0.ln()),
             TrapId::LibmLog10f => set_s0(regs, s0.log10()),
             TrapId::LibmLog2f => set_s0(regs, s0.log2()),
             TrapId::LibmLog1pf => set_s0(regs, s0.ln_1p()),
             TrapId::LibmPowf => set_s0(regs, s0.powf(s1)),
             TrapId::LibmRemainderf => {
-                let r = s0 - (s0 / s1).round_ties_even() * s1;
+                let r = if s0.is_nan() || s1.is_nan() || s0.is_infinite() || s1 == 0.0 {
+                    f32::NAN
+                } else if s1.is_infinite() {
+                    s0
+                } else {
+                    s0 - (s0 / s1).round_ties_even() * s1
+                };
                 set_s0(regs, r);
             }
             TrapId::LibmSinf => set_s0(regs, s0.sin()),
@@ -7208,20 +7379,21 @@ impl BionicJniBridge {
                 set_s0(regs, r);
             }
             TrapId::LibmRemquof => {
-                let q = (s0 / s1).round_ties_even();
-                let r = s0 - q * s1;
+                let (r, q_i32) = if s0.is_nan() || s1.is_nan() || s0.is_infinite() || s1 == 0.0 {
+                    (f32::NAN, 0i32)
+                } else if s1.is_infinite() {
+                    (s0, 0i32)
+                } else {
+                    let q = (s0 / s1).round_ties_even();
+                    (s0 - q * s1, q as i32)
+                };
                 if a0 != 0 {
-                    self.arena.memory_mut().write_u32(a0, (q as i32) as u32)?;
+                    self.arena.memory_mut().write_u32(a0, q_i32 as u32)?;
                 }
                 set_s0(regs, r);
             }
             TrapId::LibmFrexpf => {
-                let (m, exp) = if s0 == 0.0 || !s0.is_finite() {
-                    (s0, 0i32)
-                } else {
-                    let e = s0.abs().log2().floor() as i32 + 1;
-                    (s0 / 2.0f32.powi(e), e)
-                };
+                let (m, exp) = frexp_ieee_f32(s0);
                 if a0 != 0 {
                     self.arena.memory_mut().write_u32(a0, exp as u32)?;
                 }
@@ -7250,7 +7422,7 @@ impl BionicJniBridge {
                 } else if !s0.is_finite() {
                     u64::from(i32::MAX as u32)
                 } else {
-                    i64::from(s0.abs().log2().floor() as i32) as u64
+                    i64::from(frexp_ieee_f32(s0).1 - 1) as u64
                 };
                 return Ok(Some(res));
             }
@@ -9384,6 +9556,27 @@ impl BionicJniBridge {
                     cpu.read(x(7), Width::X64),
                 ];
                 let msg = format_android_log(self.arena.memory(), &fmt, &varargs);
+                let len = msg.len() as u64;
+                if self.logcat_entries.len() < MAX_LOG_ENTRIES {
+                    self.logcat_entries.push((prio, tag, msg));
+                }
+                Ok(len)
+            }
+            TrapId::AndroidLogVprint => {
+                let prio = a0 as i32;
+                let tag = if a1 == 0 {
+                    String::new()
+                } else {
+                    read_guest_cstr(self.arena.memory(), a1)?
+                };
+                let fmt = read_guest_cstr(self.arena.memory(), a2)?;
+                let va_ptr = cpu.read(x(3), Width::X64);
+                let msg = if let Some(args) = read_aarch64_va_list_args(self.arena.memory(), va_ptr)
+                {
+                    format_android_log(self.arena.memory(), &fmt, &args)
+                } else {
+                    fmt
+                };
                 let len = msg.len() as u64;
                 if self.logcat_entries.len() < MAX_LOG_ENTRIES {
                     self.logcat_entries.push((prio, tag, msg));
@@ -13833,6 +14026,12 @@ impl BionicJniBridge {
             }
             TrapId::VsnprintfChk => {
                 let size = a1 as usize;
+                let slen = cpu.read(x(3), Width::X64);
+                if a1 > slen {
+                    return Err(BridgeError::Aborted {
+                        msg: format!("__vsnprintf_chk overflow: size={a1} > slen={slen}"),
+                    });
+                }
                 let fmt_ptr = cpu.read(x(4), Width::X64);
                 let va_ptr = cpu.read(x(5), Width::X64);
                 let fmt = read_guest_cstr(self.arena.memory(), fmt_ptr).unwrap_or_default();
@@ -14235,6 +14434,28 @@ impl BionicJniBridge {
                 let fmt = read_guest_cstr(self.arena.memory(), a1).unwrap_or_default();
                 let varargs = [a2, cpu.read(x(3), Width::X64), cpu.read(x(4), Width::X64)];
                 let msg = format_android_log(self.arena.memory(), &fmt, &varargs);
+                let len = msg.len() as u64;
+                let fd = self.stdio_streams.get(&stream_h).map(|s| s.fd).unwrap_or(2);
+                if fd == 1 {
+                    if self.stdout_buf.len() + msg.len() <= MAX_CAPTURE_BYTES {
+                        self.stdout_buf.extend_from_slice(msg.as_bytes());
+                    }
+                } else if fd == 2 && self.stderr_buf.len() + msg.len() <= MAX_CAPTURE_BYTES {
+                    self.stderr_buf.extend_from_slice(msg.as_bytes());
+                }
+                Ok(len)
+            }
+            TrapId::VfprintfStub => {
+                let stream_h = a0;
+                if a1 == 0 {
+                    return Ok(0);
+                }
+                let fmt = read_guest_cstr(self.arena.memory(), a1).unwrap_or_default();
+                let msg = if let Some(args) = read_aarch64_va_list_args(self.arena.memory(), a2) {
+                    format_android_log(self.arena.memory(), &fmt, &args)
+                } else {
+                    fmt
+                };
                 let len = msg.len() as u64;
                 let fd = self.stdio_streams.get(&stream_h).map(|s| s.fd).unwrap_or(2);
                 if fd == 1 {

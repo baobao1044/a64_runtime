@@ -31,7 +31,7 @@ APK / Split Set
   │
   ├─► src/bionic_jni_bridge.rs
   │     904 resolved Bionic/NDK/EGL/GLES/MediaNDK/AImage/libc/libm/pthread imports,
-  │     597 TrapId stubs inside an 8 KiB TRAP_PAGE (1,024-slot capacity),
+  │     599 TrapId stubs inside an 8 KiB TRAP_PAGE (1,024-slot capacity),
   │     guest JavaVM* (JNIInvokeInterface) + JNIEnv* (JNINativeInterface slots 4..=232),
   │     Bionic LP64 __sF stdio stride, AArch64 __va_list vsnprintf, opt-in AAPCS64 libm,
   │     sandboxed in-memory VFS, cooperative single-thread pthread model, lazy GuestGlesContext
@@ -54,7 +54,7 @@ APK / Split Set
 
 - **JIT arena (`RxArena`):** Allocates 64 KiB slabs writable during emission, then transitions to execute-only/RX via `VirtualProtect` + `FlushInstructionCache`. Errors in `DbtEngine::patch_links` / `compile_block` fail closed by clearing the cache.
 - **Guest address space (`GuestMemory`):** `MAX_MAPPED_BYTES = 512 MiB`, preserving ELF `PT_LOAD` W^X permissions and sealing `PT_GNU_RELRO` to `Perms::READ`.
-- **Trap page & JNI tables (`BionicJniBridge`):** `TRAP_PAGE_LEN = 8192` bytes (`1,024` stubs at `8` bytes/slot; `597` used in Wave 21). `JNI_TABLE_ADDR` (`0x2000_1000`) and `JAVA_VM_TABLE_ADDR` (`0x2000_5000`) are mapped `Perms::READ`, while `JNI_ENV_ADDR` (`0x2000_0000`) and `JAVA_VM_ADDR` (`0x2000_4000`) hold writable `JNIEnv*` / `JavaVM*` table pointers. NDK/POSIX globals live at `NDK_CONST_ADDR = 0x2000_3000`.
+- **Trap page & JNI tables (`BionicJniBridge`):** `TRAP_PAGE_LEN = 8192` bytes (`1,024` stubs at `8` bytes/slot; `599` used in Wave 21). `JNI_TABLE_ADDR` (`0x2000_1000`) and `JAVA_VM_TABLE_ADDR` (`0x2000_5000`) are mapped `Perms::READ`, while `JNI_ENV_ADDR` (`0x2000_0000`) and `JAVA_VM_ADDR` (`0x2000_4000`) hold writable `JNIEnv*` / `JavaVM*` table pointers. NDK/POSIX globals live at `NDK_CONST_ADDR = 0x2000_3000`.
 - **Host graphics safety:** Krita's bundled ANGLE 2.1.0 (`EGL 1.5` / `GLES 3.0` on D3D11) crashes on concurrent multi-thread `EGLContext` teardown. `AngleBackend` enforces a single active instance per process with a display refcount, and tests serialize under `ANGLE_TEST_LOCK`.
 
 ## Strict Backward-Compatible Profiles

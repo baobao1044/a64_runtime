@@ -34051,7 +34051,7 @@ pub struct ApkUiController {
     height: u32,
     scene: ProbeUiScene,
     selected_box: Option<usize>,
-    focused_edit: Option<(Option<usize>, Option<u32>)>,
+    focused_edit: Option<(Option<usize>, Option<u32>, usize, String)>,
     edit_buffer: String,
     status_note: Option<String>,
     base_canvas: Vec<u8>,
@@ -34101,12 +34101,61 @@ impl ApkUiController {
                 .get(i)
                 .map(|t| (t.view_obj, t.res_id, self.scene.boxes[i].label.clone()))
         });
+        let prev_edit_rank = self.focused_edit.as_ref().and_then(|(vo, rid, idx, _)| {
+            if vo.is_some() || rid.is_some() {
+                None
+            } else {
+                Some(
+                    self.scene
+                        .targets
+                        .iter()
+                        .take(*idx)
+                        .filter(|t| t.editable)
+                        .count(),
+                )
+            }
+        });
         self.width = width;
         self.height = height;
         self.scene = build_probe_ui_scene(self.session.report(), width, height);
-        self.selected_box = prev_identity.and_then(|(vo, rid, lbl)| {
-            self.find_matching_box(vo, rid)
-                .or_else(|| {
+        if let Some((vo, rid, _, hint_lbl)) = self.focused_edit.clone() {
+            if let Some(matched) = self.find_matching_box(vo, rid) {
+                if let Some(fe) = self.focused_edit.as_mut() {
+                    fe.2 = matched;
+                }
+            } else if let Some(rank) = prev_edit_rank
+                && let Some((new_idx, _)) = self
+                    .scene
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.editable)
+                    .nth(rank)
+            {
+                if let Some(fe) = self.focused_edit.as_mut() {
+                    fe.2 = new_idx;
+                }
+                if self.scene.targets[new_idx].raw_text != self.edit_buffer {
+                    self.scene.targets[new_idx].raw_text = self.edit_buffer.clone();
+                    let max_cols = ((self.scene.boxes[new_idx].w - 8).max(6) / 6) as usize;
+                    if self.edit_buffer.is_empty() {
+                        self.scene.boxes[new_idx].label = truncate_ui_ascii(&hint_lbl, max_cols);
+                        self.scene.boxes[new_idx].text_rgba = if hint_lbl.is_empty() {
+                            [240, 246, 255, 255]
+                        } else {
+                            [170, 206, 240, 255]
+                        };
+                    } else {
+                        self.scene.boxes[new_idx].label =
+                            truncate_ui_ascii(&self.edit_buffer, max_cols);
+                        self.scene.boxes[new_idx].text_rgba = [240, 246, 255, 255];
+                    }
+                }
+            }
+        }
+        self.selected_box = prev_identity
+            .and_then(|(vo, rid, lbl)| {
+                self.find_matching_box(vo, rid).or_else(|| {
                     self.scene
                         .boxes
                         .iter()
@@ -34116,7 +34165,8 @@ impl ApkUiController {
                         .find(|(_, b)| !lbl.is_empty() && b.label == lbl)
                         .map(|(i, _)| i)
                 })
-        });
+            })
+            .or_else(|| self.find_focused_box());
         self.base_canvas
             .resize((width * height * 4) as usize, 0);
         self.redraw_base_canvas();
@@ -34137,6 +34187,19 @@ impl ApkUiController {
             .map(|(i, _)| i)
     }
 
+    fn find_focused_box(&self) -> Option<usize> {
+        let (f_vo, f_rid, f_idx, _) = self.focused_edit.as_ref()?;
+        self.find_matching_box(*f_vo, *f_rid)
+            .or_else(|| {
+                self.scene
+                    .targets
+                    .get(*f_idx)
+                    .filter(|t| t.editable)
+                    .map(|_| *f_idx)
+            })
+            .filter(|&i| i > 0 && i + 1 < self.scene.boxes.len())
+    }
+
     fn redraw_base_canvas(&mut self) {
         use crate::guest_gles_bridge::{
             fill_rect_rgba8, render_ui_boxes_rgba8, stroke_rect_rgba8,
@@ -34148,10 +34211,7 @@ impl ApkUiController {
         {
             active[idx].border_rgba = [255, 214, 74, 255];
         }
-        let focused_idx = self
-            .focused_edit
-            .and_then(|(f_vo, f_rid)| self.find_matching_box(f_vo, f_rid))
-            .filter(|&i| i > 0 && i + 1 < active.len());
+        let focused_idx = self.find_focused_box();
         if let Some(idx) = focused_idx {
             active[idx].bg_rgba = [36, 68, 112, 255];
             active[idx].border_rgba = [96, 238, 255, 255];
@@ -34189,7 +34249,7 @@ impl ApkUiController {
                 let tx = if !b.label.is_empty() && text_w < b.w - 4 {
                     b.x.saturating_add((b.w - text_w) / 2)
                 } else {
-                    b.x.saturating_add(4)
+                    b.x.saturating_add(3)
                 };
                 let caret_x = if has_typed_text && !b.label.is_empty() {
                     (tx + text_w + 2).clamp(b.x + 4, b.x + b.w - 5)
@@ -34291,7 +34351,17 @@ impl ApkUiController {
                 let target = self.scene.targets[hit_idx].clone();
                 let picked_label = self.scene.boxes[hit_idx].label.clone();
                 if target.editable {
-                    self.focused_edit = Some((target.view_obj, target.res_id));
+                    let hint_fallback = if target.raw_text.is_empty() {
+                        picked_label.clone()
+                    } else if let Some((_, _, prev_idx, ref prev_hint)) = self.focused_edit
+                        && prev_idx == hit_idx
+                    {
+                        prev_hint.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.focused_edit =
+                        Some((target.view_obj, target.res_id, hit_idx, hint_fallback));
                     self.edit_buffer = target.raw_text.clone();
                 } else {
                     self.focused_edit = None;
@@ -34304,10 +34374,13 @@ impl ApkUiController {
                 if dispatched {
                     self.scene =
                         build_probe_ui_scene(self.session.report(), self.width, self.height);
-                    self.selected_box = self.find_matching_box(target.view_obj, target.res_id);
-                    if let Some((f_vo, f_rid)) = self.focused_edit
-                        && let Some(f_idx) = self.find_matching_box(f_vo, f_rid)
-                    {
+                    self.selected_box = self
+                        .find_matching_box(target.view_obj, target.res_id)
+                        .or_else(|| self.find_focused_box());
+                    if let Some(f_idx) = self.find_focused_box() {
+                        if let Some(fe) = self.focused_edit.as_mut() {
+                            fe.2 = f_idx;
+                        }
                         self.edit_buffer = self.scene.targets[f_idx].raw_text.clone();
                     }
                     self.status_note = Some(format!("CLICK DISPATCHED: {picked_label}"));
@@ -34340,12 +34413,17 @@ impl ApkUiController {
                         .enumerate()
                         .find(|(_, t)| t.editable)
                     {
-                        self.focused_edit = Some((t.view_obj, t.res_id));
+                        let hint_fallback = if t.raw_text.is_empty() {
+                            self.scene.boxes[idx].label.clone()
+                        } else {
+                            String::new()
+                        };
+                        self.focused_edit = Some((t.view_obj, t.res_id, idx, hint_fallback));
                         self.edit_buffer = t.raw_text.clone();
                         self.selected_box = Some(idx);
                     }
                 }
-                let Some((vo, rid)) = self.focused_edit else {
+                let Some((vo, rid, _, hint_fallback)) = self.focused_edit.clone() else {
                     return Ok(UiStepOutcome {
                         scene_changed: false,
                         vm_dispatched: false,
@@ -34377,10 +34455,33 @@ impl ApkUiController {
                     submit,
                     Self::INTERACTIVE_STEP_FUEL,
                 )?;
-                self.scene = build_probe_ui_scene(self.session.report(), self.width, self.height);
-                self.selected_box = self.find_matching_box(vo, rid);
-                if let Some(f_idx) = self.selected_box {
-                    self.edit_buffer = self.scene.targets[f_idx].raw_text.clone();
+                if dispatched {
+                    self.scene =
+                        build_probe_ui_scene(self.session.report(), self.width, self.height);
+                    let f_idx = self.find_focused_box();
+                    self.selected_box = f_idx;
+                    if let Some(idx) = f_idx {
+                        if let Some(fe) = self.focused_edit.as_mut() {
+                            fe.2 = idx;
+                        }
+                        self.edit_buffer = self.scene.targets[idx].raw_text.clone();
+                    }
+                } else if let Some(idx) = self.find_focused_box() {
+                    self.selected_box = Some(idx);
+                    self.scene.targets[idx].raw_text = self.edit_buffer.clone();
+                    let max_cols = ((self.scene.boxes[idx].w - 8).max(6) / 6) as usize;
+                    if self.edit_buffer.is_empty() {
+                        self.scene.boxes[idx].label = truncate_ui_ascii(&hint_fallback, max_cols);
+                        self.scene.boxes[idx].text_rgba = if hint_fallback.is_empty() {
+                            [240, 246, 255, 255]
+                        } else {
+                            [170, 206, 240, 255]
+                        };
+                    } else {
+                        self.scene.boxes[idx].label =
+                            truncate_ui_ascii(&self.edit_buffer, max_cols);
+                        self.scene.boxes[idx].text_rgba = [240, 246, 255, 255];
+                    }
                 }
                 self.status_note = Some(if submit {
                     format!("SUBMITTED: {}", self.edit_buffer)
@@ -34751,34 +34852,161 @@ impl<'a> Vm<'a> {
         let Some((param_descs, ret_desc)) = parse_jni_param_descriptors(proto) else {
             return Ok(None);
         };
-        // AAPCS64 integer bridge supports up to 6 guest parameters (X2..X7) without FP registers.
-        if param_descs.len() > 6
-            || param_descs.iter().any(|p| matches!(*p, "F" | "D"))
-            || matches!(ret_desc, "F" | "D")
-        {
+        if param_descs.len() > 16 {
             return Ok(None);
         }
 
-        // Pre-extract string values before taking a mutable borrow on `self.jni_bridges[b_idx]`.
-        let mut prepared_strs: Vec<Option<String>> = Vec::with_capacity(param_descs.len());
+        // Pre-extract string and array values before taking a mutable borrow on `self.jni_bridges[b_idx]`.
+        enum PreparedJniArg {
+            None,
+            Str(String),
+            PrimArr {
+                aid: usize,
+                desc: String,
+                len: usize,
+                elem_size: usize,
+                bytes: Vec<u8>,
+            },
+            ObjArr {
+                aid: usize,
+                elems: Vec<Option<Result<String, usize>>>,
+            },
+        }
+        let mut prepared: Vec<PreparedJniArg> = Vec::with_capacity(param_descs.len());
         let mut reg_cursor = usize::from(!is_static);
         for &pdesc in &param_descs {
-            let slot_str = if pdesc == "Ljava/lang/String;" || pdesc == "Ljava/lang/CharSequence;" {
-                match args.get(reg_cursor) {
-                    Some(v) if !v.is_null_ref() => Some(self.value_to_java_string(v)),
-                    _ => None,
+            let item = match args.get(reg_cursor) {
+                None => PreparedJniArg::None,
+                Some(v) if v.is_null_ref() => PreparedJniArg::None,
+                Some(Value::Arr(aid)) if pdesc.starts_with('[') => {
+                    if let Some(harr) = self.arrays.get(*aid) {
+                        let elem = harr.desc.strip_prefix('[').unwrap_or("I");
+                        match elem {
+                            "Z" => PreparedJniArg::PrimArr {
+                                aid: *aid,
+                                desc: harr.desc.clone(),
+                                len: harr.items.len(),
+                                elem_size: 1,
+                                bytes: harr
+                                    .items
+                                    .iter()
+                                    .map(|v| u8::from(v.as_i32() != 0))
+                                    .collect(),
+                            },
+                            "B" => PreparedJniArg::PrimArr {
+                                aid: *aid,
+                                desc: harr.desc.clone(),
+                                len: harr.items.len(),
+                                elem_size: 1,
+                                bytes: harr
+                                    .items
+                                    .iter()
+                                    .map(|v| v.as_i32() as i8 as u8)
+                                    .collect(),
+                            },
+                            "S" => PreparedJniArg::PrimArr {
+                                aid: *aid,
+                                desc: harr.desc.clone(),
+                                len: harr.items.len(),
+                                elem_size: 2,
+                                bytes: harr
+                                    .items
+                                    .iter()
+                                    .flat_map(|v| (v.as_i32() as i16).to_le_bytes())
+                                    .collect(),
+                            },
+                            "C" => PreparedJniArg::PrimArr {
+                                aid: *aid,
+                                desc: harr.desc.clone(),
+                                len: harr.items.len(),
+                                elem_size: 2,
+                                bytes: harr
+                                    .items
+                                    .iter()
+                                    .flat_map(|v| (v.as_i32() as u16).to_le_bytes())
+                                    .collect(),
+                            },
+                            "I" | "F" => PreparedJniArg::PrimArr {
+                                aid: *aid,
+                                desc: harr.desc.clone(),
+                                len: harr.items.len(),
+                                elem_size: 4,
+                                bytes: harr
+                                    .items
+                                    .iter()
+                                    .flat_map(|v| v.as_i32().to_le_bytes())
+                                    .collect(),
+                            },
+                            "J" | "D" => {
+                                let len = if harr.is_wide {
+                                    harr.wide_items.len()
+                                } else {
+                                    harr.items.len()
+                                };
+                                let bytes: Vec<u8> = if harr.is_wide {
+                                    harr.wide_items
+                                        .iter()
+                                        .flat_map(|w| w.to_le_bytes())
+                                        .collect()
+                                } else {
+                                    harr.items
+                                        .iter()
+                                        .flat_map(|v| (v.as_i32() as i64).to_le_bytes())
+                                        .collect()
+                                };
+                                PreparedJniArg::PrimArr {
+                                    aid: *aid,
+                                    desc: harr.desc.clone(),
+                                    len,
+                                    elem_size: 8,
+                                    bytes,
+                                }
+                            }
+                            _ => {
+                                let mut elems = Vec::with_capacity(harr.items.len());
+                                for ev in &harr.items {
+                                    if ev.is_null_ref() {
+                                        elems.push(None);
+                                    } else if let Value::Str(s) = ev {
+                                        elems.push(Some(Ok(s.clone())));
+                                    } else if let Value::Obj(oid) = ev {
+                                        if self
+                                            .heap
+                                            .get(*oid)
+                                            .is_some_and(|o| o.class == "Ljava/lang/String;")
+                                        {
+                                            elems.push(Some(Ok(self.value_to_java_string(ev))));
+                                        } else {
+                                            elems.push(Some(Err(*oid)));
+                                        }
+                                    } else {
+                                        elems.push(None);
+                                    }
+                                }
+                                PreparedJniArg::ObjArr { aid: *aid, elems }
+                            }
+                        }
+                    } else {
+                        PreparedJniArg::None
+                    }
                 }
-            } else if let Some(Value::Str(s)) = args.get(reg_cursor) {
-                Some(s.clone())
-            } else {
-                None
+                Some(v) if pdesc == "Ljava/lang/String;" || pdesc == "Ljava/lang/CharSequence;" => {
+                    PreparedJniArg::Str(self.value_to_java_string(v))
+                }
+                Some(Value::Str(s)) => PreparedJniArg::Str(s.clone()),
+                _ => PreparedJniArg::None,
             };
-            prepared_strs.push(slot_str);
+            prepared.push(item);
             reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
         }
 
-        let mut aapcs_args = Vec::with_capacity(2 + param_descs.len());
-        aapcs_args.push(JNI_ENV_ADDR);
+        let mut gpr_args = Vec::with_capacity(8);
+        let mut fp_args = Vec::with_capacity(8);
+        let mut stack_args = Vec::new();
+        let mut synced_prim_arrays: Vec<(usize, String, u64)> = Vec::new();
+        let mut synced_obj_arrays: Vec<(usize, u64)> = Vec::new();
+
+        gpr_args.push(JNI_ENV_ADDR);
         let recv_or_cls = if is_static {
             self.jni_bridges[b_idx].register_class(jni_cls)
         } else {
@@ -34787,54 +35015,125 @@ impl<'a> Vm<'a> {
                 _ => 0,
             }
         };
-        aapcs_args.push(recv_or_cls);
+        gpr_args.push(recv_or_cls);
+
+        let push_gpr_or_stack = |gpr: &mut Vec<u64>, stk: &mut Vec<u64>, v: u64| {
+            if gpr.len() < 8 {
+                gpr.push(v);
+            } else {
+                stk.push(v);
+            }
+        };
+        let push_fp_or_stack = |fp: &mut Vec<u64>, stk: &mut Vec<u64>, v: u64| {
+            if fp.len() < 8 {
+                fp.push(v);
+            } else {
+                stk.push(v);
+            }
+        };
 
         let mut reg_cursor = usize::from(!is_static);
         for (i, &pdesc) in param_descs.iter().enumerate() {
-            let raw = match pdesc {
-                "Z" => u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) != 0),
-                "B" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i8 as i64) as u64,
-                "S" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i16 as i64) as u64,
-                "C" => u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u16),
-                "I" => (args.get(reg_cursor).map_or(0, Value::as_i32) as i64) as u64,
-                "J" => match args.get(reg_cursor) {
-                    Some(Value::Wide(w)) => *w,
-                    Some(v) => (v.as_i32() as i64) as u64,
-                    None => 0,
-                },
-                "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
-                    if let Some(ref s) = prepared_strs[i] {
-                        self.jni_bridges[b_idx]
-                            .alloc_jstring(s)
-                            .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?
-                    } else {
-                        0
-                    }
+            match pdesc {
+                "F" => {
+                    let bits = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u32);
+                    push_fp_or_stack(&mut fp_args, &mut stack_args, bits);
                 }
-                _ => match args.get(reg_cursor) {
-                    None => 0,
-                    Some(v) if v.is_null_ref() => 0,
-                    Some(Value::Obj(oid)) => 0x5000_0000u64 + (*oid as u64),
-                    Some(Value::Arr(aid)) => 0x5800_0000u64 + (*aid as u64),
-                    Some(Value::Str(_)) => {
-                        if let Some(ref s) = prepared_strs[i] {
-                            self.jni_bridges[b_idx]
-                                .alloc_jstring(s)
-                                .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?
-                        } else {
-                            0
+                "D" => {
+                    let bits = match args.get(reg_cursor) {
+                        Some(Value::Wide(w)) => *w,
+                        Some(v) => u64::from(v.as_i32() as u32),
+                        None => 0,
+                    };
+                    push_fp_or_stack(&mut fp_args, &mut stack_args, bits);
+                }
+                "Z" => {
+                    let raw = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) != 0);
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                "B" => {
+                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i8 as i64) as u64;
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                "S" => {
+                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i16 as i64) as u64;
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                "C" => {
+                    let raw = u64::from(args.get(reg_cursor).map_or(0, Value::as_i32) as u16);
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                "I" => {
+                    let raw = (args.get(reg_cursor).map_or(0, Value::as_i32) as i64) as u64;
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                "J" => {
+                    let raw = match args.get(reg_cursor) {
+                        Some(Value::Wide(w)) => *w,
+                        Some(v) => (v.as_i32() as i64) as u64,
+                        None => 0,
+                    };
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+                _ => {
+                    let raw = match &prepared[i] {
+                        PreparedJniArg::Str(s) => self.jni_bridges[b_idx]
+                            .alloc_jstring(s)
+                            .map_err(|e| ProbeError(format!("JNI string arg alloc: {e}")))?,
+                        PreparedJniArg::PrimArr {
+                            aid,
+                            desc,
+                            len,
+                            elem_size,
+                            bytes,
+                        } => {
+                            let h = self.jni_bridges[b_idx]
+                                .alloc_prim_jarray_with_bytes(*len, *elem_size, bytes.clone())
+                                .map_err(|e| ProbeError(format!("JNI prim array alloc: {e}")))?;
+                            synced_prim_arrays.push((*aid, desc.clone(), h));
+                            h
                         }
-                    }
-                    Some(v) => (v.as_i32() as i64) as u64,
-                },
-            };
-            aapcs_args.push(raw);
+                        PreparedJniArg::ObjArr { aid, elems } => {
+                            let mut handles = Vec::with_capacity(elems.len());
+                            for item in elems {
+                                match item {
+                                    None => handles.push(0),
+                                    Some(Ok(s)) => handles.push(
+                                        self.jni_bridges[b_idx].alloc_jstring(s).map_err(|e| {
+                                            ProbeError(format!("JNI array string alloc: {e}"))
+                                        })?,
+                                    ),
+                                    Some(Err(oid)) => handles.push(0x5000_0000u64 + (*oid as u64)),
+                                }
+                            }
+                            let h = self.jni_bridges[b_idx]
+                                .alloc_object_jarray(handles)
+                                .map_err(|e| ProbeError(format!("JNI object array alloc: {e}")))?;
+                            synced_obj_arrays.push((*aid, h));
+                            h
+                        }
+                        PreparedJniArg::None => match args.get(reg_cursor) {
+                            None => 0,
+                            Some(v) if v.is_null_ref() => 0,
+                            Some(Value::Obj(oid)) => 0x5000_0000u64 + (*oid as u64),
+                            Some(v) => (v.as_i32() as i64) as u64,
+                        },
+                    };
+                    push_gpr_or_stack(&mut gpr_args, &mut stack_args, raw);
+                }
+            }
             reg_cursor += if pdesc == "J" || pdesc == "D" { 2 } else { 1 };
         }
 
-        let call_res = self.jni_bridges[b_idx].call(fn_va, &aapcs_args, INLINE_JNI_CALL_BUDGET);
-        let out = match call_res {
-            Ok(o) => o,
+        let call_res = self.jni_bridges[b_idx].call_aapcs64(
+            fn_va,
+            &gpr_args,
+            &fp_args,
+            &stack_args,
+            INLINE_JNI_CALL_BUDGET,
+        );
+        let (out, d0_out) = match call_res {
+            Ok(pair) => pair,
             Err(e) => {
                 self.stop_at(
                     caller_class,
@@ -34847,6 +35146,78 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Stopped));
             }
         };
+
+        // Sync any in-place native mutations on passed primitive or object arrays back into Dalvik heap.
+        for (aid, desc, jarr_h) in synced_prim_arrays {
+            if let Some((len, elem_size, raw)) =
+                self.jni_bridges[b_idx].read_prim_jarray_bytes(jarr_h)
+                && let Some(harr) = self.arrays.get_mut(aid)
+            {
+                let elem = desc.strip_prefix('[').unwrap_or("I");
+                match (elem, elem_size) {
+                    ("Z", 1) if raw.len() == len => {
+                        for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                            *dst = Value::Int(i32::from(b != 0));
+                        }
+                    }
+                    ("B", 1) if raw.len() == len => {
+                        for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                            *dst = Value::Int(i32::from(b as i8));
+                        }
+                    }
+                    ("S", 2) if raw.len() == len * 2 => {
+                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                            *dst = Value::Int(i32::from(i16::from_le_bytes([ch[0], ch[1]])));
+                        }
+                    }
+                    ("C", 2) if raw.len() == len * 2 => {
+                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                            *dst = Value::Int(i32::from(u16::from_le_bytes([ch[0], ch[1]])));
+                        }
+                    }
+                    ("I" | "F", 4) if raw.len() == len * 4 => {
+                        for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(4)) {
+                            *dst = Value::Int(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                        }
+                    }
+                    ("J" | "D", 8) if raw.len() == len * 8 && harr.is_wide => {
+                        for (dst, ch) in harr.wide_items.iter_mut().zip(raw.chunks_exact(8)) {
+                            *dst = u64::from_le_bytes(ch.try_into().unwrap());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (aid, jarr_h) in synced_obj_arrays {
+            if let Some(raw_elems) = self
+                .jni_bridges
+                .get(b_idx)
+                .and_then(|b| b.read_object_jarray(jarr_h))
+                .map(<[u64]>::to_vec)
+            {
+                let mut mapped = Vec::with_capacity(raw_elems.len());
+                for eh in raw_elems {
+                    if eh == 0 {
+                        mapped.push(Value::Null);
+                    } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(eh) {
+                        mapped.push(Value::Str(s.to_owned()));
+                    } else if (0x5000_0000..0x5800_0000).contains(&eh)
+                        && ((eh - 0x5000_0000) as usize) < self.heap.len()
+                    {
+                        mapped.push(Value::Obj((eh - 0x5000_0000) as usize));
+                    } else {
+                        mapped.push(Value::Null);
+                    }
+                }
+                if let Some(harr) = self.arrays.get_mut(aid)
+                    && harr.items.len() == mapped.len()
+                {
+                    harr.items = mapped;
+                }
+            }
+        }
+
         self.record_call(format!(
             "jni {bind_kind} {jni_cls}.{method_name}{proto} -> x0={:#x} ({} insns, {} traps)",
             out.x0, out.instructions, out.trap_calls
@@ -34873,6 +35244,8 @@ impl<'a> Vm<'a> {
             "C" => Some(Value::Int(i32::from(out.x0 as u16))),
             "I" => Some(Value::Int(out.x0 as i32)),
             "J" => Some(Value::Wide(out.x0)),
+            "F" => Some(Value::Int(d0_out as u32 as i32)),
+            "D" => Some(Value::Wide(d0_out)),
             "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
                 if out.x0 == 0 {
                     Some(Value::Null)
@@ -34882,7 +35255,84 @@ impl<'a> Vm<'a> {
                     Some(Value::Null)
                 }
             }
-            r if r.starts_with('L') || r.starts_with('[') => {
+            r if r.starts_with('[') => {
+                if out.x0 == 0 {
+                    Some(Value::Null)
+                } else if let Some((len, elem_size, bytes_ref)) =
+                    self.jni_bridges[b_idx].read_prim_jarray_bytes(out.x0)
+                {
+                    let raw = bytes_ref.to_vec();
+                    let aid = self.alloc_array(r, len)?;
+                    let elem = r.strip_prefix('[').unwrap_or("I");
+                    if let Some(harr) = self.arrays.get_mut(aid) {
+                        match (elem, elem_size) {
+                            ("Z", 1) if raw.len() == len => {
+                                for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                                    *dst = Value::Int(i32::from(b != 0));
+                                }
+                            }
+                            ("B", 1) if raw.len() == len => {
+                                for (dst, &b) in harr.items.iter_mut().zip(raw.iter()) {
+                                    *dst = Value::Int(i32::from(b as i8));
+                                }
+                            }
+                            ("S", 2) if raw.len() == len * 2 => {
+                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                                    *dst =
+                                        Value::Int(i32::from(i16::from_le_bytes([ch[0], ch[1]])));
+                                }
+                            }
+                            ("C", 2) if raw.len() == len * 2 => {
+                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(2)) {
+                                    *dst =
+                                        Value::Int(i32::from(u16::from_le_bytes([ch[0], ch[1]])));
+                                }
+                            }
+                            ("I" | "F", 4) if raw.len() == len * 4 => {
+                                for (dst, ch) in harr.items.iter_mut().zip(raw.chunks_exact(4)) {
+                                    *dst = Value::Int(i32::from_le_bytes([
+                                        ch[0], ch[1], ch[2], ch[3],
+                                    ]));
+                                }
+                            }
+                            ("J" | "D", 8) if raw.len() == len * 8 && harr.is_wide => {
+                                for (dst, ch) in
+                                    harr.wide_items.iter_mut().zip(raw.chunks_exact(8))
+                                {
+                                    *dst = u64::from_le_bytes(ch.try_into().unwrap());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Value::Arr(aid))
+                } else if let Some(elems_ref) = self.jni_bridges[b_idx].read_object_jarray(out.x0) {
+                    let raw_elems = elems_ref.to_vec();
+                    let aid = self.alloc_array(r, raw_elems.len())?;
+                    for (idx, eh) in raw_elems.into_iter().enumerate() {
+                        let v = if eh == 0 {
+                            Value::Null
+                        } else if let Some(s) = self.jni_bridges[b_idx].read_jstring(eh) {
+                            Value::Str(s.to_owned())
+                        } else if (0x5000_0000..0x5800_0000).contains(&eh)
+                            && ((eh - 0x5000_0000) as usize) < self.heap.len()
+                        {
+                            Value::Obj((eh - 0x5000_0000) as usize)
+                        } else {
+                            Value::Null
+                        };
+                        if let Some(harr) = self.arrays.get_mut(aid)
+                            && idx < harr.items.len()
+                        {
+                            harr.items[idx] = v;
+                        }
+                    }
+                    Some(Value::Arr(aid))
+                } else {
+                    Some(Value::Arr(self.alloc_array(r, 0)?))
+                }
+            }
+            r if r.starts_with('L') => {
                 if out.x0 == 0 {
                     Some(Value::Null)
                 } else if (0x5000_0000..0x5800_0000).contains(&out.x0) {
@@ -38812,5 +39262,431 @@ mod tests {
             ui.scene().boxes.iter().map(|b| &b.label).collect::<Vec<_>>()
         );
         let _ = KeyAction::Down;
+    }
+
+    #[test]
+    fn live_jni_array_fp_marshaling_and_idless_edittext_focus_caret() {
+        use crate::guest_gles_bridge::{InputEvent, KeyAction, TouchAction};
+
+        // Build AArch64 ET_DYN `lib/arm64-v8a/libarrfp.so` exporting:
+        // 1) `Java_com_example_Main_nativeXorClone([BB)[B` at VA 0x1000:
+        //      - GetArrayLength(env, arr) -> len
+        //      - GetByteArrayElements(env, arr, 0) -> elems
+        //      - XOR elems[0] and elems[1] in-place with mask (W3)
+        //      - NewByteArray(env, len) -> out_arr
+        //      - SetByteArrayRegion(env, out_arr, 0, len, elems)
+        //      - ReleaseByteArrayElements(env, arr, elems, 0) (commits in-place mutation to Dalvik input array!)
+        //      - returns out_arr
+        // 2) `Java_com_example_Main_nativeMadFloat(FFF)F` at VA 0x1100:
+        //      - FMUL S0, S0, S1; FADD S0, S0, S2; RET
+        let so_bytes = {
+            let mut b = vec![0u8; 0x3000];
+            let p16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[6] = 1;
+            p16(&mut b, 16, 3);
+            p16(&mut b, 18, 183);
+            p32(&mut b, 20, 1);
+            p64(&mut b, 32, 64);
+            p16(&mut b, 52, 64);
+            p16(&mut b, 54, 56);
+            p16(&mut b, 56, 4);
+            let phdr = |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, sz: u64, al: u64| {
+                let p = 64 + idx * 56;
+                p32(buf, p, ty);
+                p32(buf, p + 4, fl);
+                p64(buf, p + 8, off);
+                p64(buf, p + 16, va);
+                p64(buf, p + 24, va);
+                p64(buf, p + 32, sz);
+                p64(buf, p + 40, sz);
+                p64(buf, p + 48, al);
+            };
+            phdr(&mut b, 0, 1, 4, 0x0000, 0x0000, 0x0800, 0x1000);
+            phdr(&mut b, 1, 1, 5, 0x1000, 0x1000, 0x0400, 0x1000);
+            phdr(&mut b, 2, 1, 6, 0x2000, 0x2000, 0x0800, 0x1000);
+            phdr(&mut b, 3, 2, 6, 0x2000, 0x2000, 0x0100, 8);
+
+            let mut strtab = vec![0u8];
+            let push_s = |st: &mut Vec<u8>, s: &str| -> u32 {
+                let o = st.len() as u32;
+                st.extend_from_slice(s.as_bytes());
+                st.push(0);
+                o
+            };
+            let soname_off = push_s(&mut strtab, "libarrfp.so") as u64;
+            let s_xor = push_s(&mut strtab, "Java_com_example_Main_nativeXorClone");
+            let s_mad = push_s(&mut strtab, "Java_com_example_Main_nativeMadFloat");
+            b[0x0300..0x0300 + strtab.len()].copy_from_slice(&strtab);
+
+            let wsym = |buf: &mut [u8], idx: usize, name: u32, va: u64, sz: u64| {
+                let o = 0x0200 + idx * 24;
+                p32(buf, o, name);
+                buf[o + 4] = 0x12;
+                buf[o + 5] = 0;
+                p16(buf, o + 6, 2);
+                p64(buf, o + 8, va);
+                p64(buf, o + 16, sz);
+            };
+            wsym(&mut b, 1, s_xor, 0x1000, 0xc0);
+            wsym(&mut b, 2, s_mad, 0x1100, 0x20);
+            p32(&mut b, 0x0400, 1);
+            p32(&mut b, 0x0404, 3);
+            p32(&mut b, 0x0408, 1);
+            p32(&mut b, 0x040c, 0);
+            p32(&mut b, 0x0410, 2);
+            p32(&mut b, 0x0414, 0);
+
+            let xor_fn = [
+                0xa9bc_7bfdu32, // STP X29, X30, [SP, #-64]!
+                0xa901_53f3,    // STP X19, X20, [SP, #16]
+                0xa902_5bf5,    // STP X21, X22, [SP, #32]
+                0xa903_63f7,    // STP X23, X24, [SP, #48]
+                0xaa00_03f3,    // MOV X19, X0 (env)
+                0xaa02_03f4,    // MOV X20, X2 (in_arr)
+                0x2a03_03f6,    // MOV W22, W3 (mask)
+                // len = GetArrayLength(env, in_arr) (slot 171 * 8 = 1368)
+                0xaa13_03e0,    // MOV X0, X19
+                0xaa14_03e1,    // MOV X1, X20
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf942_ad08,    // LDR X8, [X8, #1368]
+                0xd63f_0100,    // BLR X8
+                0x2a00_03f5,    // MOV W21, W0 (len)
+                // elems = GetByteArrayElements(env, in_arr, 0) (slot 184 * 8 = 1472)
+                0xaa13_03e0,    // MOV X0, X19
+                0xaa14_03e1,    // MOV X1, X20
+                0xd280_0002,    // MOVZ X2, #0
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf942_e108,    // LDR X8, [X8, #1472]
+                0xd63f_0100,    // BLR X8
+                0xaa00_03f8,    // MOV X24, X0 (elems)
+                // elems[0] ^= mask; elems[1] ^= mask
+                0x3940_0309,    // LDRB W9, [X24, #0]
+                0x4a16_0129,    // EOR W9, W9, W22
+                0x3900_0309,    // STRB W9, [X24, #0]
+                0x3940_0709,    // LDRB W9, [X24, #1]
+                0x4a16_0129,    // EOR W9, W9, W22
+                0x3900_0709,    // STRB W9, [X24, #1]
+                // out_arr = NewByteArray(env, len) (slot 176 * 8 = 1408)
+                0xaa13_03e0,    // MOV X0, X19
+                0x2a15_03e1,    // MOV W1, W21
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf942_c108,    // LDR X8, [X8, #1408]
+                0xd63f_0100,    // BLR X8
+                0xaa00_03f7,    // MOV X23, X0 (out_arr)
+                // SetByteArrayRegion(env, out_arr, 0, len, elems) (slot 208 * 8 = 1664)
+                0xaa13_03e0,    // MOV X0, X19
+                0xaa17_03e1,    // MOV X1, X23
+                0xd280_0002,    // MOVZ X2, #0
+                0x2a15_03e3,    // MOV W3, W21
+                0xaa18_03e4,    // MOV X4, X24
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf943_4108,    // LDR X8, [X8, #1664]
+                0xd63f_0100,    // BLR X8
+                // ReleaseByteArrayElements(env, in_arr, elems, 0) (slot 192 * 8 = 1536)
+                0xaa13_03e0,    // MOV X0, X19
+                0xaa14_03e1,    // MOV X1, X20
+                0xaa18_03e2,    // MOV X2, X24
+                0xd280_0003,    // MOVZ X3, #0
+                0xf940_0268,    // LDR X8, [X19, #0]
+                0xf943_0108,    // LDR X8, [X8, #1536]
+                0xd63f_0100,    // BLR X8
+                0xaa17_03e0,    // MOV X0, X23
+                0xa943_63f7,    // LDP X23, X24, [SP, #48]
+                0xa942_5bf5,    // LDP X21, X22, [SP, #32]
+                0xa941_53f3,    // LDP X19, X20, [SP, #16]
+                0xa8c4_7bfd,    // LDP X29, X30, [SP], #64
+                0xd65f_03c0,    // RET
+            ];
+            for (i, w) in xor_fn.into_iter().enumerate() {
+                p32(&mut b, 0x1000 + i * 4, w);
+            }
+            for (i, w) in [0x1e21_0800u32, 0x1e22_2800, 0xd65f_03c0].into_iter().enumerate() {
+                p32(&mut b, 0x1100 + i * 4, w);
+            }
+
+            let dyn_entries: &[(u64, u64)] = &[
+                (14, soname_off),
+                (5, 0x0300),
+                (10, strtab.len() as u64),
+                (6, 0x0200),
+                (11, 24),
+                (4, 0x0400),
+                (0, 0),
+            ];
+            for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+                p64(&mut b, 0x2000 + i * 16, tag);
+                p64(&mut b, 0x2008 + i * 16, val);
+            }
+            b
+        };
+
+        let global_pool = axml_pool(&["res/layout/main.xml"]);
+        let type_pool = axml_pool(&["layout", "id"]);
+        let key_pool = axml_pool(&["main", "out_tv"]);
+        let mut pkg_hdr = vec![0u8; 280];
+        pkg_hdr[0..4].copy_from_slice(&0x7fu32.to_le_bytes());
+        let type_off = 288u32;
+        let key_off = type_off + type_pool.len() as u32;
+        pkg_hdr[268 - 8..272 - 8].copy_from_slice(&type_off.to_le_bytes());
+        pkg_hdr[272 - 8..276 - 8].copy_from_slice(&2u32.to_le_bytes());
+        pkg_hdr[276 - 8..280 - 8].copy_from_slice(&key_off.to_le_bytes());
+        pkg_hdr[280 - 8..284 - 8].copy_from_slice(&2u32.to_le_bytes());
+        let build_dense = |type_id: u8, entries: &[(u32, u8, u32)]| -> (Vec<u8>, Vec<u8>) {
+            let cnt = entries.len() as u32;
+            let mut spec_hdr = [0u8; 8];
+            spec_hdr[0] = type_id;
+            spec_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            let spec = axml_chunk(0x0202, &spec_hdr, &vec![0u8; entries.len() * 4]);
+            let data_start = 48 + entries.len() * 4;
+            let mut ty_hdr = vec![0u8; 40];
+            ty_hdr[0] = type_id;
+            ty_hdr[4..8].copy_from_slice(&cnt.to_le_bytes());
+            ty_hdr[8..12].copy_from_slice(&(data_start as u32).to_le_bytes());
+            ty_hdr[12..16].copy_from_slice(&28u32.to_le_bytes());
+            let mut ty_body = Vec::new();
+            for i in 0..entries.len() {
+                ty_body.extend_from_slice(&((i * 16) as u32).to_le_bytes());
+            }
+            for &(key_idx, val_ty, val_data) in entries {
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.extend_from_slice(&0u16.to_le_bytes());
+                ty_body.extend_from_slice(&key_idx.to_le_bytes());
+                ty_body.extend_from_slice(&8u16.to_le_bytes());
+                ty_body.push(0);
+                ty_body.push(val_ty);
+                ty_body.extend_from_slice(&val_data.to_le_bytes());
+            }
+            (spec, axml_chunk(0x0201, &ty_hdr, &ty_body))
+        };
+        let (s1, t1) = build_dense(1, &[(0, 3, 0)]);
+        let (s2, t2) = build_dense(2, &[(1, 0x12, 0)]);
+        let mut pkg_body = Vec::new();
+        for part in [&type_pool, &key_pool, &s1, &t1, &s2, &t2] {
+            pkg_body.extend_from_slice(part);
+        }
+        let pkg = axml_chunk(0x0200, &pkg_hdr, &pkg_body);
+        let mut arsc_body = global_pool;
+        arsc_body.extend_from_slice(&pkg);
+        let arsc = axml_chunk(0x0002, &1u32.to_le_bytes(), &arsc_body);
+
+        // Layout has an EditText WITH NO android:id (hint="No ID Hint") + TextView out_tv!
+        let no = u32::MAX;
+        let main_xml = {
+            let strings = [
+                "id",
+                "text",
+                "hint",
+                "LinearLayout",
+                "EditText",
+                "TextView",
+                "No ID Hint",
+                "INIT",
+            ];
+            let mut map_b = Vec::new();
+            for id in [0x0101_00d0u32, 0x0101_014f, 0x0101_0150] {
+                map_b.extend_from_slice(&id.to_le_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&axml_pool(&strings));
+            body.extend_from_slice(&axml_chunk(0x0180, &[], &map_b));
+            body.extend_from_slice(&axml_start_elem(no, 3, &[]));
+            body.extend_from_slice(&axml_start_elem(no, 4, &[(no, 2, no, 0x03, 6)]));
+            body.extend_from_slice(&axml_end_elem(no, 4));
+            body.extend_from_slice(&axml_start_elem(
+                no,
+                5,
+                &[(no, 0, no, 0x01, 0x7f02_0000), (no, 1, no, 0x03, 7)],
+            ));
+            body.extend_from_slice(&axml_end_elem(no, 5));
+            body.extend_from_slice(&axml_end_elem(no, 3));
+            axml_chunk(0x0003, &[], &body)
+        };
+
+        let mut db = DexBuilder::new();
+        let act_super_init = db.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
+        let main_init = db.method_id("Lcom/example/Main;", "<init>", "V", &[]);
+        let nat_xor = db.method_id("Lcom/example/Main;", "nativeXorClone", "[B", &["[B", "B"]);
+        let nat_mad = db.method_id("Lcom/example/Main;", "nativeMadFloat", "F", &["F", "F", "F"]);
+        let main_oc = db.method_id(
+            "Lcom/example/Main;",
+            "onCreate",
+            "V",
+            &["Landroid/os/Bundle;"],
+        );
+        let sys_load = db.method_id("Ljava/lang/System;", "loadLibrary", "V", &["Ljava/lang/String;"]);
+        let set_cv = db.method_id("Landroid/app/Activity;", "setContentView", "V", &["I"]);
+        let find_v = db.method_id(
+            "Landroid/app/Activity;",
+            "findViewById",
+            "Landroid/view/View;",
+            &["I"],
+        );
+        let set_text = db.method_id(
+            "Landroid/widget/TextView;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        let str_val_of = db.method_id("Ljava/lang/String;", "valueOf", "Ljava/lang/String;", &["I"]);
+        let tv_ty = db.type_id("Landroid/widget/TextView;");
+        let ba_ty = db.type_id("[B");
+        let s_lib = db.str_id("arrfp") as u16;
+
+        // onCreate(v6=this, v7=bundle):
+        //   System.loadLibrary("arrfp");
+        //   setContentView(0x7f010000);
+        //   byte[] in = new byte[2]; in[0] = 0x10; in[1] = 0x20;
+        //   byte[] out = nativeXorClone(in, (byte) 0x05); // in[0]=0x15(21), out[1]=0x25(37), out.length=2
+        //   float f = nativeMadFloat(3.0f, 4.0f, 0.5f);   // 12.5f -> (int)f = 12
+        //   int total = in[0] + out[1] + out.length + (int)f; // 21 + 37 + 2 + 12 = 72
+        //   ((TextView) findViewById(0x7f020000)).setText(String.valueOf(total));
+        let insns_oc = [
+            0x001a, s_lib, 0x1071, sys_load, 0x0000,
+            0x0014, 0x0000, 0x7f01, 0x206e, set_cv, 0x0006,
+            0x2112, 0x1023, ba_ty, // v0 = new byte[2]
+            0x0112, 0x0213, 0x0010, 0x024f, 0x0100, // v0[0] = 0x10 (aput-byte v2, v0, v1)
+            0x1112, 0x0213, 0x0020, 0x024f, 0x0100, // v0[1] = 0x20
+            0x5112, 0x2071, nat_xor, 0x0010, 0x030c, // v3 = nativeXorClone(v0, 5)
+            0x0112, 0x0448, 0x0100, // v4 = v0[0] (aget-byte -> 21, mutated in-place!)
+            0x1112, 0x0548, 0x0103, // v5 = v3[1] (aget-byte -> 37, returned byte[]!)
+            0x0490, 0x0504, // v4 = v4 + v5 (58)
+            0x3521, // v5 = v3.length (2)
+            0x0490, 0x0504, // v4 = v4 + v5 (60)
+            0x0014, 0x0000, 0x4040, // v0 = 3.0f
+            0x0114, 0x0000, 0x4080, // v1 = 4.0f
+            0x0214, 0x0000, 0x3f00, // v2 = 0.5f
+            0x3071, nat_mad, 0x0210, 0x050a, // v5 = nativeMadFloat(3.0f, 4.0f, 0.5f) = 12.5f
+            0x5587, // float-to-int v5, v5 -> 12
+            0x0490, 0x0504, // v4 = 60 + 12 = 72
+            0x1071, str_val_of, 0x0004, 0x040c, // v4 = String.valueOf(72)
+            0x0014, 0x0000, 0x7f02, 0x206e, find_v, 0x0006, 0x000c, 0x001f, tv_ty,
+            0x206e, set_text, 0x0040,
+            0x000e,
+        ];
+        let insns_init: [u16; 4] = [0x1070, act_super_init, 0x0000, 0x000e];
+        let mut direct_methods = vec![
+            DexMethodSpec {
+                mid: main_init,
+                registers: 1,
+                ins: 1,
+                insns: &insns_init,
+            },
+            DexMethodSpec {
+                mid: nat_xor,
+                registers: 0xFFFF,
+                ins: 2,
+                insns: &[],
+            },
+            DexMethodSpec {
+                mid: nat_mad,
+                registers: 0xFFFF,
+                ins: 3,
+                insns: &[],
+            },
+        ];
+        direct_methods.sort_by_key(|m| m.mid);
+        let virtual_methods = vec![DexMethodSpec {
+            mid: main_oc,
+            registers: 8,
+            ins: 2,
+            insns: &insns_oc,
+        }];
+        let dex = db.build(&[DexClassSpec {
+            desc: "Lcom/example/Main;",
+            super_desc: "Landroid/app/Activity;",
+            direct_methods,
+            virtual_methods,
+        }]);
+        let manifest_xml = build_manifest_xml("com.example", "com.example.Main");
+        let apk = build_zip(&[
+            ("AndroidManifest.xml", &manifest_xml),
+            ("resources.arsc", &arsc),
+            ("res/layout/main.xml", &main_xml),
+            ("classes.dex", &dex),
+            ("lib/arm64-v8a/libarrfp.so", &so_bytes),
+        ]);
+
+        let mut ui = ApkUiController::boot(apk, 64_000, 400, 300).unwrap();
+        assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        assert_eq!(ui.report().ui_text.as_deref(), Some("72"));
+
+        // Also test id-less static EditText focus ring + caret + typing + resize + Backspace hint restore
+        // when view_obj == None && res_id == None (simulated static inflated report without HeapObj IDs)!
+        let mut static_rep = ui.report().clone();
+        if let Some(ref mut root) = static_rep.ui_tree {
+            fn strip_ids(n: &mut axml_layout::InflatedNode) {
+                n.view_obj = None;
+                n.id = None;
+                for c in &mut n.children {
+                    strip_ids(c);
+                }
+            }
+            strip_ids(root);
+        }
+        ui.scene = build_probe_ui_scene(&static_rep, 400, 300);
+        ui.redraw_base_canvas();
+
+        let et_box = ui
+            .scene()
+            .boxes
+            .iter()
+            .find(|b| b.label == "No ID Hint")
+            .cloned()
+            .expect("id-less EditText box");
+        let _ = ui
+            .handle_event(InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer_id: 0,
+                x: (et_box.x + et_box.w / 2) as f32,
+                y: (et_box.y + et_box.h / 2) as f32,
+                timestamp_ns: 0,
+            })
+            .unwrap();
+        let mut rgba = Vec::new();
+        ui.render_frame(0.0, &mut rgba);
+        let px = |buf: &[u8], w: usize, x: i32, y: i32| -> [u8; 4] {
+            let off = ((y as usize) * w + (x as usize)) * 4;
+            buf[off..off + 4].try_into().unwrap()
+        };
+        assert_eq!(px(&rgba, 400, et_box.x, et_box.y), [96, 238, 255, 255]);
+        assert_eq!(px(&rgba, 400, et_box.x + 1, et_box.y + 1), [96, 238, 255, 255]);
+        let mid_y = et_box.y + et_box.h / 2;
+        assert!(
+            (et_box.x + 3..et_box.x + et_box.w - 3)
+                .any(|cx| px(&rgba, 400, cx, mid_y) == [120, 246, 255, 255]),
+            "id-less EditText must draw cyan caret bar when focused"
+        );
+        for ch in ['h', 'i'] {
+            let _ = ui
+                .handle_event(InputEvent::Key {
+                    action: KeyAction::Down,
+                    key_code: ch.to_ascii_uppercase() as u32,
+                    unicode_char: ch as u32,
+                    repeat: false,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+        }
+        assert!(ui.scene().boxes.iter().any(|b| b.label == "hi"));
+        for _ in 0..2 {
+            let _ = ui
+                .handle_event(InputEvent::Key {
+                    action: KeyAction::Down,
+                    key_code: 0x08,
+                    unicode_char: 0,
+                    repeat: false,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+        }
+        assert!(
+            ui.scene().boxes.iter().any(|b| b.label == "No ID Hint"),
+            "id-less EditText must restore hint after VK_BACK to empty"
+        );
     }
 }

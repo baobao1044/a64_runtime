@@ -6239,11 +6239,76 @@ fn wave21_apk_run_ui_non_headless_child_process_e2e() {
         "must run non-headless path: {stdout}"
     );
 
-    // 4. Verify final on-exit BMP reflects the live 420x300 WM_SIZE resize & ANGLE D3D11 readback!
+    // 4. Verify final on-exit BMP reflects BOTH the live 420x300 WM_SIZE resize AND the
+    //    cross-process WM_LBUTTONDOWN/WM_LBUTTONUP Dalvik OnClickListener dispatch!
     assert_eq!(&final_bmp[0..2], b"BM");
     let fin_w = i32::from_le_bytes(final_bmp[18..22].try_into().unwrap());
     let fin_h = i32::from_le_bytes(final_bmp[22..26].try_into().unwrap()).abs();
     let row_stride = (420 * 3 + 3) & !3;
     assert_eq!((fin_w, fin_h), (420, 300));
     assert_eq!(final_bmp.len(), 54 + (row_stride * 300) as usize);
+
+    let mut unclicked_ref = ApkUiController::boot(
+        std::fs::read(fixture_path).expect("re-read portable-button-taps-v2.apk"),
+        8192,
+        512,
+        384,
+    )
+    .unwrap();
+    unclicked_ref.resize(420, 300);
+    let mut unclicked_rgba = Vec::new();
+    unclicked_ref.render_frame(0.0, &mut unclicked_rgba);
+
+    let mut clicked_ref = ApkUiController::boot(
+        std::fs::read(fixture_path).expect("re-read portable-button-taps-v2.apk"),
+        8192,
+        512,
+        384,
+    )
+    .unwrap();
+    let click_step = clicked_ref
+        .handle_event(a64_runtime::guest_gles_bridge::InputEvent::Touch {
+            action: a64_runtime::guest_gles_bridge::TouchAction::Down,
+            pointer_id: 0,
+            x: (btn_box.x + btn_box.w / 2) as f32,
+            y: (btn_box.y + btn_box.h / 2) as f32,
+            timestamp_ns: 0,
+        })
+        .unwrap();
+    assert!(click_step.vm_dispatched);
+    clicked_ref.resize(420, 300);
+    let mut clicked_rgba = Vec::new();
+    clicked_ref.render_frame(0.0, &mut clicked_rgba);
+
+    // Compare BMP top-half UI widget pixels (excluding top-right spinner animation corner)
+    // against unclicked vs clicked 420x300 references.
+    let bmp_rgb = |x: usize, y: usize| -> [u8; 3] {
+        let bmp_row = 299 - y;
+        let off = 54 + bmp_row * (row_stride as usize) + x * 3;
+        [final_bmp[off + 2], final_bmp[off + 1], final_bmp[off]]
+    };
+    let mut diff_vs_unclicked = 0usize;
+    let mut diff_vs_clicked = 0usize;
+    for y in 44..260usize {
+        for x in 12..408usize {
+            let got = bmp_rgb(x, y);
+            let off = (y * 420 + x) * 4;
+            let u = &unclicked_rgba[off..off + 3];
+            let c = &clicked_rgba[off..off + 3];
+            if got.iter().zip(u).any(|(&a, &b)| a.abs_diff(b) > 4) {
+                diff_vs_unclicked += 1;
+            }
+            if got.iter().zip(c).any(|(&a, &b)| a.abs_diff(b) > 4) {
+                diff_vs_clicked += 1;
+            }
+        }
+    }
+    assert!(
+        diff_vs_unclicked >= 30,
+        "child-process BMP did not reflect cross-process button click (diff_vs_unclicked={diff_vs_unclicked})"
+    );
+    assert_eq!(
+        diff_vs_clicked, 0,
+        "child-process BMP diverged from clicked 420x300 reference (diff_vs_clicked={diff_vs_clicked})"
+    );
 }
