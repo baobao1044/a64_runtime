@@ -247,7 +247,14 @@ fn namespace<'a>(
     }
     let uri = xml_name(strings, i)?;
     if !ns.iter().any(|&(_, u, _)| strings[u as usize] == uri)
-        && !(allow_implicit_android && uri == ANDROID)
+        && !(allow_implicit_android
+            && matches!(
+                uri,
+                ANDROID
+                    | "http://schemas.android.com/apk/distribution"
+                    | "http://schemas.android.com/apk/res-auto"
+                    | "http://schemas.android.com/tools"
+            ))
     {
         return bad("undeclared namespace URI");
     }
@@ -452,6 +459,14 @@ fn attrs<'a>(
                 _ => (),
             }
         }
+        if mode == AttrMode::Generic
+            && tag == Some("manifest")
+            && uri.is_none()
+            && name == "split"
+            && let Ok(split) = text()
+        {
+            a.split = Some(split);
+        }
         if identity_root {
             if matches!(attr_id, 0x0101021b | 0x01010576) && attr_id != guarded {
                 return bad("version attribute identity disagrees with resource ID");
@@ -532,6 +547,16 @@ pub fn inspect_manifest(bytes: &[u8]) -> R<ManifestInfo> {
 /// This API does not authenticate signatures or assert that an APK can be installed or run.
 pub fn inspect_identity(bytes: &[u8]) -> Result<PackageIdentity, ManifestError> {
     Ok(inspect_document(bytes, Inspect::Identity)?.identity)
+}
+
+/// Inspect `(package, split)` from a base or feature-split APK binary manifest while
+/// allowing implicit `schemas.android.com` namespaces (`android`, `distribution`, `res-auto`,
+/// `tools`) used by bundletool-compiled feature splits without `0x100` namespace chunks.
+pub fn inspect_split_manifest_name(
+    bytes: &[u8],
+) -> Result<(String, Option<String>), ManifestError> {
+    let doc = inspect_document(bytes, Inspect::Launcher)?;
+    Ok((doc.identity.package, doc.identity.split))
 }
 
 /// Reports one unqualified, direct `<uses-permission>` declaration with a

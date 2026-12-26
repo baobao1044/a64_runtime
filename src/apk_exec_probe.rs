@@ -1581,6 +1581,9 @@ struct Vm<'a> {
     resources: Option<&'a [u8]>,
     validated_resources:
         std::cell::OnceCell<Result<arsc_label::ValidatedArsc<'a>, arsc_label::ArscLabelError>>,
+    split_names: Vec<String>,
+    split_resources: Vec<arsc_label::ValidatedArsc<'a>>,
+    split_archives: Vec<&'a [u8]>,
     next_view_id: i32,
     heap: Vec<HeapObj>,
     arrays: Vec<HeapArr>,
@@ -1844,6 +1847,9 @@ impl<'a> Vm<'a> {
             clinit_state: HashMap::new(),
             resources,
             validated_resources: std::cell::OnceCell::new(),
+            split_names: Vec::new(),
+            split_resources: Vec::new(),
+            split_archives: Vec::new(),
             next_view_id: 1,
             heap,
             arrays,
@@ -3943,7 +3949,33 @@ impl<'a> Vm<'a> {
                 (cls.clone(), "publicSourceDir".into()),
                 Value::Str(format!("/data/app/{pkg}/base.apk")),
             );
-            obj.fields.insert((cls, "flags".into()), Value::Int(0));
+            obj.fields
+                .insert((cls.clone(), "flags".into()), Value::Int(0));
+        }
+        if !self.split_names.is_empty() {
+            let names = self.split_names.clone();
+            let names_arr = self.alloc_array("[Ljava/lang/String;", names.len())?;
+            let dirs_arr = self.alloc_array("[Ljava/lang/String;", names.len())?;
+            let pub_dirs_arr = self.alloc_array("[Ljava/lang/String;", names.len())?;
+            self.arrays[names_arr].items = names.iter().map(|n| Value::Str(n.clone())).collect();
+            let dirs: Vec<Value> = names
+                .iter()
+                .map(|n| Value::Str(format!("/data/app/{pkg}/split_{n}.apk")))
+                .collect();
+            self.arrays[dirs_arr].items = dirs.clone();
+            self.arrays[pub_dirs_arr].items = dirs;
+            if let Some(obj) = self.heap.get_mut(id) {
+                obj.fields
+                    .insert((cls.clone(), "splitNames".into()), Value::Arr(names_arr));
+                obj.fields.insert(
+                    (cls.clone(), "splitSourceDirs".into()),
+                    Value::Arr(dirs_arr),
+                );
+                obj.fields.insert(
+                    (cls, "splitPublicSourceDirs".into()),
+                    Value::Arr(pub_dirs_arr),
+                );
+            }
         }
         Ok(id)
     }
@@ -9492,58 +9524,147 @@ impl<'a> Vm<'a> {
     }
 
     fn resolve_arsc_string(&self, id: u32) -> Option<Result<String, arsc_label::ArscLabelError>> {
-        Some(match self.validated_arsc()? {
-            Ok(v) => v.resolve_string(id),
-            Err(e) => Err(e),
-        })
+        let mut last = None;
+        if let Some(res) = self.validated_arsc() {
+            match res {
+                Ok(v) => match v.resolve_string(id) {
+                    Ok(s) => return Some(Ok(s)),
+                    Err(e) => last = Some(Err(e)),
+                },
+                Err(e) => last = Some(Err(e)),
+            }
+        }
+        for sr in &self.split_resources {
+            match sr.resolve_string(id) {
+                Ok(s) => return Some(Ok(s)),
+                Err(e) => {
+                    if last.is_none() {
+                        last = Some(Err(e));
+                    }
+                }
+            }
+        }
+        last
     }
 
     fn resolve_arsc_layout_path(
         &self,
         id: u32,
     ) -> Option<Result<String, arsc_label::ArscLabelError>> {
-        Some(match self.validated_arsc()? {
-            Ok(v) => v.resolve_layout_path(id),
-            Err(e) => Err(e),
-        })
+        let mut last = None;
+        if let Some(res) = self.validated_arsc() {
+            match res {
+                Ok(v) => match v.resolve_layout_path(id) {
+                    Ok(s) => return Some(Ok(s)),
+                    Err(e) => last = Some(Err(e)),
+                },
+                Err(e) => last = Some(Err(e)),
+            }
+        }
+        for sr in &self.split_resources {
+            match sr.resolve_layout_path(id) {
+                Ok(s) => return Some(Ok(s)),
+                Err(e) => {
+                    if last.is_none() {
+                        last = Some(Err(e));
+                    }
+                }
+            }
+        }
+        last
     }
 
     fn read_arsc_bool(&self, id: u32) -> Option<Result<bool, arsc_label::ArscLabelError>> {
-        Some(match self.validated_arsc()? {
-            Ok(v) => v.read_bool_resource(id),
-            Err(e) => Err(e),
-        })
+        let mut last = None;
+        if let Some(res) = self.validated_arsc() {
+            match res {
+                Ok(v) => match v.read_bool_resource(id) {
+                    Ok(b) => return Some(Ok(b)),
+                    Err(e) => last = Some(Err(e)),
+                },
+                Err(e) => last = Some(Err(e)),
+            }
+        }
+        for sr in &self.split_resources {
+            match sr.read_bool_resource(id) {
+                Ok(b) => return Some(Ok(b)),
+                Err(e) => {
+                    if last.is_none() {
+                        last = Some(Err(e));
+                    }
+                }
+            }
+        }
+        last
+    }
+
+    fn read_res_xml_any<'b>(
+        base: &'b [u8],
+        splits: &[&'b [u8]],
+        path: &str,
+    ) -> Result<std::borrow::Cow<'b, [u8]>, apk::ApkError> {
+        match apk::read_res_xml(base, path) {
+            Ok(xml) => Ok(xml),
+            Err(first_err) => {
+                for s in splits {
+                    if let Ok(xml) = apk::read_res_xml(s, path) {
+                        return Ok(xml);
+                    }
+                }
+                Err(first_err)
+            }
+        }
     }
 
     fn alloc_drawable_for_resource(&mut self, id: u32) -> Result<usize, ProbeError> {
         let mut cls = "Landroid/graphics/drawable/ColorDrawable;";
-        if id != 0
-            && let Some(Ok(v)) = self.validated_arsc()
-            && let Ok(path) = v.resolve_drawable_path(id)
-        {
-            if path.ends_with(".xml") {
-                if let Ok(xml) = apk::read_res_xml(self.archive, &path) {
-                    cls = match axml_layout::peek_root_tag(&xml).as_deref() {
-                        Some("vector" | "animated-vector") => {
-                            "Landroid/graphics/drawable/VectorDrawable;"
-                        }
-                        Some("layer-list") => "Landroid/graphics/drawable/LayerDrawable;",
-                        Some("animated-selector") => {
-                            "Landroid/graphics/drawable/AnimatedStateListDrawable;"
-                        }
-                        Some("selector") => "Landroid/graphics/drawable/StateListDrawable;",
-                        Some("ripple") => "Landroid/graphics/drawable/RippleDrawable;",
-                        Some("shape") => "Landroid/graphics/drawable/GradientDrawable;",
-                        Some("inset") => "Landroid/graphics/drawable/InsetDrawable;",
-                        Some("animation-list") => "Landroid/graphics/drawable/AnimationDrawable;",
-                        Some("bitmap" | "nine-patch") => {
-                            "Landroid/graphics/drawable/BitmapDrawable;"
-                        }
-                        _ => "Landroid/graphics/drawable/VectorDrawable;",
-                    };
+        if id != 0 {
+            let mut path = None;
+            if let Some(Ok(v)) = self.validated_arsc()
+                && let Ok(p) = v.resolve_drawable_path(id)
+            {
+                path = Some(p);
+            }
+            if path.is_none() {
+                for sr in &self.split_resources {
+                    if let Ok(p) = sr.resolve_drawable_path(id) {
+                        path = Some(p);
+                        break;
+                    }
                 }
-            } else if path.ends_with(".png") || path.ends_with(".webp") || path.ends_with(".jpg") {
-                cls = "Landroid/graphics/drawable/BitmapDrawable;";
+            }
+            if let Some(path) = path {
+                if path.ends_with(".xml") {
+                    if let Ok(xml) =
+                        Self::read_res_xml_any(self.archive, &self.split_archives, &path)
+                    {
+                        cls = match axml_layout::peek_root_tag(&xml).as_deref() {
+                            Some("vector" | "animated-vector") => {
+                                "Landroid/graphics/drawable/VectorDrawable;"
+                            }
+                            Some("layer-list") => "Landroid/graphics/drawable/LayerDrawable;",
+                            Some("animated-selector") => {
+                                "Landroid/graphics/drawable/AnimatedStateListDrawable;"
+                            }
+                            Some("selector") => "Landroid/graphics/drawable/StateListDrawable;",
+                            Some("ripple") => "Landroid/graphics/drawable/RippleDrawable;",
+                            Some("shape") => "Landroid/graphics/drawable/GradientDrawable;",
+                            Some("inset") => "Landroid/graphics/drawable/InsetDrawable;",
+                            Some("animation-list") => {
+                                "Landroid/graphics/drawable/AnimationDrawable;"
+                            }
+                            Some("bitmap" | "nine-patch") => {
+                                "Landroid/graphics/drawable/BitmapDrawable;"
+                            }
+                            _ => "Landroid/graphics/drawable/VectorDrawable;",
+                        };
+                    }
+                } else if path.ends_with(".png")
+                    || path.ends_with(".webp")
+                    || path.ends_with(".jpg")
+                {
+                    cls = "Landroid/graphics/drawable/BitmapDrawable;";
+                }
             }
         }
         self.alloc(cls)
@@ -9566,9 +9687,11 @@ impl<'a> Vm<'a> {
             return Ok(Ok(None));
         };
         let validated_res = self.validated_arsc();
+        let split_archives = &self.split_archives;
+        let split_resources = &self.split_resources;
         match layout_res {
             Ok(path) => {
-                let xml = match apk::read_res_xml(self.archive, &path) {
+                let xml = match Self::read_res_xml_any(self.archive, split_archives, &path) {
                     Ok(xml) => xml,
                     Err(e) => {
                         self.stop_at(
@@ -9583,17 +9706,27 @@ impl<'a> Vm<'a> {
                 let archive = self.archive;
                 let (tree, stubs) =
                     match axml_layout::inflate_layout_with_includes(&xml, Some(table), |inc_id| {
-                        let inc_res = match validated_res {
+                        let mut inc_res = match validated_res {
                             Some(Ok(v)) => v.resolve_layout_path(inc_id),
                             Some(Err(e)) => Err(e),
-                            None => return Ok(None),
+                            None => Err(arsc_label::ArscLabelError::NotFound),
                         };
+                        if inc_res.is_err() {
+                            for sr in split_resources {
+                                if let Ok(p) = sr.resolve_layout_path(inc_id) {
+                                    inc_res = Ok(p);
+                                    break;
+                                }
+                            }
+                        }
                         match inc_res {
-                            Ok(inc_path) => apk::read_res_xml(archive, &inc_path)
-                                .map(|c| Some(c.into_owned()))
-                                .map_err(|_| {
-                                    axml_layout::AxmlError::Format("included layout missing")
-                                }),
+                            Ok(inc_path) => {
+                                Self::read_res_xml_any(archive, split_archives, &inc_path)
+                                    .map(|c| Some(c.into_owned()))
+                                    .map_err(|_| {
+                                        axml_layout::AxmlError::Format("included layout missing")
+                                    })
+                            }
                             Err(arsc_label::ArscLabelError::NotFound) => Ok(None),
                             Err(e) => Err(axml_layout::AxmlError::Resource(e)),
                         }
@@ -15120,6 +15253,16 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Null))));
             }
+            ("Ljava/lang/ClassLoader;", "getParent", "()Ljava/lang/ClassLoader;") => {
+                let cl_id = if let Some(existing) = self.class_loader_obj {
+                    existing
+                } else {
+                    let id = self.alloc("Ljava/lang/ClassLoader;")?;
+                    self.class_loader_obj = Some(id);
+                    id
+                };
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cl_id)))));
+            }
             ("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
                 let cid = self.alloc("Ljava/lang/ClassLoader;")?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(cid)))));
@@ -17732,6 +17875,9 @@ impl<'a> Vm<'a> {
                     "hook ActivityManager.getMemoryInfo() -> 256 MiB [sandboxed]".into(),
                 );
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            ("Landroid/app/ActivityManager;", "isRunningInUserTestHarness", "()Z") => {
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
             ("Landroid/app/ActivityManager;", "setProcessStateSummary", "([B)V") => {
                 self.record_call(
@@ -28324,6 +28470,39 @@ impl<'a> Vm<'a> {
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(eq))))));
             }
+            ("Ljava/util/EnumSet;", "noneOf", "(Ljava/lang/Class;)Ljava/util/EnumSet;") => {
+                let id = self.alloc("Ljava/util/EnumSet;")?;
+                self.sets.insert(id, Vec::new());
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/util/EnumSet;", "of", _) => {
+                let id = self.alloc("Ljava/util/EnumSet;")?;
+                let mut items = Vec::new();
+                for v in args {
+                    if !v.is_null_ref() && !items.iter().any(|x: &Value| x.same_ref(v)) {
+                        items.push(v.clone());
+                    }
+                }
+                self.sets.insert(id, items);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
+            ("Ljava/util/EnumSet;", "copyOf", "(Ljava/util/Collection;)Ljava/util/EnumSet;") => {
+                let id = self.alloc("Ljava/util/EnumSet;")?;
+                let mut items = Vec::new();
+                if let Some(Value::Obj(src)) = args.first() {
+                    if let Some(s) = self.sets.get(src) {
+                        items = s.clone();
+                    } else if let Some(l) = self.lists.get(src) {
+                        for v in l {
+                            if !items.iter().any(|x: &Value| x.same_ref(v)) {
+                                items.push(v.clone());
+                            }
+                        }
+                    }
+                }
+                self.sets.insert(id, items);
+                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
+            }
             ("Ljava/util/Objects;", "toString", "(Ljava/lang/Object;)Ljava/lang/String;") => {
                 let s = match args.first() {
                     Some(v) if !v.is_null_ref() => self.value_to_java_string(v),
@@ -32852,24 +33031,30 @@ impl<'a> Vm<'a> {
         super_chain: &[String],
     ) -> ProbeReport {
         let mut id_names = HashMap::new();
-        if let (Some(tree), Some(Ok(v))) = (self.ui_tree.as_ref(), self.validated_arsc()) {
+        if let Some(tree) = self.ui_tree.as_ref() {
+            let base_v = self.validated_arsc().and_then(Result::ok);
             fn collect_id_names(
                 node: &axml_layout::InflatedNode,
-                v: &arsc_label::ValidatedArsc<'_>,
+                base_v: Option<&arsc_label::ValidatedArsc<'_>>,
+                splits: &[arsc_label::ValidatedArsc<'_>],
                 out: &mut HashMap<u32, String>,
             ) {
                 if let Some(id) = node.id
                     && out.len() < 512
                     && !out.contains_key(&id)
-                    && let Some(name) = v.resolve_entry_name(id)
                 {
-                    out.insert(id, name);
+                    let resolved = base_v
+                        .and_then(|v| v.resolve_entry_name(id))
+                        .or_else(|| splits.iter().find_map(|sr| sr.resolve_entry_name(id)));
+                    if let Some(name) = resolved {
+                        out.insert(id, name);
+                    }
                 }
                 for child in &node.children {
-                    collect_id_names(child, v, out);
+                    collect_id_names(child, base_v, splits, out);
                 }
             }
-            collect_id_names(tree, &v, &mut id_names);
+            collect_id_names(tree, base_v.as_ref(), &self.split_resources, &mut id_names);
         }
         ProbeReport {
             package: self.package.clone(),
@@ -33250,6 +33435,132 @@ impl ProbeSession {
                 let boot_res = (|| -> Result<(), ProbeError> {
                     if fuel == 0 || fuel > MAX_FUEL {
                         return err("fuel must be between 1 and 1000000");
+                    }
+                    if !archive_has_entry(&archive, b"AndroidManifest.xml") {
+                        let bundle = load_xapk_bundle(&archive)?;
+                        let mut dex_sets = Vec::new();
+                        if let Ok(s) = DexSet::load(&bundle.base_apk) {
+                            dex_sets.push(s);
+                        }
+                        for (_, sbytes) in &bundle.splits {
+                            if let Ok(s) = DexSet::load(sbytes) {
+                                dex_sets.push(s);
+                            }
+                        }
+                        let mut images = Vec::new();
+                        let mut next_ord = 1u32;
+                        for ds in &dex_sets {
+                            for unit in ds.units() {
+                                images.push(DexImage::parse(next_ord, unit.bytes.as_ref())?);
+                                next_ord += 1;
+                            }
+                        }
+                        let base_resources = apk::read_optional_resource_table(&bundle.base_apk)
+                            .map_err(|e| ProbeError(format!("base resources.arsc: {e}")))?;
+                        let mut split_res_raw = Vec::new();
+                        for (sname, sbytes) in &bundle.splits {
+                            if let Ok(Some(t)) = apk::read_optional_resource_table(sbytes) {
+                                split_res_raw.push((sname.clone(), t));
+                            }
+                        }
+                        let mut split_resources = Vec::new();
+                        for (_, raw) in &split_res_raw {
+                            if let Ok(v) = arsc_label::ValidatedArsc::new(raw) {
+                                split_resources.push(v);
+                            }
+                        }
+                        let split_names: Vec<String> =
+                            bundle.splits.iter().map(|(n, _)| n.clone()).collect();
+                        let split_archives: Vec<&[u8]> =
+                            bundle.splits.iter().map(|(_, b)| b.as_slice()).collect();
+                        let base_xml = apk::read_manifest(&bundle.base_apk)
+                            .map_err(|e| ProbeError(format!("base manifest ZIP: {e}")))?;
+                        let base_info = manifest::inspect_manifest(&base_xml)
+                            .map_err(|e| ProbeError(format!("base manifest parse: {e}")))?;
+                        let mut launcher = base_info.launcher;
+                        if launcher.is_none() {
+                            for (_, sbytes) in &bundle.splits {
+                                if let Ok(sxml) = apk::read_manifest(sbytes)
+                                    && let Ok(sinfo) = manifest::inspect_manifest(&sxml)
+                                    && let Some(l) = sinfo.launcher
+                                {
+                                    launcher = Some(l);
+                                    break;
+                                }
+                            }
+                        }
+                        let launcher = launcher.ok_or_else(|| {
+                            ProbeError("no MAIN/LAUNCHER Activity in bundle".into())
+                        })?;
+                        let (mut vm, launcher, launcher_unit, super_chain) = boot_vm_lifecycle_ext(
+                            &bundle.base_apk,
+                            &base_xml,
+                            &base_info.package,
+                            &launcher,
+                            &images,
+                            base_resources,
+                            split_names,
+                            split_resources,
+                            split_archives,
+                            fuel,
+                            ProbeConfig::default(),
+                        )?;
+                        let initial =
+                            vm.build_report(&launcher, images.len(), launcher_unit, &super_chain);
+                        if init_tx.send(Ok(initial)).is_err() {
+                            return Ok(());
+                        }
+                        while let Ok(cmd) = cmd_rx.recv() {
+                            match cmd {
+                                SessionCmd::ClickView {
+                                    view_obj,
+                                    res_id,
+                                    step_fuel,
+                                    reply,
+                                } => {
+                                    let res = vm
+                                        .dispatch_live_click(view_obj, res_id, step_fuel)
+                                        .map(|handled| {
+                                            (
+                                                handled,
+                                                vm.build_report(
+                                                    &launcher,
+                                                    images.len(),
+                                                    launcher_unit,
+                                                    &super_chain,
+                                                ),
+                                            )
+                                        });
+                                    let _ = reply.send(res);
+                                }
+                                SessionCmd::InputText {
+                                    view_obj,
+                                    res_id,
+                                    text,
+                                    submit,
+                                    step_fuel,
+                                    reply,
+                                } => {
+                                    let res = vm
+                                        .dispatch_live_text(
+                                            view_obj, res_id, text, submit, step_fuel,
+                                        )
+                                        .map(|handled| {
+                                            (
+                                                handled,
+                                                vm.build_report(
+                                                    &launcher,
+                                                    images.len(),
+                                                    launcher_unit,
+                                                    &super_chain,
+                                                ),
+                                            )
+                                        });
+                                    let _ = reply.send(res);
+                                }
+                            }
+                        }
+                        return Ok(());
                     }
                     let set =
                         DexSet::load(&archive).map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
@@ -36026,6 +36337,126 @@ impl<'a> crate::bionic_jni_bridge::JniHostCallbacks for Vm<'a> {
     }
 }
 
+struct LoadedBundle {
+    base_apk: Vec<u8>,
+    splits: Vec<(String, Vec<u8>)>,
+}
+
+fn read_zip_entries_apk(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ProbeError> {
+    const MAX_INNER_APKS: usize = 32;
+    const MAX_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
+    let last = archive
+        .len()
+        .checked_sub(22)
+        .ok_or_else(|| ProbeError("bundle too short".into()))?;
+    let mut eocd = None;
+    for i in (last.saturating_sub(65_535)..=last).rev() {
+        if &archive[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([archive[i + 20], archive[i + 21]]) as usize;
+            if i + 22 + comment_len == archive.len() {
+                eocd = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd.ok_or_else(|| ProbeError("bundle EOCD not found".into()))?;
+    let cd_size = u32::from_le_bytes(archive[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(archive[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let cd_end = cd_off
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| ProbeError("bundle central directory out of range".into()))?;
+    let mut p = cd_off;
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    while p + 46 <= cd_end {
+        if &archive[p..p + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([archive[p + 10], archive[p + 11]]);
+        let comp_sz = u32::from_le_bytes(archive[p + 20..p + 24].try_into().unwrap()) as usize;
+        let uncomp_sz = u32::from_le_bytes(archive[p + 24..p + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes([archive[p + 28], archive[p + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[p + 30], archive[p + 31]]) as usize;
+        let comm_len = u16::from_le_bytes([archive[p + 32], archive[p + 33]]) as usize;
+        let lfh_off = u32::from_le_bytes(archive[p + 42..p + 46].try_into().unwrap()) as usize;
+        let rec_end = p + 46 + name_len + extra_len + comm_len;
+        if rec_end > cd_end {
+            break;
+        }
+        let name = std::str::from_utf8(&archive[p + 46..p + 46 + name_len])
+            .unwrap_or("")
+            .to_owned();
+        if name.ends_with(".apk") {
+            if out.len() >= MAX_INNER_APKS {
+                return err("bundle exceeds maximum inner APK count (32)");
+            }
+            total = total
+                .checked_add(uncomp_sz)
+                .filter(|&t| t <= MAX_BUNDLE_BYTES)
+                .ok_or_else(|| ProbeError("bundle uncompressed APKs exceed 512 MiB".into()))?;
+            if lfh_off + 30 > archive.len() || &archive[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+                return err("invalid inner APK local file header");
+            }
+            let ln = u16::from_le_bytes([archive[lfh_off + 26], archive[lfh_off + 27]]) as usize;
+            let le = u16::from_le_bytes([archive[lfh_off + 28], archive[lfh_off + 29]]) as usize;
+            let data_start = lfh_off + 30 + ln + le;
+            let data_end = data_start
+                .checked_add(comp_sz)
+                .filter(|&e| e <= archive.len())
+                .ok_or_else(|| ProbeError("inner APK data out of bounds".into()))?;
+            let raw = &archive[data_start..data_end];
+            let bytes = match method {
+                0 => raw.to_vec(),
+                8 => crate::deflate::inflate_raw(raw, uncomp_sz)
+                    .map_err(|e| ProbeError(format!("inflate inner APK {name}: {e:?}")))?,
+                other => return err(format!("unsupported ZIP method {other} for {name}")),
+            };
+            out.push((name, bytes));
+        }
+        p = rec_end;
+    }
+    Ok(out)
+}
+
+fn load_xapk_bundle(archive: &[u8]) -> Result<LoadedBundle, ProbeError> {
+    let inner = read_zip_entries_apk(archive)?;
+    if inner.is_empty() {
+        return err("bundle contains no inner .apk files");
+    }
+    let mut base_apk: Option<(String, Vec<u8>)> = None;
+    let mut splits: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pkg_name: Option<String> = None;
+    for (entry_name, bytes) in inner {
+        let xml = apk::read_manifest(&bytes)
+            .map_err(|e| ProbeError(format!("split {entry_name} manifest ZIP: {e}")))?;
+        let (pkg, split) = manifest::inspect_split_manifest_name(&xml)
+            .map_err(|e| ProbeError(format!("split {entry_name} manifest parse: {e}")))?;
+        if let Some(ref existing) = pkg_name {
+            if existing != &pkg {
+                return err(format!(
+                    "bundle package mismatch: {existing} vs {pkg} in {entry_name}"
+                ));
+            }
+        } else {
+            pkg_name = Some(pkg);
+        }
+        match split {
+            None => {
+                if base_apk.is_some() {
+                    return err("bundle contains multiple base APKs");
+                }
+                base_apk = Some((entry_name, bytes));
+            }
+            Some(split_name) => {
+                splits.push((split_name, bytes));
+            }
+        }
+    }
+    let (_, base_apk) = base_apk.ok_or_else(|| ProbeError("bundle missing base APK".into()))?;
+    Ok(LoadedBundle { base_apk, splits })
+}
+
 fn run_apk_probe_inner(
     archive: &[u8],
     fuel: u64,
@@ -36033,6 +36464,10 @@ fn run_apk_probe_inner(
 ) -> Result<ProbeReport, ProbeError> {
     if fuel == 0 || fuel > MAX_FUEL {
         return err("fuel must be between 1 and 1000000");
+    }
+    if !archive_has_entry(archive, b"AndroidManifest.xml") {
+        let bundle = load_xapk_bundle(archive)?;
+        return run_bundle_probe_inner(&bundle, fuel, config);
     }
     let set = DexSet::load(archive).map_err(|e| ProbeError(format!("DexSet: {e:?}")))?;
     let mut images = Vec::with_capacity(set.units().len());
@@ -36044,6 +36479,299 @@ fn run_apk_probe_inner(
     let (vm, launcher, launcher_unit, super_chain) =
         boot_vm_lifecycle(archive, &images, resources, fuel, config)?;
     Ok(vm.build_report(&launcher, images.len(), launcher_unit, &super_chain))
+}
+
+fn run_bundle_probe_inner(
+    bundle: &LoadedBundle,
+    fuel: u64,
+    config: ProbeConfig,
+) -> Result<ProbeReport, ProbeError> {
+    let mut dex_sets = Vec::new();
+    if let Ok(s) = DexSet::load(&bundle.base_apk) {
+        dex_sets.push(s);
+    }
+    for (_, sbytes) in &bundle.splits {
+        if let Ok(s) = DexSet::load(sbytes) {
+            dex_sets.push(s);
+        }
+    }
+    let mut images = Vec::new();
+    let mut next_ord = 1u32;
+    for ds in &dex_sets {
+        for unit in ds.units() {
+            images.push(DexImage::parse(next_ord, unit.bytes.as_ref())?);
+            next_ord += 1;
+        }
+    }
+    let base_resources = apk::read_optional_resource_table(&bundle.base_apk)
+        .map_err(|e| ProbeError(format!("base resources.arsc: {e}")))?;
+    let mut split_res_raw = Vec::new();
+    for (sname, sbytes) in &bundle.splits {
+        if let Ok(Some(t)) = apk::read_optional_resource_table(sbytes) {
+            split_res_raw.push((sname.clone(), t));
+        }
+    }
+    let mut split_resources = Vec::new();
+    for (_, raw) in &split_res_raw {
+        if let Ok(v) = arsc_label::ValidatedArsc::new(raw) {
+            split_resources.push(v);
+        }
+    }
+    let split_names: Vec<String> = bundle.splits.iter().map(|(n, _)| n.clone()).collect();
+    let split_archives: Vec<&[u8]> = bundle.splits.iter().map(|(_, b)| b.as_slice()).collect();
+    // Resolve launcher from base or feature split manifests.
+    let base_xml = apk::read_manifest(&bundle.base_apk)
+        .map_err(|e| ProbeError(format!("base manifest ZIP: {e}")))?;
+    let base_info = manifest::inspect_manifest(&base_xml)
+        .map_err(|e| ProbeError(format!("base manifest parse: {e}")))?;
+    let mut launcher = base_info.launcher;
+    if launcher.is_none() {
+        for (sname, sbytes) in &bundle.splits {
+            if let Ok(sxml) = apk::read_manifest(sbytes)
+                && let Ok(sinfo) = manifest::inspect_manifest(&sxml)
+                && let Some(l) = sinfo.launcher
+            {
+                launcher = Some(l);
+                let _ = sname;
+                break;
+            }
+        }
+    }
+    let launcher =
+        launcher.ok_or_else(|| ProbeError("no MAIN/LAUNCHER Activity in bundle".into()))?;
+    let (vm, launcher_out, launcher_unit, super_chain) = boot_vm_lifecycle_ext(
+        &bundle.base_apk,
+        &base_xml,
+        &base_info.package,
+        &launcher,
+        &images,
+        base_resources,
+        split_names,
+        split_resources,
+        split_archives,
+        fuel,
+        config,
+    )?;
+    Ok(vm.build_report(&launcher_out, images.len(), launcher_unit, &super_chain))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boot_vm_lifecycle_ext<'a>(
+    archive: &'a [u8],
+    xml: &[u8],
+    package: &str,
+    launcher: &str,
+    images: &'a [DexImage<'a>],
+    resources: Option<&'a [u8]>,
+    split_names: Vec<String>,
+    split_resources: Vec<arsc_label::ValidatedArsc<'a>>,
+    split_archives: Vec<&'a [u8]>,
+    fuel: u64,
+    config: ProbeConfig,
+) -> Result<(Vm<'a>, String, u32, Vec<String>), ProbeError> {
+    let launcher_desc = format!("L{};", launcher.replace('.', "/"));
+    let mut vm = Vm::new(package.to_owned(), archive, images, resources, fuel)?;
+    vm.split_names = split_names;
+    vm.split_resources = split_resources;
+    vm.split_archives = split_archives;
+    let _ = xml;
+    #[cfg(test)]
+    {
+        vm.owned_garden_jlong = config;
+    }
+    #[cfg(not(test))]
+    let _ = config;
+    let Some(&owner) = vm.class_owner.get(&launcher_desc) else {
+        return err(format!(
+            "launcher class not defined in DEX: {launcher_desc}"
+        ));
+    };
+    let launcher_unit = images[owner].ordinal;
+    let mut super_chain = vec![launcher_desc.clone()];
+    let mut cur = vm.superclass_of(&launcher_desc);
+    for _ in 0..32 {
+        let Some(sup) = cur else { break };
+        super_chain.push(sup.to_owned());
+        cur = vm.superclass_of(sup);
+    }
+    let app_name = manifest::application_name(xml)
+        .map_err(|e| ProbeError(format!("manifest application parse: {e}")))?;
+    let mut app_ok = true;
+    if let Some(app_cls) = app_name {
+        let app_desc = format!("L{};", app_cls.replace('.', "/"));
+        if vm.class_owner.contains_key(&app_desc) {
+            let app_obj = vm.alloc(&app_desc)?;
+            vm.application_obj = Some(app_obj);
+            let base_ctx = vm.alloc("Landroid/content/Context;")?;
+            vm.record_call(format!("lifecycle Application {app_cls} -> obj#{app_obj}"));
+            let app_clinit = vm.ensure_clinit(&app_desc, &app_desc, "<app-entry>", 0, 0)?;
+            let app_init_sig = MethodSig {
+                class: app_desc.clone(),
+                name: "<init>".into(),
+                proto: "()V".into(),
+            };
+            let app_init_out = match app_clinit {
+                CallOutcome::Returned(_) => vm.invoke(
+                    &app_desc,
+                    "<app-entry>",
+                    0,
+                    0x70,
+                    &app_init_sig,
+                    &[Value::Obj(app_obj)],
+                    0,
+                )?,
+                other => other,
+            };
+            let app_attach_out = match app_init_out {
+                CallOutcome::Returned(_) => {
+                    if vm
+                        .resolve_virtual(
+                            &app_desc,
+                            "attachBaseContext",
+                            "(Landroid/content/Context;)V",
+                        )?
+                        .is_some()
+                    {
+                        let sig = MethodSig {
+                            class: app_desc.clone(),
+                            name: "attachBaseContext".into(),
+                            proto: "(Landroid/content/Context;)V".into(),
+                        };
+                        vm.invoke(
+                            &app_desc,
+                            "<app-entry>",
+                            0,
+                            0x6e,
+                            &sig,
+                            &[Value::Obj(app_obj), Value::Obj(base_ctx)],
+                            0,
+                        )?
+                    } else {
+                        CallOutcome::Returned(None)
+                    }
+                }
+                other => other,
+            };
+            let app_create_out = match app_attach_out {
+                CallOutcome::Returned(_) => {
+                    if vm.resolve_virtual(&app_desc, "onCreate", "()V")?.is_some() {
+                        let sig = MethodSig {
+                            class: app_desc.clone(),
+                            name: "onCreate".into(),
+                            proto: "()V".into(),
+                        };
+                        vm.invoke(
+                            &app_desc,
+                            "<app-entry>",
+                            0,
+                            0x6e,
+                            &sig,
+                            &[Value::Obj(app_obj)],
+                            0,
+                        )?
+                    } else {
+                        CallOutcome::Returned(None)
+                    }
+                }
+                other => other,
+            };
+            app_ok = matches!(app_create_out, CallOutcome::Returned(_));
+        }
+    }
+    if app_ok {
+        let obj = vm.alloc(&launcher_desc)?;
+        vm.activity_obj = Some(obj);
+        let init_out = match vm.ensure_clinit(&launcher_desc, &launcher_desc, "<entry>", 0, 0)? {
+            CallOutcome::Returned(_) => {
+                let init_sig = MethodSig {
+                    class: launcher_desc.clone(),
+                    name: "<init>".into(),
+                    proto: "()V".into(),
+                };
+                vm.invoke(
+                    &launcher_desc,
+                    "<entry>",
+                    0,
+                    0x70,
+                    &init_sig,
+                    &[Value::Obj(obj)],
+                    0,
+                )?
+            }
+            other => other,
+        };
+        let create_out = match init_out {
+            CallOutcome::Returned(_) => {
+                if vm
+                    .resolve_virtual(&launcher_desc, "onCreate", "(Landroid/os/Bundle;)V")?
+                    .is_some()
+                {
+                    let sig = MethodSig {
+                        class: launcher_desc.clone(),
+                        name: "onCreate".into(),
+                        proto: "(Landroid/os/Bundle;)V".into(),
+                    };
+                    vm.invoke(
+                        &launcher_desc,
+                        "<entry>",
+                        0,
+                        0x6e,
+                        &sig,
+                        &[Value::Obj(obj), Value::Null],
+                        0,
+                    )?
+                } else {
+                    CallOutcome::Returned(None)
+                }
+            }
+            other => other,
+        };
+        if matches!(create_out, CallOutcome::Returned(_)) {
+            if vm
+                .resolve_virtual(&launcher_desc, "onStart", "()V")?
+                .is_some()
+            {
+                let sig = MethodSig {
+                    class: launcher_desc.clone(),
+                    name: "onStart".into(),
+                    proto: "()V".into(),
+                };
+                let _ = vm.invoke(
+                    &launcher_desc,
+                    "<entry>",
+                    0,
+                    0x6e,
+                    &sig,
+                    &[Value::Obj(obj)],
+                    0,
+                )?;
+            }
+            if vm.stop.is_none()
+                && vm
+                    .resolve_virtual(&launcher_desc, "onResume", "()V")?
+                    .is_some()
+            {
+                let sig = MethodSig {
+                    class: launcher_desc.clone(),
+                    name: "onResume".into(),
+                    proto: "()V".into(),
+                };
+                let _ = vm.invoke(
+                    &launcher_desc,
+                    "<entry>",
+                    0,
+                    0x6e,
+                    &sig,
+                    &[Value::Obj(obj)],
+                    0,
+                )?;
+            }
+            if vm.stop.is_none() {
+                let _ = vm.pump_ui_runnables();
+            }
+        }
+    }
+    Ok((vm, launcher.to_owned(), launcher_unit, super_chain))
 }
 
 fn boot_vm_lifecycle<'a>(

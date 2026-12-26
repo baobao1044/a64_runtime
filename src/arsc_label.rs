@@ -474,19 +474,39 @@ impl<'a> ValidatedArsc<'a> {
             if chunk.kind != TYPE || chunk.header < 24 || chunk.bytes[8] != type_id {
                 continue;
             }
-            if chunk.bytes[9] != 0 || u16_at(chunk.bytes, 10).ok()? != 0 {
+            let tflags = chunk.bytes[9];
+            if !matches!(tflags, 0 | 1) || u16_at(chunk.bytes, 10).ok()? != 0 {
                 continue;
             }
             let count = word(chunk.bytes, 12).ok()?;
-            if entry >= count {
-                continue;
-            }
             let data_start = word(chunk.bytes, 16).ok()?;
-            let raw = u32_at(chunk.bytes, chunk.header + entry * 4).ok()?;
-            if raw == NO_ENTRY {
-                continue;
-            }
-            let off = usize::try_from(raw).ok()?;
+            let off = if tflags == 0 {
+                if entry >= count {
+                    continue;
+                }
+                let raw = u32_at(chunk.bytes, chunk.header + entry * 4).ok()?;
+                if raw == NO_ENTRY {
+                    continue;
+                }
+                usize::try_from(raw).ok()?
+            } else {
+                let mut found = None;
+                for i in 0..count {
+                    let rec = chunk
+                        .bytes
+                        .get(chunk.header + i * 4..chunk.header + i * 4 + 4)?;
+                    let idx = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+                    let off4 = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+                    if idx == entry {
+                        found = Some(off4 * 4);
+                        break;
+                    }
+                }
+                match found {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
             let record = chunk
                 .bytes
                 .get(data_start..)?
@@ -679,6 +699,8 @@ fn resolve_entry_inner(
             }
             let mut spec = None;
             let mut default_ty = None;
+            let mut en_tys = Vec::new();
+            let mut other_tys = Vec::new();
             while p < b.len() {
                 let chunk = Chunk::take(b, &mut p)?;
                 match chunk.kind {
@@ -701,7 +723,11 @@ fn resolve_entry_inner(
                             return Err(Format("type header too short"));
                         }
                         if chunk.bytes[8] == type_id {
-                            if chunk.bytes[9] != 0 || u16_at(chunk.bytes, 10)? != 0 {
+                            let tflags = chunk.bytes[9];
+                            if u16_at(chunk.bytes, 10)? != 0
+                                || (!prevalidated && tflags != 0)
+                                || (prevalidated && !matches!(tflags, 0 | 1))
+                            {
                                 return Err(Unsupported(
                                     "sparse, short-offset, or other dense type flags",
                                 ));
@@ -718,6 +744,12 @@ fn resolve_entry_inner(
                                     return Err(Format("duplicate default configuration for type"));
                                 }
                                 default_ty = Some(chunk);
+                            } else if prevalidated {
+                                if chunk.bytes.get(28..30) == Some(b"en") {
+                                    en_tys.push(chunk);
+                                } else {
+                                    other_tys.push(chunk);
+                                }
                             }
                         }
                     }
@@ -725,7 +757,59 @@ fn resolve_entry_inner(
                     _ => return Err(Unsupported("additional package chunks")),
                 }
             }
-            (spec.ok_or(NotFound)?, default_ty.ok_or(NotFound)?, type_id)
+            let spec = spec.ok_or(NotFound)?;
+            if prevalidated {
+                let count = word(spec.bytes, 12)?;
+                if count > MAX_ENTRIES {
+                    return Err(Limit("entry count"));
+                }
+                if count == 0 || spec.bytes.len() != spec.header + count * 4 {
+                    return Err(Format("type specification length/count"));
+                }
+                if pkg != package_id || type_id == 0 || entry >= count {
+                    return Err(NotFound);
+                }
+                let mut resolved = None;
+                for cand_ty in default_ty
+                    .into_iter()
+                    .chain(en_tys.into_iter())
+                    .chain(other_tys.into_iter())
+                {
+                    match entry_value_fast(
+                        cand_ty,
+                        type_id,
+                        count,
+                        keys.count,
+                        global.count,
+                        entry,
+                        expected_type == "id",
+                        expected_type == "bool",
+                    )? {
+                        Some(v) => {
+                            resolved = Some(v);
+                            break;
+                        }
+                        None => continue,
+                    }
+                }
+                match resolved.ok_or(NotFound)? {
+                    EntryVal::Str(index) => return global.get(index).map(ResolvedEntry::Text),
+                    EntryVal::Bool(b) => return Ok(ResolvedEntry::Bool(b)),
+                    EntryVal::DeclaredId => return Ok(ResolvedEntry::DeclaredId),
+                    EntryVal::Ref(target) => {
+                        if visited.contains(&target) {
+                            return Err(Format("cyclic resource reference"));
+                        }
+                        if hops >= MAX_REF_DEPTH {
+                            return Err(Limit("resource reference depth"));
+                        }
+                        visited.push(target);
+                        current_id = target;
+                        continue;
+                    }
+                }
+            }
+            (spec, default_ty.ok_or(NotFound)?, type_id)
         };
         let count = word(spec.bytes, 12)?;
         if count > MAX_ENTRIES {
@@ -775,6 +859,107 @@ enum EntryVal {
     Bool(bool),
     Ref(u32),
     DeclaredId,
+}
+
+/// Direct single-entry lookup for `ValidatedArsc` supporting dense (`flags = 0`)
+/// and sparse (`flags = 1`, `FLAG_SPARSE`) `ResTable_type` chunks while skipping
+/// unrelated sibling `FLAG_COMPLEX` entries.
+#[allow(clippy::too_many_arguments)]
+fn entry_value_fast(
+    ty: Chunk<'_>,
+    expected_type_id: u8,
+    spec_count: usize,
+    key_count: usize,
+    global_count: usize,
+    wanted: usize,
+    declared_ids: bool,
+    allow_bool: bool,
+) -> R<Option<EntryVal>> {
+    let b = ty.bytes;
+    if ty.header < 24 || b[8] != expected_type_id || u16_at(b, 10)? != 0 {
+        return Err(Unsupported(
+            "sparse, short-offset, or other dense type flags",
+        ));
+    }
+    let tflags = b[9];
+    let entry_count = word(b, 12)?;
+    let data_start = word(b, 16)?;
+    if data_start != ty.header + entry_count * 4 || data_start > b.len() {
+        return Err(Format("resource data boundary"));
+    }
+    let off = if tflags == 0 {
+        if entry_count != spec_count || wanted >= entry_count {
+            return Ok(None);
+        }
+        let raw = u32_at(b, ty.header + wanted * 4)?;
+        if raw == NO_ENTRY {
+            return Ok(None);
+        }
+        usize::try_from(raw).map_err(|_| Limit("entry offset"))?
+    } else if tflags == 1 {
+        let mut found = None;
+        for i in 0..entry_count {
+            let rec = at(b, ty.header + i * 4, 4)?;
+            let idx = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+            let off4 = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+            if idx == wanted {
+                found = Some(off4 * 4);
+                break;
+            }
+        }
+        let Some(v) = found else {
+            return Ok(None);
+        };
+        v
+    } else {
+        return Err(Unsupported(
+            "sparse, short-offset, or other dense type flags",
+        ));
+    };
+    if !off.is_multiple_of(4) {
+        return Err(Format("unaligned resource entry"));
+    }
+    let data = &b[data_start..];
+    let record = at(data, off, 16)?;
+    let flags = u16_at(record, 2)?;
+    let allowed_flags = if declared_ids {
+        0x0002 | 0x0004
+    } else {
+        0x0002
+    };
+    if flags & !allowed_flags != 0 {
+        return Err(Unsupported("complex, compact, or other entry flags"));
+    }
+    if u16_at(record, 0)? != 8 || word(record, 4)? >= key_count {
+        return Err(Format("resource entry header or key index"));
+    }
+    if u16_at(record, 8)? != 8 || record[10] != 0 {
+        return Err(Format("resource value header"));
+    }
+    if declared_ids {
+        if record[11] != 0x12 || u32_at(record, 12)? != 0 {
+            return Err(Unsupported("resource value is not a declared view ID"));
+        }
+        return Ok(Some(EntryVal::DeclaredId));
+    }
+    match record[11] {
+        0x12 if allow_bool => Ok(Some(EntryVal::Bool(u32_at(record, 12)? != 0))),
+        3 => {
+            let index = word(record, 12)?;
+            if index >= global_count {
+                return Err(Format("resource value string index"));
+            }
+            Ok(Some(EntryVal::Str(index)))
+        }
+        1 => {
+            let target = u32_at(record, 12)?;
+            if target >> 24 == 0 || (target >> 16) & 0xff == 0 {
+                return Err(Unsupported("resource value is not TYPE_STRING"));
+            }
+            Ok(Some(EntryVal::Ref(target)))
+        }
+        _ => Err(Unsupported("resource value is not TYPE_STRING")),
+    }
 }
 
 /// Validate every offset and record in the accepted dense type. Holes use

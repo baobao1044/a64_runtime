@@ -5040,6 +5040,66 @@ impl BionicJniBridge {
                 "AMEDIAFORMAT_KEY_COLOR_RANGE".to_owned(),
                 MEDIA_KEY_BASE + 416,
             ),
+            ("AMEDIAFORMAT_KEY_IS_ADTS".to_owned(), MEDIA_KEY_BASE + 440),
+            (
+                "AMEDIAFORMAT_KEY_MAX_INPUT_SIZE".to_owned(),
+                MEDIA_KEY_BASE + 464,
+            ),
+            ("getgid".to_owned(), TrapId::Getuid.stub_addr()),
+            ("getegid".to_owned(), TrapId::Getuid.stub_addr()),
+            (
+                "AIBinder_getCallingPid".to_owned(),
+                TrapId::Getpid.stub_addr(),
+            ),
+            (
+                "AParcel_writeBool".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAssetManager_openDir".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "AAssetDir_getNextFileName".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            ("AAssetDir_close".to_owned(), TrapId::ReturnZero.stub_addr()),
+            (
+                "ASensorManager_getInstanceForPackage".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASensorManager_getDefaultSensor".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASensorManager_createEventQueue".to_owned(),
+                TrapId::ReturnZero.stub_addr(),
+            ),
+            (
+                "ASensorManager_destroyEventQueue".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASensorEventQueue_enableSensor".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASensorEventQueue_disableSensor".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASensorEventQueue_setEventRate".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASensorEventQueue_getEvents".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
+            (
+                "ASensor_getMinDelay".to_owned(),
+                TrapId::ReturnNeg1.stub_addr(),
+            ),
             (
                 "_ZTHN2v88internal12trap_handler16TrapHandlerGuard10is_active_E".to_owned(),
                 TrapId::ReturnZero.stub_addr(),
@@ -6207,6 +6267,8 @@ impl BionicJniBridge {
             (368, b"color-standard\0"),
             (392, b"color-transfer\0"),
             (416, b"color-range\0"),
+            (440, b"is-adts\0"),
+            (464, b"max-input-size\0"),
         ];
         for (off, s) in media_keys {
             ndk_const[0x100 + *off..0x100 + *off + s.len()].copy_from_slice(s);
