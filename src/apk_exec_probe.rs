@@ -3136,8 +3136,16 @@ impl<'a> Vm<'a> {
         } else if aa.is_wide {
             aa.wide_items == bb.wide_items
         } else {
+            // Float.equals treats all NaNs alike but distinguishes signed zeros.
+            // https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/Arrays.html#equals(float[],float[])
+            let floats = aa.desc == "[F" && bb.desc == "[F";
             aa.items.len() == bb.items.len()
-                && aa.items.iter().zip(&bb.items).all(|(x, y)| x.same_ref(y))
+                && aa.items.iter().zip(&bb.items).all(|(x, y)| {
+                    x.same_ref(y)
+                        || (floats
+                            && f32::from_bits(x.as_i32() as u32).is_nan()
+                            && f32::from_bits(y.as_i32() as u32).is_nan())
+                })
         };
         CallOutcome::Returned(Some(Value::Int(i32::from(eq))))
     }
@@ -38331,6 +38339,28 @@ mod tests {
         assert_eq!(call("hasExtra", has, &named), Some(Value::Int(1)));
         assert_eq!(call("removeExtra", remove, &named), None);
         assert_eq!(call("hasExtra", has, &named), Some(Value::Int(0)));
+    }
+
+    #[test]
+    fn arrays_equals_unifies_float_nans_but_distinguishes_signed_zeros() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        for (desc, x, y, expected) in [
+            ("[F", 0x7fc0_0001u32, 0xffc0_0002u32, 1),
+            ("[F", 0x7fc0_0001, f32::INFINITY.to_bits(), 0),
+            ("[F", 0, (-0.0f32).to_bits(), 0),
+            ("[I", 0x7fc0_0001, 0xffc0_0002, 0),
+        ] {
+            let args = [x, y].map(|bits| {
+                let id = vm.alloc_array(desc, 1).unwrap();
+                vm.arrays[id].items[0] = Value::Int(bits as i32);
+                Value::Arr(id)
+            });
+            let CallOutcome::Returned(Some(Value::Int(result))) = vm.handle_arrays_equals(&args)
+            else {
+                panic!("expected boolean result");
+            };
+            assert_eq!(result, expected, "{desc}: {x:x} vs {y:x}");
+        }
     }
 
     #[test]
