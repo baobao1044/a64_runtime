@@ -2107,6 +2107,15 @@ impl<'a> Vm<'a> {
         Ok(obj_id)
     }
 
+    fn detach_view_child(&mut self, cid: usize) {
+        if let Some(child) = self.heap.get_mut(cid) {
+            child
+                .fields
+                .remove(&("Landroid/view/View;".into(), "parent".into()));
+        }
+        self.mark_subtree_attached(cid, false);
+    }
+
     fn mark_subtree_attached(&mut self, root_id: usize, attached: bool) {
         let mut stack = vec![root_id];
         let mut visited = std::collections::HashSet::new();
@@ -11380,25 +11389,44 @@ impl<'a> Vm<'a> {
                             if let Some(&Value::Obj(cid)) = args.get(1)
                                 && pid != cid
                             {
-                                if let Some(cobj) = self.heap.get_mut(cid) {
-                                    cobj.fields.insert(
-                                        ("Landroid/view/View;".to_owned(), "parent".into()),
-                                        Value::Obj(pid),
-                                    );
+                                // https://developer.android.com/reference/android/view/ViewGroup
+                                // The two-int overload takes width and height, not an index.
+                                let idx = match sig.proto.as_str() {
+                                    "(Landroid/view/View;I)V"
+                                    | "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V" => {
+                                        args.get(2).map_or(-1, Value::as_i32)
+                                    }
+                                    _ => -1,
+                                };
+                                let parent_key = ("Landroid/view/View;".into(), "parent".into());
+                                let Some(child) = self.heap.get_mut(cid) else {
+                                    return err("invalid child");
+                                };
+                                // Inflation can store a root hint without adding the child.
+                                if let Some(Value::Obj(old)) = child.fields.get(&parent_key)
+                                    && self
+                                        .view_children
+                                        .get(old)
+                                        .is_some_and(|v| v.contains(&cid))
+                                {
+                                    return Ok(Some(CallOutcome::Thrown(self.alloc_exception(
+                                        "Ljava/lang/IllegalStateException;",
+                                        "The child already has a parent",
+                                    )?)));
                                 }
                                 let list = self.view_children.entry(pid).or_default();
-                                if list.len() < MAX_COLLECTION_ITEMS && !list.contains(&cid) {
-                                    if sig.proto.starts_with("(Landroid/view/View;I") {
-                                        let idx = args.get(2).map_or(-1, Value::as_i32);
-                                        if idx >= 0 && (idx as usize) <= list.len() {
-                                            list.insert(idx as usize, cid);
-                                        } else {
-                                            list.push(cid);
-                                        }
-                                    } else {
-                                        list.push(cid);
-                                    }
+                                let index = usize::try_from(idx).unwrap_or(list.len());
+                                if index > list.len() {
+                                    return Ok(Some(CallOutcome::Thrown(self.alloc_exception(
+                                        "Ljava/lang/IndexOutOfBoundsException;",
+                                        "Child index exceeds child count",
+                                    )?)));
                                 }
+                                if list.len() >= MAX_COLLECTION_ITEMS {
+                                    return err("ViewGroup child limit exceeded");
+                                }
+                                list.insert(index, cid);
+                                child.fields.insert(parent_key, Value::Obj(pid));
                                 if parent_attached {
                                     self.mark_subtree_attached(cid, true);
                                 }
@@ -11421,11 +11449,12 @@ impl<'a> Vm<'a> {
                             }
                         }
                         "removeView" | "removeViewInLayout" => {
-                            if let Some(&Value::Obj(cid)) = args.get(1) {
-                                if let Some(list) = self.view_children.get_mut(&pid) {
-                                    list.retain(|&x| x != cid);
-                                }
-                                self.mark_subtree_attached(cid, false);
+                            if let Some(&Value::Obj(cid)) = args.get(1)
+                                && let Some(list) = self.view_children.get_mut(&pid)
+                                && let Some(index) = list.iter().position(|&id| id == cid)
+                            {
+                                list.remove(index);
+                                self.detach_view_child(cid);
                                 if parent_attached {
                                     self.refresh_ui_tree();
                                 }
@@ -11440,7 +11469,7 @@ impl<'a> Vm<'a> {
                                     .map(|list| list.remove(i))
                             });
                             if let Some(cid) = removed {
-                                self.mark_subtree_attached(cid, false);
+                                self.detach_view_child(cid);
                                 if parent_attached {
                                     self.refresh_ui_tree();
                                 }
@@ -11453,7 +11482,7 @@ impl<'a> Vm<'a> {
                                 .map(std::mem::take)
                                 .unwrap_or_default();
                             for cid in removed {
-                                self.mark_subtree_attached(cid, false);
+                                self.detach_view_child(cid);
                             }
                             if parent_attached {
                                 self.refresh_ui_tree();
@@ -22341,7 +22370,7 @@ impl<'a> Vm<'a> {
                         .view_children
                         .get(pid)
                         .and_then(|list| list.iter().position(|x| x == cid))
-                        .map_or(0, |i| i as i32),
+                        .map_or(-1, |i| i as i32),
                     _ => -1,
                 };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(idx)))));
@@ -38537,6 +38566,85 @@ mod tests {
             CallOutcome::Thrown(exc) => panic!("threw unexpectedly: {exc:?}"),
             CallOutcome::Stopped => panic!("stopped unexpectedly"),
         }
+    }
+
+    #[test]
+    fn view_group_indices_and_parent_follow_insert_remove_and_reparent() {
+        use Value::{Int, Null, Obj};
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let p = vm.alloc("Landroid/view/ViewGroup;").unwrap();
+        let q = vm.alloc("Landroid/view/ViewGroup;").unwrap();
+        let a = vm.alloc("Landroid/view/View;").unwrap();
+        let b = vm.alloc("Landroid/view/View;").unwrap();
+        vm.heap[p].attached = true;
+        let call = |vm: &mut Vm<'_>, name: &str, proto: &str, args: &[Value]| {
+            let class = if name == "getParent" {
+                "Landroid/view/View;"
+            } else {
+                "Landroid/view/ViewGroup;"
+            };
+            let sig = MethodSig {
+                class: class.into(),
+                name: name.into(),
+                proto: proto.into(),
+            };
+            vm.try_framework_hook("LTest;", "run()V", 0, &sig, args, 0)
+                .unwrap()
+                .unwrap()
+        };
+        let index = |vm: &mut Vm<'_>, child| match call(
+            vm,
+            "indexOfChild",
+            "(Landroid/view/View;)I",
+            &[Obj(p), Obj(child)],
+        ) {
+            CallOutcome::Returned(Some(Int(i))) => i,
+            _ => panic!("expected index"),
+        };
+        let parent =
+            |vm: &mut Vm<'_>| match call(vm, "getParent", "()Landroid/view/ViewParent;", &[Obj(b)])
+            {
+                CallOutcome::Returned(Some(value)) => value,
+                _ => panic!("expected parent"),
+            };
+        let indexed = "(Landroid/view/View;I)V";
+        let single = "(Landroid/view/View;)V";
+        assert_eq!(index(&mut vm, b), -1);
+        call(&mut vm, "addView", indexed, &[Obj(p), Obj(a), Int(-1)]);
+        assert!(matches!(
+            call(&mut vm, "addView", indexed, &[Obj(p), Obj(b), Int(2)]),
+            CallOutcome::Thrown(_)
+        ));
+        assert_eq!(parent(&mut vm), Null);
+        call(&mut vm, "addView", indexed, &[Obj(p), Obj(b), Int(0)]);
+        assert_eq!(index(&mut vm, b), 0);
+        assert_eq!(index(&mut vm, a), 1);
+        assert!(matches!(
+            call(&mut vm, "addView", single, &[Obj(q), Obj(b)]),
+            CallOutcome::Thrown(_)
+        ));
+        call(&mut vm, "removeViewInLayout", single, &[Obj(q), Obj(b)]);
+        assert_eq!(parent(&mut vm), Obj(p));
+        assert!(vm.heap[b].attached);
+        call(&mut vm, "removeViewInLayout", single, &[Obj(p), Obj(b)]);
+        assert_eq!(index(&mut vm, b), -1);
+        assert_eq!(index(&mut vm, a), 0);
+        assert_eq!(parent(&mut vm), Null);
+        assert!(!vm.heap[b].attached);
+        call(&mut vm, "addView", single, &[Obj(q), Obj(b)]);
+        assert_eq!(parent(&mut vm), Obj(q));
+        call(&mut vm, "removeViewAt", "(I)V", &[Obj(q), Int(0)]);
+        assert_eq!(parent(&mut vm), Null);
+        call(
+            &mut vm,
+            "addView",
+            "(Landroid/view/View;II)V",
+            &[Obj(p), Obj(b), Int(0), Int(10)],
+        );
+        assert_eq!(index(&mut vm, b), 1);
+        call(&mut vm, "removeAllViewsInLayout", "()V", &[Obj(p)]);
+        assert_eq!(parent(&mut vm), Null);
+        assert_eq!(index(&mut vm, a), -1);
     }
 
     // Test the private probe's exact dispatch contract without relying on any app.
