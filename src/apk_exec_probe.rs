@@ -12,6 +12,7 @@ use std::fmt;
 
 mod annotations;
 mod generic;
+mod proxy;
 
 #[cfg(test)]
 #[rustfmt::skip]
@@ -1770,6 +1771,7 @@ impl<'a> Vm<'a> {
                 Value::Obj(tid),
             );
         }
+        proxy::init(&mut heap, &mut statics);
         // Modeled API-level and sandboxed Build constants (never queries host OS).
         let mut arrays = Vec::new();
         let abi64_arr = arrays.len();
@@ -2304,6 +2306,8 @@ impl<'a> Vm<'a> {
     fn framework_superclass(class: &str) -> Option<&'static str> {
         match class {
             "Ljava/lang/Object;" => None,
+            "Ljava/net/Proxy$Type;" => Some("Ljava/lang/Enum;"),
+            "Ljava/net/InetSocketAddress;" => Some("Ljava/net/SocketAddress;"),
             "Ljava/lang/String;"
             | "Ljava/lang/Class;"
             | "Ljava/lang/Throwable;"
@@ -23632,16 +23636,10 @@ impl<'a> Vm<'a> {
                 let aid = self.alloc_array("[B", 4)?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
             }
-            ("Ljava/net/InetSocketAddress;", "<init>", _) => {
-                return Ok(Some(CallOutcome::Returned(None)));
-            }
-            (
-                "Ljava/net/InetSocketAddress;",
-                "createUnresolved",
-                "(Ljava/lang/String;I)Ljava/net/InetSocketAddress;",
-            ) => {
-                let sid = self.alloc("Ljava/net/InetSocketAddress;")?;
-                return Ok(Some(CallOutcome::Returned(Some(Value::Obj(sid)))));
+            ("Ljava/net/Proxy;" | "Ljava/net/Proxy$Type;" | "Ljava/net/InetSocketAddress;", _, _) => {
+                if let Some(outcome) = self.handle_proxy(key, args)? {
+                    return Ok(Some(outcome));
+                }
             }
             ("Landroid/graphics/Color;", "argb", "(IIII)I") => {
                 let a = (args.first().map_or(0, Value::as_i32) & 0xFF) as u32;
@@ -26958,17 +26956,13 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Ljava/net/ProxySelector;", "select", "(Ljava/net/URI;)Ljava/util/List;") => {
-                let p = self
+                self.record_call("hook ProxySelector.select [sandboxed]".into());
+                let proxy_val = self
                     .statics
                     .get(&("Ljava/net/Proxy;".into(), "NO_PROXY".into()))
+                    .filter(|p| !p.is_null_ref())
                     .cloned()
-                    .unwrap_or(Value::Null);
-                let proxy_val = if p.is_null_ref() {
-                    let pid = self.alloc("Ljava/net/Proxy;")?;
-                    Value::Obj(pid)
-                } else {
-                    p
-                };
+                    .ok_or_else(|| ProbeError("missing Proxy.NO_PROXY".into()))?;
                 let lid = self.alloc("Ljava/util/ArrayList;")?;
                 self.lists.insert(lid, vec![proxy_val]);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(lid)))));
