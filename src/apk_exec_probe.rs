@@ -39152,6 +39152,41 @@ mod tests {
     }
 
     #[test]
+    fn view_group_counts_children_and_returns_null_out_of_bounds() {
+        const GROUP: &str = "Landroid/view/ViewGroup;";
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let empty = vm.alloc(GROUP).unwrap();
+        let parent = vm.alloc(GROUP).unwrap();
+        let child = vm.alloc("Landroid/view/View;").unwrap();
+        vm.view_children.insert(parent, vec![child]);
+
+        let mut check = |name: &str, proto: &str, args: &[Value], expected: Value| {
+            let sig = MethodSig {
+                class: GROUP.into(),
+                name: name.into(),
+                proto: proto.into(),
+            };
+            assert_eq!(
+                vm.try_framework_hook("LTask;", "run", 0, &sig, args, 0)
+                    .unwrap(),
+                Some(CallOutcome::Returned(Some(expected))),
+                "{name} {args:?}"
+            );
+        };
+        check("getChildCount", "()I", &[Value::Obj(empty)], Value::Int(0));
+        check("getChildCount", "()I", &[Value::Obj(parent)], Value::Int(1));
+        for (group, index, expected) in [
+            (empty, 0, Value::Null),
+            (parent, -1, Value::Null),
+            (parent, 0, Value::Obj(child)),
+            (parent, 1, Value::Null),
+        ] {
+            let args = [Value::Obj(group), Value::Int(index)];
+            check("getChildAt", "(I)Landroid/view/View;", &args, expected);
+        }
+    }
+
+    #[test]
     fn set_content_view_layout_inflates_find_view_by_id_and_attached_set_text() {
         let mut b = DexBuilder::new();
         let act_super_init = b.method_id("Landroid/app/Activity;", "<init>", "V", &[]);
