@@ -9984,7 +9984,20 @@ impl<'a> Vm<'a> {
             self.stop_at(caller_class, caller_method, caller_pc, "null content View");
             return CallOutcome::Stopped;
         };
-        if let Some((res_id, path, _)) = self.inflated_views.get(&id).cloned() {
+        // A layout can be installed inside a programmatically-created wrapper.
+        let mut layout = self.inflated_views.get(&id);
+        let mut cursor = id;
+        for _ in 0..MAX_CALL_DEPTH {
+            if layout.is_some() {
+                break;
+            }
+            let Some([child]) = self.view_children.get(&cursor).map(Vec::as_slice) else {
+                break;
+            };
+            cursor = *child;
+            layout = self.inflated_views.get(&cursor);
+        }
+        if let Some((res_id, path, _)) = layout.cloned() {
             self.layout_id = Some(res_id);
             self.set_content_root(id);
             self.record_call(format!(
@@ -10484,11 +10497,7 @@ impl<'a> Vm<'a> {
                         self.record_call(format!(
                             "ui LayoutInflater.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
                         ));
-                        let prev_is_appcompat_chrome = self.layout_id.is_some_and(|prev_id| {
-                            self.resolve_arsc_layout_path(prev_id)
-                                .and_then(Result::ok)
-                                .is_some_and(|p| p.contains("abc_screen_"))
-                        });
+
                         if attach && let Value::Obj(parent_id) = root_arg {
                             if tree.tag == "merge" {
                                 let merged =
@@ -10524,11 +10533,7 @@ impl<'a> Vm<'a> {
                             if parent_attached {
                                 self.mark_subtree_attached(parent_id, true);
                             }
-                            let is_content_target = self.is_decor_content_target(parent_id);
-                            if self.content_root_obj.is_none()
-                                || is_content_target
-                                || prev_is_appcompat_chrome
-                            {
+                            if self.is_decor_content_target(parent_id) {
                                 self.layout_id = Some(res_id);
                                 let new_root = if tree.tag == "merge" {
                                     parent_id
@@ -39388,6 +39393,12 @@ mod tests {
         };
         assert_ne!(child, parent);
         assert!(vm.content_root_obj.is_none() && !vm.heap[child].attached);
+        let mut attach = args;
+        attach[3] = Value::Int(1);
+        let result = vm.try_framework_hook("LTest;", "run", 0, &sig, &attach, 0).unwrap();
+        assert!(matches!(result, Some(CallOutcome::Returned(Some(Value::Obj(id)))) if id == parent));
+        assert!(vm.content_root_obj.is_none() && !vm.heap[parent].attached);
+        assert_eq!(vm.view_children[&parent].len(), 1);
         assert!(!vm.heap[child].fields.contains_key(&("Landroid/view/View;".into(), "parent".into())));
     }
 
