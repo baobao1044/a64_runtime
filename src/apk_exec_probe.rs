@@ -33270,7 +33270,9 @@ impl<'a> Vm<'a> {
         if self.ui_runnables.len() >= MAX_COLLECTION_ITEMS || task.is_null_ref() {
             return false;
         }
-        let due = self.uptime_ms().saturating_add(delay);
+        // Convert relative delays (or postAtTime's remaining delay) once.
+        // Executing DEX instructions must not consume milliseconds of frame time.
+        let due = self.idle_ms.saturating_add(delay);
         let index = if front {
             0
         } else {
@@ -33297,7 +33299,7 @@ impl<'a> Vm<'a> {
     fn ui_ready(&self) -> bool {
         self.ui_runnables
             .first()
-            .is_some_and(|item| item.due <= self.uptime_ms())
+            .is_some_and(|item| item.due <= self.idle_ms)
     }
 
     fn tick_ui(&mut self, elapsed_ms: u64) -> Result<bool, ProbeError> {
@@ -38294,9 +38296,13 @@ mod tests {
                 .unwrap();
         }
         vm.cancel_ui(Some(&owner), Some(&task));
+        // More than 20 Dalvik instructions in this turn are not 20ms of idle time.
+        vm.pending_runnables = vec![task.clone(); 21];
+        vm.pump_ui_runnables().unwrap();
+        assert_eq!(vm.steps, 54);
         assert!(!vm.tick_ui(19).unwrap());
         assert!(vm.tick_ui(1).unwrap());
-        assert_eq!(vm.steps, 34);
+        assert_eq!(vm.steps, 55);
         assert!(!vm.tick_ui(100).unwrap());
         assert!(!vm.in_park_pump && vm.pending_runnables.is_empty());
         let tid = vm.alloc("Ljava/lang/Thread;").unwrap();
@@ -38311,7 +38317,7 @@ mod tests {
         assert_eq!(vm.pending_threads, [tid]);
         vm.probe_idle_threads = true;
         vm.pump_ui_runnables().unwrap();
-        assert_eq!(vm.steps, 35);
+        assert_eq!(vm.steps, 56);
         assert!(vm.pending_threads.is_empty() && !vm.in_park_pump && vm.stop.is_none());
         assert_eq!(vm.fuel, 4096);
     }
