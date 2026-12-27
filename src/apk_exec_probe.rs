@@ -16014,8 +16014,10 @@ impl<'a> Vm<'a> {
                     );
                     return Ok(Some(CallOutcome::Stopped));
                 };
+                // Clear runs before all pending edits, even puts made before clear().
+                // https://developer.android.com/reference/android/content/SharedPreferences.Editor#clear()
                 state.1 = true;
-                state.2.clear();
+                self.record_call("hook SharedPreferences.Editor.clear()".into());
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(*ed)))));
             }
             ("Landroid/content/SharedPreferences$Editor;", "apply", "()V")
@@ -16027,7 +16029,7 @@ impl<'a> Vm<'a> {
                     )?;
                     return Ok(Some(CallOutcome::Thrown(exc)));
                 };
-                let Some((name, clear, ops)) = self.editor_state.get(ed).cloned() else {
+                let Some((name, clear, ops)) = self.editor_state.get_mut(ed) else {
                     self.stop_at(
                         caller_class,
                         caller_method,
@@ -16036,11 +16038,11 @@ impl<'a> Vm<'a> {
                     );
                     return Ok(Some(CallOutcome::Stopped));
                 };
-                let map = self.shared_prefs.entry(name).or_default();
-                if clear {
+                let map = self.shared_prefs.entry(name.clone()).or_default();
+                if std::mem::take(clear) {
                     map.clear();
                 }
-                for (k, v) in ops {
+                for (k, v) in std::mem::take(ops) {
                     match v {
                         Some(val) => {
                             map.insert(k, val);
@@ -16050,6 +16052,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                self.record_call(format!("hook SharedPreferences.Editor.{}()", sig.name));
                 let ret = (sig.name == "commit").then_some(Value::Int(1));
                 return Ok(Some(CallOutcome::Returned(ret)));
             }
@@ -38371,6 +38374,58 @@ mod tests {
                 panic!("expected boolean result");
             };
             assert_eq!(result, expected, "{desc}: {x:x} vs {y:x}");
+        }
+    }
+
+    #[test]
+    fn preferences_clear_precedes_pending_puts_only_once() {
+        const EDITOR: &str = "Landroid/content/SharedPreferences$Editor;";
+        let call = |vm: &mut Vm<'_>, name: &str, proto: &str, args: &[Value]| {
+            let sig = MethodSig {
+                class: EDITOR.into(),
+                name: name.into(),
+                proto: proto.into(),
+            };
+            match vm
+                .try_framework_hook("LTask;", "run", 0, &sig, args, 0)
+                .unwrap()
+            {
+                Some(CallOutcome::Returned(value)) => value,
+                _ => panic!("editor.{name} did not return"),
+            }
+        };
+        for (method, proto, expected) in [
+            ("apply", "()V", None),
+            ("commit", "()Z", Some(Value::Int(1))),
+        ] {
+            let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+            let ed = vm.alloc(EDITOR).unwrap();
+            vm.editor_state.insert(ed, ("prefs".into(), false, vec![]));
+            let old = HashMap::from([("old".into(), Value::Int(0))]);
+            vm.shared_prefs.insert("prefs".into(), old.clone());
+            let receiver = [Value::Obj(ed)];
+            let put = |vm: &mut Vm<'_>, key: &str| {
+                let args = [Value::Obj(ed), Value::Str(key.into()), Value::Int(1)];
+                let proto = format!("(Ljava/lang/String;I){EDITOR}");
+                assert_eq!(call(vm, "putInt", &proto, &args), Some(Value::Obj(ed)));
+            };
+            put(&mut vm, "before");
+            assert_eq!(
+                call(&mut vm, "clear", &format!("(){EDITOR}"), &receiver),
+                Some(Value::Obj(ed))
+            );
+            put(&mut vm, "after");
+            assert_eq!(vm.shared_prefs["prefs"], old);
+            assert_eq!(call(&mut vm, method, proto, &receiver), expected);
+            let prefs = vm.shared_prefs.get_mut("prefs").unwrap();
+            assert!(!prefs.contains_key("old"));
+            assert_eq!(prefs["before"], Value::Int(1));
+            assert_eq!(prefs["after"], Value::Int(1));
+
+            // Simulate another editor replacing the batch before this editor is reused.
+            *prefs = old.clone();
+            assert_eq!(call(&mut vm, method, proto, &receiver), expected);
+            assert_eq!(vm.shared_prefs["prefs"], old);
         }
     }
 
