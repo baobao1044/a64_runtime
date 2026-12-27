@@ -13,6 +13,7 @@ use std::fmt;
 mod annotations;
 mod generic;
 mod proxy;
+mod styled;
 
 #[cfg(test)]
 #[rustfmt::skip]
@@ -9770,6 +9771,8 @@ impl<'a> Vm<'a> {
                     }
                 };
                 let archive = self.archive;
+                let mut references = styled::References::default();
+                references.collect(&xml);
                 let (tree, stubs) =
                     match axml_layout::inflate_layout_with_includes(&xml, Some(table), |inc_id| {
                         let mut inc_res = match validated_res {
@@ -9788,7 +9791,10 @@ impl<'a> Vm<'a> {
                         match inc_res {
                             Ok(inc_path) => {
                                 Self::read_res_xml_any(archive, split_archives, &inc_path)
-                                    .map(|c| Some(c.into_owned()))
+                                    .map(|c| {
+                                        references.collect(&c);
+                                        Some(c.into_owned())
+                                    })
                                     .map_err(|_| {
                                         axml_layout::AxmlError::Format("included layout missing")
                                     })
@@ -9837,10 +9843,11 @@ impl<'a> Vm<'a> {
                     }
                 }
                 if !custom_views.is_empty() && depth + 2 < MAX_CALL_DEPTH {
-                    let attrs_id = self.alloc("Landroid/util/AttributeSet;")?;
+                    let empty_attrs = self.alloc("Landroid/util/AttributeSet;")?;
                     let ctx_id = self.activity_obj.or(self.application_obj).unwrap_or(0);
                     // Phase 1: pre-order <init>(Context, AttributeSet) / <init>(Context)
                     for &(vid, ref cls_desc) in &custom_views {
+                        let attrs_id = references.for_view(self, vid, empty_attrs)?;
                         match self.ensure_clinit(
                             cls_desc,
                             caller_class,
@@ -14775,6 +14782,7 @@ impl<'a> Vm<'a> {
                 _,
             ) => {
                 let ta = self.alloc("Landroid/content/res/TypedArray;")?;
+                self.bind_style_references(ta, args);
                 // Detect R.styleable.AppCompatTheme (sorted attr array starting with
                 // android.R.attr.windowIsFloating = 0x01010057) so AppCompatDelegateImpl
                 // sees a valid NoActionBar AppCompat theme during createSubDecor().
@@ -14824,7 +14832,7 @@ impl<'a> Vm<'a> {
                     })
                     .is_some_and(|v| v.as_i32() != 0);
                 // R.styleable.AppCompatTheme_windowActionBar (index 0x75 = 117)
-                let has = is_ac && idx == 0x75;
+                let has = (is_ac && idx == 0x75) || self.style_reference(args).is_some();
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(i32::from(
                     has,
                 ))))));
@@ -14858,8 +14866,15 @@ impl<'a> Vm<'a> {
             }
             (
                 "Landroid/content/res/TypedArray;",
-                "getResourceId"
-                | "getInt"
+                "getResourceId",
+                "(II)I",
+            ) => {
+                let id = self.style_reference(args).unwrap_or_else(|| args.get(2).map_or(0, Value::as_i32));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(id)))));
+            }
+            (
+                "Landroid/content/res/TypedArray;",
+                "getInt"
                 | "getInteger"
                 | "getColor"
                 | "getDimensionPixelSize"
@@ -32753,6 +32768,10 @@ impl<'a> Vm<'a> {
                             pc += 3;
                         }
                         CallOutcome::Thrown(exc) => {
+                            self.record_call(format!(
+                                "throw via {}->{} at {class}->{label}+{pc}",
+                                sig.class, sig.name
+                            ));
                             if let Some(handler_pc) = self.find_catch_handler(&code.tries, pc, &exc)
                             {
                                 self.pending_exception = Some(exc);
@@ -32797,6 +32816,10 @@ impl<'a> Vm<'a> {
                             pc += 3;
                         }
                         CallOutcome::Thrown(exc) => {
+                            self.record_call(format!(
+                                "throw via {}->{} at {class}->{label}+{pc}",
+                                sig.class, sig.name
+                            ));
                             if let Some(handler_pc) = self.find_catch_handler(&code.tries, pc, &exc)
                             {
                                 self.pending_exception = Some(exc);
