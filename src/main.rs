@@ -267,6 +267,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let mut bmp_out: Option<std::path::PathBuf> = None;
     let mut fuel: Option<u64> = None;
     let mut headless = false;
+    let mut advance_ms = 0u64;
     let mut requested_size: Option<(u32, u32)> = None;
 
     let mut iter = args;
@@ -274,6 +275,13 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
         if s == "--headless" {
             headless = true;
+        } else if s == "--advance-ms" {
+            advance_ms = iter
+                .next()
+                .ok_or("missing --advance-ms")?
+                .to_str()
+                .ok_or("invalid milliseconds")?
+                .parse()?;
         } else if s == "--size" {
             let dim = iter
                 .next()
@@ -323,6 +331,12 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let (mut w, mut h) =
         requested_size.unwrap_or((512u32.min(MAX_SURFACE_DIM), 384u32.min(MAX_SURFACE_DIM)));
     let mut ui = ApkUiController::boot(bytes, fuel, w, h)?;
+    if advance_ms > 0 {
+        ui.tick(advance_ms)?;
+    }
+    if let Some(text) = &ui.report().ui_text {
+        println!("ui_text={text:?}");
+    }
     {
         let report = ui.report();
         println!(
@@ -388,6 +402,8 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
 
     let mut queue = InputEventQueue::new(64)?;
     let mut frame_idx: u64 = 1;
+    let start = std::time::Instant::now();
+    let mut previous_ms = 0;
     let mut exit_requested = false;
     loop {
         let frame_start = std::time::Instant::now();
@@ -406,6 +422,16 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         if exit_requested || gl.close_requested() {
             break;
         }
+        let now = start.elapsed().as_millis() as u64;
+        if ui.tick(now - previous_ms)?
+            && let Some(stop) = &ui.report().stop
+        {
+            println!(
+                "status=STOPPED class={} method={} pc={} reason={}",
+                stop.class, stop.method, stop.pc, stop.reason
+            );
+        }
+        previous_ms = now;
         let phase = (frame_idx as f32) * 0.14;
         ui.render_frame(phase, &mut canvas);
         gl.present_rgba8_frame(&canvas, w, h)?;

@@ -1661,7 +1661,8 @@ struct Vm<'a> {
     proxy_handlers: HashMap<usize, (usize, Vec<String>)>,
     unsafe_offsets: Vec<(String, String)>,
     pending_runnables: Vec<Value>,
-    ui_runnables: Vec<Value>,
+    ui_runnables: Vec<UiTask>,
+    idle_ms: u64,
     executors: HashMap<usize, bool>,
     in_park_pump: bool,
     probe_idle_threads: bool,
@@ -1929,6 +1930,7 @@ impl<'a> Vm<'a> {
             unsafe_offsets: Vec::new(),
             pending_runnables: Vec::new(),
             ui_runnables: Vec::new(),
+            idle_ms: 0,
             executors,
             in_park_pump: false,
             probe_idle_threads: std::env::var_os("A64_PROBE_IDLE_THREADS").as_deref()
@@ -11228,7 +11230,7 @@ impl<'a> Vm<'a> {
                     && !r.is_null_ref()
                     && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.ui_runnables.push(r);
+                    self.queue_ui(args.first(), r, 0, false);
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
@@ -11237,14 +11239,13 @@ impl<'a> Vm<'a> {
                     && !r.is_null_ref()
                     && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.ui_runnables.push(r);
+                    self.queue_ui(args.first(), r, 0, false);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/view/View;", "removeCallbacks", "(Ljava/lang/Runnable;)Z") => {
                 if let Some(r) = args.get(1) {
-                    self.ui_runnables.retain(|item| !item.same_ref(r));
-                    self.pending_runnables.retain(|item| !item.same_ref(r));
+                    self.cancel_ui(args.first(), Some(r));
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
@@ -11661,7 +11662,7 @@ impl<'a> Vm<'a> {
                     && !r.is_null_ref()
                     && self.ui_runnables.len() < MAX_COLLECTION_ITEMS
                 {
-                    self.ui_runnables.push(r);
+                    self.queue_ui(args.first(), r, 0, false);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -11961,11 +11962,11 @@ impl<'a> Vm<'a> {
             ("Landroid/os/SystemClock;", "uptimeMillis", "()J")
             | ("Landroid/os/SystemClock;", "elapsedRealtime", "()J") => {
                 // Deterministic monotonic guest clock driven by executed Dalvik steps.
-                let ms = 1_000u64.saturating_add(self.steps);
+                let ms = self.uptime_ms();
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms)))));
             }
             ("Landroid/os/SystemClock;", "elapsedRealtimeNanos", "()J") => {
-                let ns = 1_000_000_000u64.saturating_add(self.steps.saturating_mul(1_000_000));
+                let ns = self.uptime_ms().saturating_mul(1_000_000);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ns)))));
             }
             ("Landroid/os/Looper;", "getThread", "()Ljava/lang/Thread;") => {
@@ -12066,14 +12067,14 @@ impl<'a> Vm<'a> {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
                 {
-                    let immediate = sig.proto == "(Ljava/lang/Runnable;)Z"
-                        || (sig.name == "postDelayed" && (arg_wide(args, 2) as i64) <= 0);
-                    if immediate && self.ui_runnables.len() < MAX_COLLECTION_ITEMS {
-                        if sig.name == "postAtFrontOfQueue" {
-                            self.ui_runnables.insert(0, r);
-                        } else {
-                            self.ui_runnables.push(r);
-                        }
+                    let delay = match sig.name.as_str() {
+                        "postDelayed" => (arg_wide(args, 2) as i64).max(0) as u64,
+                        "postAtTime" => ((arg_wide(args, 2) as i64).max(0) as u64)
+                            .saturating_sub(self.uptime_ms()),
+                        _ => 0,
+                    };
+                    if !self.queue_ui(args.first(), r, delay, sig.name == "postAtFrontOfQueue") {
+                        return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
                     }
                     self.record_call(format!(
                         "hook Handler.{} queued (pending={})",
@@ -12086,8 +12087,7 @@ impl<'a> Vm<'a> {
             }
             ("Landroid/os/Handler;", "removeCallbacks", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1) {
-                    self.ui_runnables.retain(|item| !item.same_ref(r));
-                    self.pending_runnables.retain(|item| !item.same_ref(r));
+                    self.cancel_ui(args.first(), Some(r));
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -12096,7 +12096,7 @@ impl<'a> Vm<'a> {
                 if sig.name == "removeCallbacksAndMessages"
                     && args.get(1).is_none_or(Value::is_null_ref)
                 {
-                    self.ui_runnables.clear();
+                    self.cancel_ui(args.first(), None);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -17132,11 +17132,11 @@ impl<'a> Vm<'a> {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Obj(id)))));
             }
             ("Ljava/lang/System;", "nanoTime", "()J") => {
-                let ns = 1_000_000_000u64.saturating_add(self.steps.saturating_mul(1_000_000));
+                let ns = self.uptime_ms().saturating_mul(1_000_000);
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ns)))));
             }
             ("Ljava/lang/System;", "currentTimeMillis", "()J") => {
-                let ms = 1_000u64.saturating_add(self.steps);
+                let ms = self.uptime_ms();
                 return Ok(Some(CallOutcome::Returned(Some(Value::Wide(ms)))));
             }
             ("Ljava/lang/System;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;")
@@ -33242,6 +33242,61 @@ impl<'a> Vm<'a> {
         result
     }
 
+    fn uptime_ms(&self) -> u64 {
+        1_000u64
+            .saturating_add(self.steps)
+            .saturating_add(self.idle_ms)
+    }
+
+    // https://developer.android.com/reference/android/os/Handler#postDelayed(java.lang.Runnable,long)
+    fn queue_ui(&mut self, owner: Option<&Value>, task: Value, delay: u64, front: bool) -> bool {
+        if self.ui_runnables.len() >= MAX_COLLECTION_ITEMS || task.is_null_ref() {
+            return false;
+        }
+        let due = self.uptime_ms().saturating_add(delay);
+        let index = if front {
+            0
+        } else {
+            self.ui_runnables.partition_point(|item| item.due <= due)
+        };
+        self.ui_runnables.insert(
+            index,
+            UiTask {
+                owner: owner.cloned().unwrap_or(Value::Null),
+                task,
+                due: if front { 0 } else { due },
+            },
+        );
+        true
+    }
+
+    fn cancel_ui(&mut self, owner: Option<&Value>, task: Option<&Value>) {
+        self.ui_runnables.retain(|item| {
+            !owner.is_some_and(|o| item.owner.same_ref(o))
+                || task.is_some_and(|r| !item.task.same_ref(r))
+        });
+    }
+
+    fn ui_ready(&self) -> bool {
+        self.ui_runnables
+            .first()
+            .is_some_and(|item| item.due <= self.uptime_ms())
+    }
+
+    fn tick_ui(&mut self, elapsed_ms: u64) -> Result<bool, ProbeError> {
+        if self.stop.is_some() {
+            return Ok(false);
+        }
+        self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
+        if !self.ui_ready() {
+            return Ok(false);
+        }
+        // Frame ticks spend remaining fuel, never grant a fresh input budget.
+        self.pump_ui_runnables()?;
+        self.refresh_ui_tree();
+        Ok(true)
+    }
+
     fn pump_ui_runnables(&mut self) -> Result<(), ProbeError> {
         let rsig = MethodSig {
             class: "Ljava/lang/Runnable;".into(),
@@ -33253,7 +33308,7 @@ impl<'a> Vm<'a> {
                 break;
             }
             // ponytail: cooperative executor turns share the 32-callback UI budget; no host threads.
-            if self.ui_runnables.is_empty() && !self.in_park_pump {
+            if !self.ui_ready() && !self.in_park_pump {
                 let Some(r) = self.pending_runnables.pop() else {
                     if !self.probe_idle_threads {
                         break;
@@ -33283,10 +33338,10 @@ impl<'a> Vm<'a> {
                 }
                 continue;
             }
-            if self.ui_runnables.is_empty() {
+            if !self.ui_ready() {
                 break;
             }
-            let r = self.ui_runnables.remove(0);
+            let r = self.ui_runnables.remove(0).task;
             match self.invoke("<ui-loop>", "pump", 0, 0x72, &rsig, &[r], 0)? {
                 CallOutcome::Returned(_) => {}
                 CallOutcome::Thrown(exc) => {
@@ -33589,7 +33644,17 @@ impl<'a> Vm<'a> {
     }
 }
 
+struct UiTask {
+    owner: Value,
+    task: Value,
+    due: u64,
+}
+
 enum SessionCmd {
+    Tick {
+        elapsed_ms: u64,
+        reply: std::sync::mpsc::SyncSender<Result<Option<ProbeReport>, ProbeError>>,
+    },
     ClickView {
         view_obj: Option<usize>,
         res_id: Option<u32>,
@@ -33704,6 +33769,19 @@ impl ProbeSession {
                         }
                         while let Ok(cmd) = cmd_rx.recv() {
                             match cmd {
+                                SessionCmd::Tick { elapsed_ms, reply } => {
+                                    let result = vm.tick_ui(elapsed_ms).map(|ran| {
+                                        ran.then(|| {
+                                            vm.build_report(
+                                                &launcher,
+                                                images.len(),
+                                                launcher_unit,
+                                                &super_chain,
+                                            )
+                                        })
+                                    });
+                                    let _ = reply.send(result);
+                                }
                                 SessionCmd::ClickView {
                                     view_obj,
                                     res_id,
@@ -33776,6 +33854,19 @@ impl ProbeSession {
                     }
                     while let Ok(cmd) = cmd_rx.recv() {
                         match cmd {
+                            SessionCmd::Tick { elapsed_ms, reply } => {
+                                let result = vm.tick_ui(elapsed_ms).map(|ran| {
+                                    ran.then(|| {
+                                        vm.build_report(
+                                            &launcher,
+                                            images.len(),
+                                            launcher_unit,
+                                            &super_chain,
+                                        )
+                                    })
+                                });
+                                let _ = reply.send(result);
+                            }
                             SessionCmd::ClickView {
                                 view_obj,
                                 res_id,
@@ -34548,6 +34639,28 @@ impl ApkUiController {
         &self.scene
     }
 
+    pub fn tick(&mut self, elapsed_ms: u64) -> Result<bool, ProbeError> {
+        if self.report().stop.is_some() {
+            return Ok(false);
+        }
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.session
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| ProbeError("session closed".into()))?
+            .send(SessionCmd::Tick { elapsed_ms, reply })
+            .map_err(|_| ProbeError("session tick failed".into()))?;
+        let Some(report) = rx
+            .recv()
+            .map_err(|_| ProbeError("session tick lost".into()))??
+        else {
+            return Ok(false);
+        };
+        self.session.report = report;
+        self.rebuild_scene(self.width, self.height);
+        Ok(true)
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -34556,6 +34669,10 @@ impl ApkUiController {
         if (self.width, self.height) == (width, height) {
             return;
         }
+        self.rebuild_scene(width, height);
+    }
+
+    fn rebuild_scene(&mut self, width: u32, height: u32) {
         let prev_identity = self.selected_box.and_then(|i| {
             self.scene
                 .targets
@@ -38113,13 +38230,30 @@ mod tests {
         let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
         let task = Value::Obj(vm.alloc("LTask;").unwrap());
         vm.pending_runnables = vec![task.clone(); 32];
-        vm.ui_runnables.push(task);
+        vm.queue_ui(None, task.clone(), 0, false);
         vm.pump_ui_runnables().unwrap();
         assert!(vm.stop.is_none() && vm.ui_runnables.is_empty());
         assert_eq!(vm.pending_runnables.len(), 1);
         assert_eq!(vm.steps, 32);
         vm.pump_ui_runnables().unwrap();
         assert_eq!(vm.steps, 33);
+        let owner = Value::Obj(vm.alloc("Landroid/os/Handler;").unwrap());
+        let other = Value::Obj(vm.alloc("Landroid/os/Handler;").unwrap());
+        let post = MethodSig {
+            class: "Landroid/os/Handler;".into(),
+            name: "postDelayed".into(),
+            proto: "(Ljava/lang/Runnable;J)Z".into(),
+        };
+        for handler in [owner.clone(), other] {
+            let args = [handler, task.clone(), Value::Wide(20)];
+            vm.try_framework_hook("LTask;", "run", 0, &post, &args, 0)
+                .unwrap();
+        }
+        vm.cancel_ui(Some(&owner), Some(&task));
+        assert!(!vm.tick_ui(19).unwrap());
+        assert!(vm.tick_ui(1).unwrap());
+        assert_eq!(vm.steps, 34);
+        assert!(!vm.tick_ui(100).unwrap());
         assert!(!vm.in_park_pump && vm.pending_runnables.is_empty());
         let tid = vm.alloc("Ljava/lang/Thread;").unwrap();
         let target = vm.alloc("LTask;").unwrap();
@@ -38133,7 +38267,7 @@ mod tests {
         assert_eq!(vm.pending_threads, [tid]);
         vm.probe_idle_threads = true;
         vm.pump_ui_runnables().unwrap();
-        assert_eq!(vm.steps, 34);
+        assert_eq!(vm.steps, 35);
         assert!(vm.pending_threads.is_empty() && !vm.in_park_pump && vm.stop.is_none());
         assert_eq!(vm.fuel, 4096);
     }
