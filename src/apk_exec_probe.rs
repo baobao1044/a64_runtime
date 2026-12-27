@@ -12140,6 +12140,13 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
+            // https://developer.android.com/reference/android/os/Handler#hasCallbacks(java.lang.Runnable)
+            ("Landroid/os/Handler;", "hasCallbacks", "(Ljava/lang/Runnable;)Z") => {
+                let queued = matches!(args, [owner, task] if self.ui_runnables.iter().any(|item| {
+                    item.owner.same_ref(owner) && item.task.same_ref(task)
+                }));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(queued.into())))));
+            }
             ("Landroid/os/Handler;", "removeCallbacks", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1) {
                     self.cancel_ui(args.first(), Some(r));
@@ -38636,7 +38643,17 @@ mod tests {
             vm.try_framework_hook("LTask;", "run", 0, &post, &args, 0)
                 .unwrap();
         }
-        vm.cancel_ui(Some(&owner), Some(&task));
+        let has = MethodSig {
+            class: post.class.clone(),
+            name: "hasCallbacks".into(),
+            proto: "(Ljava/lang/Runnable;)Z".into(),
+        };
+        let query = [owner.clone(), task.clone()];
+        for expected in [1, 0] {
+            let out = vm.try_framework_hook("LTask;", "run", 0, &has, &query, 0).unwrap();
+            assert!(matches!(out, Some(CallOutcome::Returned(Some(Value::Int(n)))) if n == expected));
+            vm.cancel_ui(Some(&owner), Some(&task));
+        }
         // More than 20 Dalvik instructions in this turn are not 20ms of idle time.
         vm.pending_runnables = vec![task.clone(); 21];
         vm.pump_ui_runnables().unwrap();
