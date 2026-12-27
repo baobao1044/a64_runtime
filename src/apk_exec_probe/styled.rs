@@ -39,8 +39,16 @@ impl References {
         let Some(Some(row)) = self.0.get(&(id.as_i32() as u32)) else {
             return Ok(empty);
         };
+        let id_value = id.as_i32() as u32;
         let obj = vm.alloc(ATTRS)?;
+        // Only expose structural references. Selectors need Resources.getXml.
         for &(key, value) in row {
+            if !matches!(key, ID | 0x0101_00f2 | 0x0101_00f3)
+                && value >> 16 != id_value >> 16
+                && !matches!(vm.resolve_arsc_layout_path(value), Some(Ok(_)))
+            {
+                continue;
+            }
             vm.heap[obj]
                 .fields
                 .insert((ATTRS.into(), key.to_string()), Value::Int(value as i32));
@@ -91,7 +99,7 @@ mod tests {
         vm.heap[view]
             .fields
             .insert(("Landroid/view/View;".into(), "id".into()), Value::Int(12));
-        let refs = References(HashMap::from([(12, Some(vec![(99, 1234)]))]));
+        let refs = References(HashMap::from([(12, Some(vec![(99, 1234), (42, 0x7f03_0001)]))]));
         let attrs = refs.for_view(&mut vm, view, 0).unwrap();
         let ids = vm.alloc_array("[I", 2).unwrap();
         vm.arrays[ids].items = vec![Value::Int(42), Value::Int(99)];
