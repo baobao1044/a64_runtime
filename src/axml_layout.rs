@@ -532,6 +532,23 @@ pub fn peek_root_tag(xml: &[u8]) -> Option<String> {
 /// Inflate a compiled Android Binary XML layout into an `InflatedNode` tree,
 /// optionally resolving `@string/...` references from `resources.arsc`.
 pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNode, AxmlError> {
+    inflate_document(xml, resources, None)
+}
+
+/// Return `(attribute ID, referenced resource ID)` pairs in binary XML order,
+/// including custom namespaces. Each source element gets a row in preorder,
+/// even if empty. Includes are not expanded and null references are omitted.
+pub fn resource_attrs_preorder(xml: &[u8]) -> Result<Vec<Vec<(u32, u32)>>, AxmlError> {
+    let mut rows = Vec::new();
+    inflate_document(xml, None, Some(&mut rows))?;
+    Ok(rows)
+}
+
+fn inflate_document(
+    xml: &[u8],
+    resources: Option<&[u8]>,
+    rows: Option<&mut Vec<Vec<(u32, u32)>>>,
+) -> R<InflatedNode> {
     let mut total_nodes = 0usize;
     let mut active_includes = HashSet::new();
     let mut stubs = Vec::new();
@@ -547,6 +564,7 @@ pub fn inflate_layout(xml: &[u8], resources: Option<&[u8]>) -> Result<InflatedNo
         &mut total_nodes,
         &mut active_includes,
         &mut stubs,
+        rows,
         &mut no_includes,
     )
 }
@@ -575,6 +593,7 @@ where
         &mut total_nodes,
         &mut active_includes,
         &mut stubs,
+        None,
         &mut resolve_layout,
     )?;
     Ok((tree, stubs))
@@ -598,6 +617,7 @@ pub(crate) fn inflate_portable_layout(xml: &[u8], table: &[u8]) -> R<InflatedNod
         &mut total_nodes,
         &mut active_includes,
         &mut stubs,
+        None,
         &mut no_includes,
     )
 }
@@ -613,6 +633,7 @@ fn inflate_layout_inner<'r>(
     total_nodes: &mut usize,
     active_includes: &mut HashSet<u32>,
     stubs: &mut Vec<ViewStubBinding>,
+    mut rows: Option<&mut Vec<Vec<(u32, u32)>>>,
     resolve_layout: &mut dyn FnMut(u32) -> Result<Option<Vec<u8>>, AxmlError>,
 ) -> R<InflatedNode> {
     if xml.len() > MAX_INPUT {
@@ -762,6 +783,7 @@ fn inflate_layout_inner<'r>(
                         || tag.ends_with("ViewStubCompat")
                         || tag.ends_with("AsyncViewStub"));
                 let mut seen_attrs = HashSet::with_capacity(attr_count);
+                let mut references = Vec::new();
 
                 for i in 0..attr_count {
                     let p = head + attr_start + i * attr_size;
@@ -795,6 +817,9 @@ fn inflate_layout_inner<'r>(
                         .unwrap_or(0);
 
                     if !portable && val_type == TYPE_REFERENCE && val_data != 0 {
+                        if rows.is_some() && res_id != 0 {
+                            references.push((res_id, val_data));
+                        }
                         if tag == "include" && attr_ns.is_none() && attr_name == "layout" {
                             include_layout = Some(val_data);
                         } else if is_stub_tag && (attr_ns == Some(ANDROID_NS) || attr_ns.is_none())
@@ -1021,6 +1046,9 @@ fn inflate_layout_inner<'r>(
                     });
                 }
 
+                if let Some(rows) = rows.as_deref_mut() {
+                    rows.push(references);
+                }
                 elem_stack.push(OpenElem {
                     ns_idx,
                     name_idx,
@@ -1079,6 +1107,7 @@ fn inflate_layout_inner<'r>(
                                 total_nodes,
                                 active_includes,
                                 stubs,
+                                None,
                                 resolve_layout,
                             );
                             active_includes.remove(&inc_id);
@@ -1594,6 +1623,58 @@ mod tests {
             inflate_layout(&bad_xml, None),
             Err(AxmlError::Format("invalid UTF-8 string"))
         );
+    }
+
+    #[test]
+    fn captures_mapped_resource_references_in_element_preorder() {
+        let strings = [
+            "id",
+            "icon",
+            "fallback",
+            "unmapped",
+            "app",
+            "http://schemas.android.com/apk/res-auto",
+            "FrameLayout",
+            "example.Badge",
+        ];
+        let icon = 0x7f04_002au32;
+        let map = [ATTR_ID, icon, icon + 1].map(u32::to_le_bytes).concat();
+        let mut body = string_pool(&strings, false, true);
+        body.extend(chunk(RES_XML_RESOURCE_MAP_TYPE, &[], &map));
+        body.extend(start_ns(4, 5));
+        body.extend(start_elem(NO_INDEX, 6, &[]));
+        body.extend(start_elem(
+            NO_INDEX,
+            7,
+            &[
+                (NO_INDEX, 0, NO_INDEX, TYPE_REFERENCE, 0x7f09_0001),
+                (5, 1, NO_INDEX, TYPE_REFERENCE, 0x7f08_0012),
+                (5, 2, NO_INDEX, TYPE_REFERENCE, 0),
+                (5, 3, NO_INDEX, TYPE_REFERENCE, 0x7f08_0013),
+            ],
+        ));
+        body.extend(start_elem(
+            NO_INDEX,
+            7,
+            &[
+                (5, 1, NO_INDEX, TYPE_INT_DEC, 42),
+                (5, 2, NO_INDEX, TYPE_REFERENCE, 0x7f08_0014),
+            ],
+        ));
+        body.extend(end_elem(NO_INDEX, 7));
+        body.extend(end_elem(NO_INDEX, 7));
+        body.extend(end_elem(NO_INDEX, 6));
+        body.extend(end_ns(4, 5));
+        let xml = chunk(RES_XML_TYPE, &[], &body);
+        assert_eq!(
+            resource_attrs_preorder(&xml).unwrap(),
+            vec![
+                vec![],
+                vec![(ATTR_ID, 0x7f09_0001), (icon, 0x7f08_0012)],
+                vec![(icon + 1, 0x7f08_0014)],
+            ]
+        );
+        assert!(resource_attrs_preorder(&xml[..xml.len() - 1]).is_err());
     }
 
     #[test]
