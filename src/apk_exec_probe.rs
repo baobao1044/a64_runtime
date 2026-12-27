@@ -38257,6 +38257,41 @@ mod tests {
     }
 
     #[test]
+    fn intent_extra_presence_distinguishes_null_from_absent_after_removal() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let intent = Value::Obj(vm.alloc("Landroid/content/Intent;").unwrap());
+        let mut call = |name: &str, proto: &str, args: &[Value]| {
+            let Some(CallOutcome::Returned(result)) =
+                vm.handle_intent_op(name, proto, args).unwrap()
+            else {
+                panic!("expected Intent.{name} to return");
+            };
+            result
+        };
+        let has = "(Ljava/lang/String;)Z";
+        let remove = "(Ljava/lang/String;)V";
+        let put = "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;";
+        let missing = [intent.clone(), Value::Str("missing".into())];
+        let named = [intent.clone(), Value::Str("null".into())];
+        let null = [intent.clone(), Value::Int(0)];
+        assert_eq!(call("removeExtra", remove, &null), None);
+        assert_eq!(call("hasExtra", has, &null), Some(Value::Int(0)));
+        for key in [Value::Null, named[1].clone()] {
+            let args = [intent.clone(), key, Value::Null];
+            assert_eq!(call("putExtra", put, &args), Some(intent.clone()));
+        }
+        assert_eq!(call("removeExtra", remove, &missing), None);
+        assert_eq!(call("hasExtra", has, &missing), Some(Value::Int(0)));
+        assert_eq!(call("hasExtra", has, &null), Some(Value::Int(1)));
+        assert_eq!(call("removeExtra", remove, &null), None);
+        assert_eq!(call("removeExtra", remove, &null), None);
+        assert_eq!(call("hasExtra", has, &null), Some(Value::Int(0)));
+        assert_eq!(call("hasExtra", has, &named), Some(Value::Int(1)));
+        assert_eq!(call("removeExtra", remove, &named), None);
+        assert_eq!(call("hasExtra", has, &named), Some(Value::Int(0)));
+    }
+
+    #[test]
     fn chmod_missing_path_throws_guest_errno() {
         let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
         let sig = MethodSig {
