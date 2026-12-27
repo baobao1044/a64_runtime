@@ -38281,6 +38281,33 @@ mod tests {
     }
 
     #[test]
+    fn system_clock_thread_time_excludes_idle_ticks() {
+        let millis = |vm: &mut Vm<'_>, name: &str| {
+            let sig = MethodSig {
+                class: "Landroid/os/SystemClock;".into(),
+                name: name.into(),
+                proto: "()J".into(),
+            };
+            match vm
+                .try_framework_hook("LTask;", "run", 0, &sig, &[], 0)
+                .unwrap()
+            {
+                Some(CallOutcome::Returned(Some(Value::Wide(ms)))) => ms,
+                _ => panic!("expected SystemClock.{name}()J"),
+            }
+        };
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let start = millis(&mut vm, "currentThreadTimeMillis");
+        vm.steps += 500;
+        let cpu = millis(&mut vm, "currentThreadTimeMillis");
+        assert!(cpu > start);
+        let uptime = millis(&mut vm, "uptimeMillis");
+        assert!(!vm.tick_ui(1000).unwrap());
+        assert_eq!(millis(&mut vm, "uptimeMillis"), uptime + 1000);
+        assert_eq!(millis(&mut vm, "currentThreadTimeMillis"), cpu);
+    }
+
+    #[test]
     fn idle_ui_pumps_bounded_executor_callbacks() {
         let mut b = DexBuilder::new();
         let mid = b.method_id("LTask;", "run", "V", &[]);
