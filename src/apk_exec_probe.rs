@@ -10542,18 +10542,8 @@ impl<'a> Vm<'a> {
                             self.inflated_views.insert(parent_id, (res_id, path, tree));
                             return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
                         }
-                        if self.content_root_obj.is_none() || prev_is_appcompat_chrome {
-                            self.layout_id = Some(res_id);
-                            self.set_content_root(view_id);
-                        }
-                        if let Value::Obj(parent_id) = root_arg
-                            && let Some(vobj) = self.heap.get_mut(view_id)
-                        {
-                            vobj.fields.insert(
-                                ("Landroid/view/View;".to_owned(), "parent".into()),
-                                Value::Obj(parent_id),
-                            );
-                        }
+                        // LayoutInflater.inflate(..., false) uses the root for LayoutParams only.
+                        // https://developer.android.com/reference/android/view/LayoutInflater#inflate(int,android.view.ViewGroup,boolean)
                         return Ok(Some(CallOutcome::Returned(Some(Value::Obj(view_id)))));
                     }
                     Ok(None) => {
@@ -10749,10 +10739,7 @@ impl<'a> Vm<'a> {
                             ));
                             return Ok(Some(CallOutcome::Returned(Some(Value::Obj(parent_id)))));
                         }
-                        if self.content_root_obj.is_none() {
-                            self.layout_id = Some(res_id);
-                            self.set_content_root(view_id);
-                        }
+                        // No root supplied: leave the inflated tree detached.
                         self.record_call(format!(
                             "ui View.inflate(layout={res_id:#010x} path={path:?}) -> obj#{view_id}"
                         ));
@@ -11455,12 +11442,9 @@ impl<'a> Vm<'a> {
                                         self.layout_id = Some(res_id);
                                     }
                                     self.set_content_root(cid);
-                                } else if self.content_root_obj.is_none()
+                                } else if parent_attached && self.content_root_obj.is_none()
                                     && self.inflated_views.contains_key(&cid)
                                 {
-                                    if let Some(&(res_id, _, _)) = self.inflated_views.get(&cid) {
-                                        self.layout_id = Some(res_id);
-                                    }
                                     self.set_content_root(pid);
                                 } else if parent_attached {
                                     self.refresh_ui_tree();
@@ -39360,6 +39344,34 @@ mod tests {
             let args = [Value::Obj(group), Value::Int(index)];
             check("getChildAt", "(I)Landroid/view/View;", &args, expected);
         }
+    }
+
+    #[test]
+    fn inflate_false_does_not_attach_to_supplied_parent_or_decor() {
+        let arsc = build_arsc_string_and_layout("Title", "res/layout/main.xml");
+        let xml = build_layout_xml(0x7f01_0000, 0x7f08_0001);
+        let archive = build_zip(&[("res/layout/main.xml", &xml)]);
+        let mut vm = Vm::new(String::new(), &archive, &[], Some(&arsc), 4096).unwrap();
+        let parent = vm.alloc("Landroid/widget/FrameLayout;").unwrap();
+        let inflater = vm.ensure_layout_inflater().unwrap();
+        let sig = MethodSig {
+            class: "Landroid/view/LayoutInflater;".into(),
+            name: "inflate".into(),
+            proto: "(ILandroid/view/ViewGroup;Z)Landroid/view/View;".into(),
+        };
+        let args = [
+            Value::Obj(inflater),
+            Value::Int(0x7f02_0000),
+            Value::Obj(parent),
+            Value::Int(0),
+        ];
+        let result = vm.try_framework_hook("LTest;", "run", 0, &sig, &args, 0).unwrap();
+        let Some(CallOutcome::Returned(Some(Value::Obj(child)))) = result else {
+            panic!("expected inflated child");
+        };
+        assert_ne!(child, parent);
+        assert!(vm.content_root_obj.is_none() && !vm.heap[child].attached);
+        assert!(!vm.heap[child].fields.contains_key(&("Landroid/view/View;".into(), "parent".into())));
     }
 
     #[test]
