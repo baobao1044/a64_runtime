@@ -189,7 +189,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (Some(cmd), Some(path), Some(class), Some(method)) if cmd == "apk-dex" => {
             run_dex_method(std::path::Path::new(&path), class.to_str().ok_or("invalid class")?, method.to_str().ok_or("invalid method name")?)
         }
-        _ => Err("usage: a64_runtime [apk-run-ui <file.apk> [out.bmp] [fuel] [--headless] | apk-run-probe <file.apk> [out.svg] [fuel] | apk-verify-v3 <fixture.apk> <sdk> | apk-smoke <fixture.apk> | elf-tls-smoke <fixture.elf> | elf-smoke <fixture.elf> | apk-manifest <fixture.apk> | apk-resource-label <fixture.apk> | apk-service-worker-verified <owned-service.apk> | apk-binder-activity-verified <owned-binder.apk> | apk-binder-activity-trace-verified <owned-binder.apk> | apk-binder-client-verified <owned-binder.apk> | apk-binder-ui-verified <owned-binder-ui.apk> | apk-run-dex-portable-verified <owned.apk> <i32> [fuel] | apk-portable-unsupported-verified <owned-alpha.apk> <i32> [fuel] | apk-run-dex-fields-verified <owned-fields.apk> <i32> [fuel] | apk-run-dex-activity-verified <owned-activity.apk> [fuel] | apk-run-dex-multidex-verified <owned-multidex.apk> [fuel] | apk-portable-text-verified <owned.apk> <sha256> [fuel] | apk-portable-input-verified <owned.apk> <sha256> [boot-fuel] | apk-lifecycle <fixture.apk> | apk-preview <fixture.apk> <frame.svg> | apk-preview-verified <signed-owned.apk> <frame.svg> | elf-state <fixture.elf> | elf-dbt <fixture.elf> [fuel] | apk-inventory <fixture.apk> | jni-smoke <fixture.apk> | apk-loopback-tcp-verified <fixture.apk> <42-or-99> | apk-loopback-verified <fixture.apk> <42-or-99> | apk-click-arg-jni-verified <fixture.apk> | apk-click-jni-verified <fixture.apk> | apk-click-cfg-verified <fixture.apk> | apk-click-verified <fixture.apk> | apk-click-session-verified <fixture.apk> | apk-ui-jni-verified <fixture.apk> <frame.svg> | jni-plt-verified <fixture.apk> | jni-env-smoke <fixture.so> | apk-session <fixture.apk> <state-root> <frame.svg> | apk-splits <base.apk> [split.apk ...] | apk-splits-verified <base.apk> [split.apk ...] | apk-split-dex-verified <class> <method> <base.apk> <feature.apk> | apk-shader-source-verified <leaf> <base.apk> <feature.apk> | apk-split-asset-verified <leaf> <base.apk> [split.apk ...] | apk-heartbeat <fixture.apk> | apk-dex-cfg <fixture.apk> <class> <method> | apk-dex <fixture.apk> <class-descriptor> <method>]".into()),
+        _ => Err("usage: a64_runtime [apk-run-ui <file.apk> [out.bmp] [fuel] [--advance-ms N] [--headless] | apk-run-probe <file.apk> [out.svg] [fuel] | apk-verify-v3 <fixture.apk> <sdk> | apk-smoke <fixture.apk> | elf-tls-smoke <fixture.elf> | elf-smoke <fixture.elf> | apk-manifest <fixture.apk> | apk-resource-label <fixture.apk> | apk-service-worker-verified <owned-service.apk> | apk-binder-activity-verified <owned-binder.apk> | apk-binder-activity-trace-verified <owned-binder.apk> | apk-binder-client-verified <owned-binder.apk> | apk-binder-ui-verified <owned-binder-ui.apk> | apk-run-dex-portable-verified <owned.apk> <i32> [fuel] | apk-portable-unsupported-verified <owned-alpha.apk> <i32> [fuel] | apk-run-dex-fields-verified <owned-fields.apk> <i32> [fuel] | apk-run-dex-activity-verified <owned-activity.apk> [fuel] | apk-run-dex-multidex-verified <owned-multidex.apk> [fuel] | apk-portable-text-verified <owned.apk> <sha256> [fuel] | apk-portable-input-verified <owned.apk> <sha256> [boot-fuel] | apk-lifecycle <fixture.apk> | apk-preview <fixture.apk> <frame.svg> | apk-preview-verified <signed-owned.apk> <frame.svg> | elf-state <fixture.elf> | elf-dbt <fixture.elf> [fuel] | apk-inventory <fixture.apk> | jni-smoke <fixture.apk> | apk-loopback-tcp-verified <fixture.apk> <42-or-99> | apk-loopback-verified <fixture.apk> <42-or-99> | apk-click-arg-jni-verified <fixture.apk> | apk-click-jni-verified <fixture.apk> | apk-click-cfg-verified <fixture.apk> | apk-click-verified <fixture.apk> | apk-click-session-verified <fixture.apk> | apk-ui-jni-verified <fixture.apk> <frame.svg> | jni-plt-verified <fixture.apk> | jni-env-smoke <fixture.so> | apk-session <fixture.apk> <state-root> <frame.svg> | apk-splits <base.apk> [split.apk ...] | apk-splits-verified <base.apk> [split.apk ...] | apk-split-dex-verified <class> <method> <base.apk> <feature.apk> | apk-shader-source-verified <leaf> <base.apk> <feature.apk> | apk-split-asset-verified <leaf> <base.apk> [split.apk ...] | apk-heartbeat <fixture.apk> | apk-dex-cfg <fixture.apk> <class> <method> | apk-dex <fixture.apk> <class-descriptor> <method>]".into()),
     }
 }
 
@@ -267,7 +267,7 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let mut bmp_out: Option<std::path::PathBuf> = None;
     let mut fuel: Option<u64> = None;
     let mut headless = false;
-    let mut advance_ms = 0u64;
+    let mut advance_ms: Option<u64> = None;
     let mut requested_size: Option<(u32, u32)> = None;
 
     let mut iter = args;
@@ -276,12 +276,16 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         if s == "--headless" {
             headless = true;
         } else if s == "--advance-ms" {
-            advance_ms = iter
+            if advance_ms.is_some() {
+                return Err("duplicate --advance-ms argument".into());
+            }
+            let ms = iter
                 .next()
                 .ok_or("missing --advance-ms")?
                 .to_str()
                 .ok_or("invalid milliseconds")?
                 .parse()?;
+            advance_ms = Some(ms);
         } else if s == "--size" {
             let dim = iter
                 .next()
@@ -308,8 +312,9 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         }
     }
     let path = apk_path.ok_or(
-        "usage: a64_runtime apk-run-ui <file.apk> [out.bmp] [fuel] [--size WxH] [--headless]",
+        "usage: a64_runtime apk-run-ui <file.apk> [out.bmp] [fuel] [--size WxH] [--advance-ms N] [--headless]",
     )?;
+    let advance_ms = advance_ms.unwrap_or(0);
     let fuel = fuel.unwrap_or(DEFAULT_FUEL);
     if fuel == 0 || fuel > MAX_FUEL {
         return Err(format!("fuel must be within 1..={MAX_FUEL}").into());
@@ -448,6 +453,17 @@ fn run_apk_ui_cmd(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         gl.write_framebuffer_bmp(out, w, h)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn apk_run_ui_rejects_duplicate_advance_ms_even_after_zero() {
+        let args = ["--advance-ms", "0", "--advance-ms", "1"];
+        let args = args.into_iter().map(std::ffi::OsString::from);
+        let err = super::run_apk_ui_cmd(args).unwrap_err();
+        assert_eq!(err.to_string(), "duplicate --advance-ms argument");
+    }
 }
 
 fn verify_v3_apk(path: &std::path::Path, sdk: u32) -> Result<(), Box<dyn Error>> {
