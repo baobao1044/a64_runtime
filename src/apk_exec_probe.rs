@@ -24188,6 +24188,36 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
+            // https://developer.android.com/reference/android/system/Os#access(java.lang.String,int)
+            // https://android.googlesource.com/platform/libcore/+/refs/heads/main/luni/src/main/native/libcore_io_Linux.cpp (Linux_access)
+            // Unlike File.exists(), Os.access throws on a missing path in the empty guest namespace.
+            ("Landroid/system/Os;", "access", "(Ljava/lang/String;I)Z") => {
+                self.record_call(format!(
+                    "hook {}->{}{} [sandboxed]",
+                    sig.class, sig.name, sig.proto
+                ));
+                let [path, mode] = args else {
+                    return err("invalid Os.access arguments");
+                };
+                if path.is_null_ref() {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "path")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                // https://man7.org/linux/man-pages/man2/access.2.html
+                let (errno, message) = if mode.as_i32() & !7 != 0 {
+                    (22, "access failed: EINVAL (Invalid argument)")
+                } else {
+                    (2, "access failed: ENOENT (No such file or directory)")
+                };
+                let class = "Landroid/system/ErrnoException;";
+                let exc = self.alloc_exception(class, message)?;
+                if let Value::Obj(id) = exc {
+                    self.heap[id]
+                        .fields
+                        .insert((class.into(), "errno".into()), Value::Int(errno));
+                }
+                return Ok(Some(CallOutcome::Thrown(exc)));
+            }
             // https://developer.android.com/reference/android/system/Os#chmod(java.lang.String,int)
             // java.io.File currently exposes an empty sandbox. Never call host chmod.
             ("Landroid/system/Os;", "chmod", "(Ljava/lang/String;I)V") => {
@@ -38426,6 +38456,41 @@ mod tests {
             *prefs = old.clone();
             assert_eq!(call(&mut vm, method, proto, &receiver), expected);
             assert_eq!(vm.shared_prefs["prefs"], old);
+        }
+    }
+
+    #[test]
+    fn os_access_throws_guest_errors_even_for_host_paths() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let sig = MethodSig {
+            class: "Landroid/system/Os;".into(),
+            name: "access".into(),
+            proto: "(Ljava/lang/String;I)Z".into(),
+        };
+        let host_path = Value::Str("Cargo.toml".into());
+        for (path, mode, errno) in [
+            (host_path, 0, Some(2)),
+            (Value::Str("/missing".into()), 7, Some(2)),
+            (Value::Str("/missing".into()), 8, Some(22)),
+            (Value::Null, 0, None),
+        ] {
+            let args = [path, Value::Int(mode)];
+            let Some(CallOutcome::Thrown(Value::Obj(id))) = vm
+                .try_framework_hook("LTask;", "run", 0, &sig, &args, 0)
+                .unwrap()
+            else {
+                panic!("expected guest exception for {args:?}");
+            };
+            let exc = &vm.heap[id];
+            if let Some(code) = errno {
+                assert_eq!(exc.class, "Landroid/system/ErrnoException;");
+                assert_eq!(
+                    exc.fields[&(exc.class.clone(), "errno".into())],
+                    Value::Int(code)
+                );
+            } else {
+                assert_eq!(exc.class, "Ljava/lang/NullPointerException;");
+            }
         }
     }
 
