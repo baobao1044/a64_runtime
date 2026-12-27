@@ -10086,6 +10086,15 @@ impl<'a> Vm<'a> {
         args: &[Value],
         depth: usize,
     ) -> Result<Option<CallOutcome>, ProbeError> {
+        // Optional OEM libraries are not part of the platform boot class path.
+        // https://source.android.com/docs/core/display/windowmanager-extensions
+        if (sig.class.starts_with("Landroidx/window/extensions/")
+            || sig.class.starts_with("Landroidx/window/sidecar/"))
+            && !self.class_owner.contains_key(&sig.class)
+        {
+            let exc = self.alloc_exception("Ljava/lang/NoClassDefFoundError;", &sig.class)?;
+            return Ok(Some(CallOutcome::Thrown(exc)));
+        }
         // Check explicit framework hooks first.
         let key = (sig.class.as_str(), sig.name.as_str(), sig.proto.as_str());
         match key {
@@ -38488,6 +38497,21 @@ mod tests {
                 assert_eq!(exc.class, "Ljava/lang/NullPointerException;");
             }
         }
+    }
+
+    #[test]
+    fn missing_oem_window_provider_throws_catchable_linkage_error() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let sig = MethodSig {
+            class: "Landroidx/window/extensions/WindowExtensionsProvider;".into(),
+            name: "getWindowExtensions".into(),
+            proto: "()Landroidx/window/extensions/WindowExtensions;".into(),
+        };
+        let CallOutcome::Thrown(exc) = vm.invoke("LTest;", "run", 0, 0x71, &sig, &[], 0).unwrap() else {
+            panic!("missing optional provider must throw");
+        };
+        assert_eq!(vm.value_class_desc(&exc).as_deref(), Some("Ljava/lang/NoClassDefFoundError;"));
+        assert!(vm.stop.is_none());
     }
 
     #[test]
