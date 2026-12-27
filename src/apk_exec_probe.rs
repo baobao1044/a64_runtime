@@ -11456,7 +11456,8 @@ impl<'a> Vm<'a> {
                                         self.layout_id = Some(res_id);
                                     }
                                     self.set_content_root(cid);
-                                } else if parent_attached && self.content_root_obj.is_none()
+                                } else if parent_attached
+                                    && self.content_root_obj.is_none()
                                     && self.inflated_views.contains_key(&cid)
                                 {
                                     self.set_content_root(pid);
@@ -14927,12 +14928,10 @@ impl<'a> Vm<'a> {
                 let val = if is_ac && idx == 0x7e { 1 } else { def };
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(val)))));
             }
-            (
-                "Landroid/content/res/TypedArray;",
-                "getResourceId",
-                "(II)I",
-            ) => {
-                let id = self.style_reference(args).unwrap_or_else(|| args.get(2).map_or(0, Value::as_i32));
+            ("Landroid/content/res/TypedArray;", "getResourceId", "(II)I") => {
+                let id = self
+                    .style_reference(args)
+                    .unwrap_or_else(|| args.get(2).map_or(0, Value::as_i32));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(id)))));
             }
             (
@@ -18019,6 +18018,36 @@ impl<'a> Vm<'a> {
                 self.record_call(
                     "hook ActivityManager.getMemoryInfo() -> 256 MiB [sandboxed]".into(),
                 );
+                return Ok(Some(CallOutcome::Returned(None)));
+            }
+            // https://developer.android.com/reference/android/app/ActivityManager#getMyMemoryState(android.app.ActivityManager.RunningAppProcessInfo)
+            ("Landroid/app/ActivityManager$RunningAppProcessInfo;", "<init>", "()V")
+            | (
+                "Landroid/app/ActivityManager;",
+                "getMyMemoryState",
+                "(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
+            ) => {
+                let Some(Value::Obj(id)) = args.first() else {
+                    let exc =
+                        self.alloc_exception("Ljava/lang/NullPointerException;", "outState")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                };
+                let cls = "Landroid/app/ActivityManager$RunningAppProcessInfo;";
+                let init = sig.name == "<init>";
+                let importance = if init { 1000 } else { 100 };
+                // The guest runs a single foreground app and has received no trim events.
+                for (field, value) in [
+                    ("pid", if init { 0 } else { 1 }),
+                    ("uid", if init { 0 } else { 10_000 }),
+                    ("importance", importance),
+                    ("lastTrimLevel", 0),
+                    ("lru", 0),
+                    ("importanceReasonCode", 0),
+                ] {
+                    self.heap[*id]
+                        .fields
+                        .insert((cls.into(), field.into()), Value::Int(value));
+                }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/app/ActivityManager;", "isRunningInUserTestHarness", "()Z") => {
@@ -30391,6 +30420,7 @@ impl<'a> Vm<'a> {
                 if let Value::Arr(src) = *value {
                     let a = self.alloc_array(&self.arrays[src].desc.clone(), self.arrays[src].items.len())?;
                     self.arrays[a].items = self.arrays[src].items.clone();
+                    self.arrays[a].items = self.arrays[src].items.clone();
                     return Ok(CallOutcome::Returned(Some(Value::Arr(a))));
                 }
                 return Ok(CallOutcome::Returned(Some(value.clone())));
@@ -38507,11 +38537,45 @@ mod tests {
             name: "getWindowExtensions".into(),
             proto: "()Landroidx/window/extensions/WindowExtensions;".into(),
         };
-        let CallOutcome::Thrown(exc) = vm.invoke("LTest;", "run", 0, 0x71, &sig, &[], 0).unwrap() else {
+        let CallOutcome::Thrown(exc) = vm.invoke("LTest;", "run", 0, 0x71, &sig, &[], 0).unwrap()
+        else {
             panic!("missing optional provider must throw");
         };
-        assert_eq!(vm.value_class_desc(&exc).as_deref(), Some("Ljava/lang/NoClassDefFoundError;"));
+        assert_eq!(
+            vm.value_class_desc(&exc).as_deref(),
+            Some("Ljava/lang/NoClassDefFoundError;")
+        );
         assert!(vm.stop.is_none());
+    }
+
+    #[test]
+    fn process_memory_state_updates_guest_info_in_place() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let class = "Landroid/app/ActivityManager$RunningAppProcessInfo;";
+        let id = vm.alloc(class).unwrap();
+        for (owner, name, proto, pid) in [
+            (class, "<init>", "()V", 0),
+            (
+                "Landroid/app/ActivityManager;",
+                "getMyMemoryState",
+                "(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
+                1,
+            ),
+        ] {
+            let sig = MethodSig {
+                class: owner.into(),
+                name: name.into(),
+                proto: proto.into(),
+            };
+            let result = vm
+                .try_framework_hook("LTest;", "run", 0, &sig, &[Value::Obj(id)], 0)
+                .unwrap();
+            assert!(matches!(result, Some(CallOutcome::Returned(None))));
+            assert_eq!(
+                vm.heap[id].fields[&(class.into(), "pid".into())],
+                Value::Int(pid)
+            );
+        }
     }
 
     #[test]
@@ -38679,8 +38743,12 @@ mod tests {
         };
         let query = [owner.clone(), task.clone()];
         for expected in [1, 0] {
-            let out = vm.try_framework_hook("LTask;", "run", 0, &has, &query, 0).unwrap();
-            assert!(matches!(out, Some(CallOutcome::Returned(Some(Value::Int(n)))) if n == expected));
+            let out = vm
+                .try_framework_hook("LTask;", "run", 0, &has, &query, 0)
+                .unwrap();
+            assert!(
+                matches!(out, Some(CallOutcome::Returned(Some(Value::Int(n)))) if n == expected)
+            );
             vm.cancel_ui(Some(&owner), Some(&task));
         }
         // More than 20 Dalvik instructions in this turn are not 20ms of idle time.
@@ -39411,7 +39479,9 @@ mod tests {
             Value::Obj(parent),
             Value::Int(0),
         ];
-        let result = vm.try_framework_hook("LTest;", "run", 0, &sig, &args, 0).unwrap();
+        let result = vm
+            .try_framework_hook("LTest;", "run", 0, &sig, &args, 0)
+            .unwrap();
         let Some(CallOutcome::Returned(Some(Value::Obj(child)))) = result else {
             panic!("expected inflated child");
         };
@@ -39419,11 +39489,19 @@ mod tests {
         assert!(vm.content_root_obj.is_none() && !vm.heap[child].attached);
         let mut attach = args;
         attach[3] = Value::Int(1);
-        let result = vm.try_framework_hook("LTest;", "run", 0, &sig, &attach, 0).unwrap();
-        assert!(matches!(result, Some(CallOutcome::Returned(Some(Value::Obj(id)))) if id == parent));
+        let result = vm
+            .try_framework_hook("LTest;", "run", 0, &sig, &attach, 0)
+            .unwrap();
+        assert!(
+            matches!(result, Some(CallOutcome::Returned(Some(Value::Obj(id)))) if id == parent)
+        );
         assert!(vm.content_root_obj.is_none() && !vm.heap[parent].attached);
         assert_eq!(vm.view_children[&parent].len(), 1);
-        assert!(!vm.heap[child].fields.contains_key(&("Landroid/view/View;".into(), "parent".into())));
+        assert!(
+            !vm.heap[child]
+                .fields
+                .contains_key(&("Landroid/view/View;".into(), "parent".into()))
+        );
     }
 
     #[test]
