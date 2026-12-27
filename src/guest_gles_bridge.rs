@@ -10565,6 +10565,29 @@ mod angle_host {
         }
     }
 
+    #[test]
+    fn wm_char_combines_surrogates_once_and_discards_unpaired_units() {
+        // No window or class was created, so skip the Win32 cleanup in Drop.
+        let mut window = std::mem::ManuallyDrop::new(HiddenWindow {
+            hwnd: ptr::null_mut(),
+            instance: ptr::null_mut(),
+            class_name: Vec::new(),
+            visible: false,
+            style: 0,
+            ex_style: 0,
+            close_requested: false,
+            pending_size: None,
+            pending_high_surrogate: None,
+        });
+        let mut decode = |unit| window.decode_wm_char_unit(unit);
+        assert_eq!(decode(0xD83D), None);
+        assert_eq!(decode(0xDE00), Some(0x1F600));
+        assert_eq!(decode(0xDE00), None);
+        assert_eq!(decode(0xD83D), None);
+        assert_eq!(decode(0x0041), Some('A' as u32));
+        assert_eq!(decode(0xDE00), None);
+    }
+
     impl Drop for HiddenWindow {
         fn drop(&mut self) {
             let my_id = self.hwnd as usize;
