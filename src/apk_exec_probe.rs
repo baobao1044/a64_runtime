@@ -11274,6 +11274,17 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
             }
+            // https://developer.android.com/reference/android/view/View#postDelayed(java.lang.Runnable,long)
+            ("Landroid/view/View;", "postDelayed", "(Ljava/lang/Runnable;J)Z") => {
+                let delay = (arg_wide(args, 2) as i64).max(0) as u64;
+                let queued = args
+                    .get(1)
+                    .is_some_and(|r| self.queue_ui(args.first(), r.clone(), delay, false));
+                self.record_call(format!(
+                    "hook View.postDelayed delay={delay} queued={queued}"
+                ));
+                return Ok(Some(CallOutcome::Returned(Some(Value::Int(queued as i32)))));
+            }
             ("Landroid/view/View;", "postOnAnimation", "(Ljava/lang/Runnable;)V") => {
                 if let Some(r) = args.get(1).cloned()
                     && !r.is_null_ref()
@@ -38545,6 +38556,21 @@ mod tests {
         vm.pump_ui_runnables().unwrap();
         assert_eq!(vm.steps, 56);
         assert!(vm.pending_threads.is_empty() && !vm.in_park_pump && vm.stop.is_none());
+        let view = Value::Obj(vm.alloc("Landroid/view/View;").unwrap());
+        let view_post = MethodSig {
+            class: "Landroid/view/View;".into(),
+            ..post
+        };
+        let args = [view, task, Value::Int(20), Value::Int(0)];
+        assert!(matches!(
+            vm.try_framework_hook("LTask;", "run", 0, &view_post, &args, 0)
+                .unwrap(),
+            Some(CallOutcome::Returned(Some(Value::Int(1))))
+        ));
+        assert!(!vm.tick_ui(19).unwrap());
+        assert!(vm.tick_ui(1).unwrap());
+        assert_eq!(vm.steps, 57);
+        assert!(!vm.tick_ui(1).unwrap());
         assert_eq!(vm.fuel, 4096);
     }
 
