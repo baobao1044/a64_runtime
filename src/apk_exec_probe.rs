@@ -2555,7 +2555,9 @@ impl<'a> Vm<'a> {
             "Ljava/lang/VirtualMachineError;" | "Ljava/util/ServiceConfigurationError;" => {
                 Some("Ljava/lang/Error;")
             }
-            "Ljava/lang/InterruptedException;" => Some("Ljava/lang/Exception;"),
+            "Ljava/lang/InterruptedException;" | "Landroid/system/ErrnoException;" => {
+                Some("Ljava/lang/Exception;")
+            }
             "Ljava/net/UnknownHostException;" | "Ljava/nio/file/FileSystemException;" => {
                 Some("Ljava/io/IOException;")
             }
@@ -23636,7 +23638,11 @@ impl<'a> Vm<'a> {
                 let aid = self.alloc_array("[B", 4)?;
                 return Ok(Some(CallOutcome::Returned(Some(Value::Arr(aid)))));
             }
-            ("Ljava/net/Proxy;" | "Ljava/net/Proxy$Type;" | "Ljava/net/InetSocketAddress;", _, _) => {
+            (
+                "Ljava/net/Proxy;" | "Ljava/net/Proxy$Type;" | "Ljava/net/InetSocketAddress;",
+                _,
+                _,
+            ) => {
                 if let Some(outcome) = self.handle_proxy(key, args)? {
                     return Ok(Some(outcome));
                 }
@@ -24105,6 +24111,23 @@ impl<'a> Vm<'a> {
                     }
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
+            }
+            // https://developer.android.com/reference/android/system/Os#chmod(java.lang.String,int)
+            // java.io.File currently exposes an empty sandbox. Never call host chmod.
+            ("Landroid/system/Os;", "chmod", "(Ljava/lang/String;I)V") => {
+                if args.first().is_none_or(Value::is_null_ref) {
+                    let exc = self.alloc_exception("Ljava/lang/NullPointerException;", "path")?;
+                    return Ok(Some(CallOutcome::Thrown(exc)));
+                }
+                let class = "Landroid/system/ErrnoException;";
+                let exc = self
+                    .alloc_exception(class, "chmod failed: ENOENT (No such file or directory)")?;
+                if let Value::Obj(id) = exc {
+                    self.heap[id]
+                        .fields
+                        .insert((class.into(), "errno".into()), Value::Int(2));
+                }
+                return Ok(Some(CallOutcome::Thrown(exc)));
             }
             ("Landroid/system/Os;", "setenv", _)
             | ("Landroid/widget/LinearLayout;", "setGravity", _)
@@ -33282,7 +33305,10 @@ impl<'a> Vm<'a> {
             return Ok(false);
         }
         self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
-        if !self.ui_ready() {
+        if !self.ui_ready()
+            && self.pending_runnables.is_empty()
+            && (!self.probe_idle_threads || self.pending_threads.is_empty())
+        {
             return Ok(false);
         }
         // Frame ticks spend remaining fuel, never grant a fresh input budget.
@@ -38206,6 +38232,30 @@ mod tests {
     }
 
     #[test]
+    fn chmod_missing_path_throws_guest_errno() {
+        let mut vm = Vm::new(String::new(), &[], &[], None, 4096).unwrap();
+        let sig = MethodSig {
+            class: "Landroid/system/Os;".into(),
+            name: "chmod".into(),
+            proto: "(Ljava/lang/String;I)V".into(),
+        };
+        let args = [Value::Str("/missing".into()), Value::Int(0o600)];
+        let Some(CallOutcome::Thrown(Value::Obj(id))) = vm
+            .try_framework_hook("LTask;", "run", 0, &sig, &args, 0)
+            .unwrap()
+        else {
+            panic!("expected guest ErrnoException");
+        };
+        let exc = &vm.heap[id];
+        assert_eq!(exc.class, "Landroid/system/ErrnoException;");
+        assert!(vm.is_assignable_to(&exc.class, "Ljava/lang/Exception;"));
+        assert_eq!(
+            exc.fields[&(exc.class.clone(), "errno".into())],
+            Value::Int(2)
+        );
+    }
+
+    #[test]
     fn idle_ui_pumps_bounded_executor_callbacks() {
         let mut b = DexBuilder::new();
         let mid = b.method_id("LTask;", "run", "V", &[]);
@@ -38229,7 +38279,7 @@ mod tests {
         assert!(vm.stop.is_none() && vm.ui_runnables.is_empty());
         assert_eq!(vm.pending_runnables.len(), 1);
         assert_eq!(vm.steps, 32);
-        vm.pump_ui_runnables().unwrap();
+        assert!(vm.tick_ui(0).unwrap());
         assert_eq!(vm.steps, 33);
         let owner = Value::Obj(vm.alloc("Landroid/os/Handler;").unwrap());
         let other = Value::Obj(vm.alloc("Landroid/os/Handler;").unwrap());
