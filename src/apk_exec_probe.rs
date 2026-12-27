@@ -1643,6 +1643,7 @@ struct Vm<'a> {
     boolean_true_obj: usize,
     boolean_false_obj: usize,
     pending_threads: Vec<usize>,
+    active_guest_threads: Vec<usize>,
     main_thread_obj: Option<usize>,
     main_looper_obj: Option<usize>,
     launcher_intent_obj: Option<usize>,
@@ -1912,6 +1913,7 @@ impl<'a> Vm<'a> {
             boolean_true_obj,
             boolean_false_obj,
             pending_threads: Vec::new(),
+            active_guest_threads: Vec::new(),
             main_thread_obj: None,
             main_looper_obj: None,
             launcher_intent_obj: None,
@@ -3781,7 +3783,11 @@ impl<'a> Vm<'a> {
     ) -> Result<CallOutcome, ProbeError> {
         let cls = "Ljava/lang/Thread;".to_owned();
         if name == "currentThread" && proto == "()Ljava/lang/Thread;" {
-            let id = self.ensure_main_thread()?;
+            // https://developer.android.com/reference/java/lang/Thread#currentThread()
+            let id = match self.active_guest_threads.last() {
+                Some(&tid) => tid,
+                None => self.ensure_main_thread()?,
+            };
             return Ok(CallOutcome::Returned(Some(Value::Obj(id))));
         }
         if name == "getDefaultUncaughtExceptionHandler"
@@ -3903,9 +3909,13 @@ impl<'a> Vm<'a> {
                     .map_or(0, Value::as_i32);
                 Ok(CallOutcome::Returned(Some(Value::Int(i32::from(d != 0)))))
             }
-            ("isAlive", "()Z") | ("isInterrupted", "()Z") => {
-                Ok(CallOutcome::Returned(Some(Value::Int(0))))
+            ("isAlive", "()Z") => {
+                let alive = self.main_thread_obj == Some(*id)
+                    || self.pending_threads.contains(id)
+                    || self.active_guest_threads.contains(id);
+                Ok(CallOutcome::Returned(Some(Value::Int(i32::from(alive)))))
             }
+            ("isInterrupted", "()Z") => Ok(CallOutcome::Returned(Some(Value::Int(0)))),
             ("interrupt", "()V")
             | ("setPriority", "(I)V")
             | ("setUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V") => {
@@ -33269,6 +33279,8 @@ impl<'a> Vm<'a> {
         self.fuel = self.fuel.min(self.steps.saturating_add(40_000));
         self.in_park_pump = true;
         self.yield_coop_worker = false;
+        // Only scheduler dispatch changes identity, not a direct Thread.run() call.
+        self.active_guest_threads.push(tid);
         let result = self.invoke(
             caller_class,
             caller_method,
@@ -33278,6 +33290,7 @@ impl<'a> Vm<'a> {
             &[receiver],
             depth,
         );
+        self.active_guest_threads.pop();
         (self.fuel, self.in_park_pump, self.yield_coop_worker) = saved;
         result
     }
@@ -38340,6 +38353,75 @@ mod tests {
         assert!(!vm.tick_ui(1000).unwrap());
         assert_eq!(millis(&mut vm, "uptimeMillis"), uptime + 1000);
         assert_eq!(millis(&mut vm, "currentThreadTimeMillis"), cpu);
+    }
+
+    #[test]
+    fn guest_thread_identity_is_scoped_to_worker_dispatch() {
+        let thread = "Ljava/lang/Thread;";
+        let mut b = DexBuilder::new();
+        let mid = b.method_id("LTask;", "run", "V", &[]);
+        let current = b.method_id(thread, "currentThread", thread, &[]);
+        let alive = b.method_id(thread, "isAlive", "Z", &[]);
+        let seen = b.field_id("LTask;", "seen", thread, false);
+        let live = b.field_id("LTask;", "live", "Z", false);
+        let dex = b.build(&[DexClassSpec {
+            desc: "LTask;",
+            super_desc: "Ljava/lang/Object;",
+            direct_methods: vec![],
+            virtual_methods: vec![DexMethodSpec {
+                mid,
+                registers: 2,
+                ins: 1,
+                insns: &[
+                    0x0071, current, 0, 0x000c, // v0 = Thread.currentThread()
+                    0x105b, seen, // this.seen = v0
+                    0x106e, alive, 0, 0x000a, // v0 = v0.isAlive()
+                    0x105c, live, // this.live = v0
+                    0x000e,
+                ],
+            }],
+        }]);
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let main = vm.ensure_main_thread().unwrap();
+        let tid = vm.alloc(thread).unwrap();
+        let task = vm.alloc("LTask;").unwrap();
+        vm.heap[tid]
+            .fields
+            .insert((thread.into(), "target".into()), Value::Obj(task));
+        let op = |vm: &mut Vm<'_>, name, proto, args: &[Value]| {
+            vm.handle_thread_op("LTask;", "test", 0, name, proto, args, 0)
+                .unwrap()
+        };
+        let args = [Value::Obj(tid)];
+        op(&mut vm, "start", "()V", &args);
+        assert!(matches!(
+            op(&mut vm, "isAlive", "()Z", &args),
+            CallOutcome::Returned(Some(Value::Int(1)))
+        ));
+        vm.probe_idle_threads = true;
+        vm.pump_ui_runnables().unwrap();
+        assert!(vm.stop.is_none(), "{:?}", vm.stop);
+        let fields = &vm.heap[task].fields;
+        assert!(matches!(fields[&("LTask;".into(), "seen".into())], Value::Obj(id) if id == tid));
+        assert!(matches!(
+            fields[&("LTask;".into(), "live".into())],
+            Value::Int(1)
+        ));
+        assert!(matches!(
+            op(&mut vm, "isAlive", "()Z", &args),
+            CallOutcome::Returned(Some(Value::Int(0)))
+        ));
+        assert!(matches!(
+            op(&mut vm, "currentThread", "()Ljava/lang/Thread;", &[]),
+            CallOutcome::Returned(Some(Value::Obj(id))) if id == main
+        ));
+        vm.fuel = vm.steps + 1;
+        assert!(matches!(
+            vm.run_guest_thread(tid, "LTask;", "test", 0, 0).unwrap(),
+            CallOutcome::Stopped
+        ));
+        assert!(vm.active_guest_threads.is_empty() && !vm.in_park_pump);
     }
 
     #[test]
