@@ -33,6 +33,8 @@ const MAX_HEAP: usize = 65_536;
 const MAX_ARRAYS: usize = 4_096;
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_COLLECTION_ITEMS: usize = 1_024;
+const SCHEDULED_TASK: &str =
+    "Ljava/util/concurrent/ScheduledThreadPoolExecutor$ScheduledFutureTask;";
 const MAX_STRING_BYTES: usize = 65_536;
 pub const MAX_FUEL: u64 = 1_000_000;
 const ACC_STATIC: u32 = 0x0008;
@@ -1664,6 +1666,7 @@ struct Vm<'a> {
     proxy_handlers: HashMap<usize, (usize, Vec<String>)>,
     unsafe_offsets: Vec<(String, String)>,
     pending_runnables: Vec<Value>,
+    delayed_workers: Vec<(u64, usize)>, // (idle_ms deadline, FutureTask id)
     ui_runnables: Vec<UiTask>,
     idle_ms: u64,
     executors: HashMap<usize, bool>,
@@ -1934,6 +1937,7 @@ impl<'a> Vm<'a> {
             proxy_handlers: HashMap::new(),
             unsafe_offsets: Vec::new(),
             pending_runnables: Vec::new(),
+            delayed_workers: Vec::new(),
             ui_runnables: Vec::new(),
             idle_ms: 0,
             executors,
@@ -2339,6 +2343,7 @@ impl<'a> Vm<'a> {
             "Ljava/util/concurrent/ThreadPoolExecutor;" => {
                 Some("Ljava/util/concurrent/AbstractExecutorService;")
             }
+            SCHEDULED_TASK => Some("Ljava/util/concurrent/FutureTask;"),
             "Ljava/util/concurrent/AbstractExecutorService;" => Some("Ljava/lang/Object;"),
             "Ljava/lang/Exception;" | "Ljava/lang/Error;" => Some("Ljava/lang/Throwable;"),
             "Ljava/lang/LinkageError;" => Some("Ljava/lang/Error;"),
@@ -2794,6 +2799,11 @@ impl<'a> Vm<'a> {
 
     fn framework_interfaces(class: &str) -> &'static [&'static str] {
         match class {
+            SCHEDULED_TASK => &[
+                "Ljava/util/concurrent/ScheduledFuture;",
+                "Ljava/util/concurrent/Future;",
+                "Ljava/lang/Runnable;",
+            ],
             "Landroid/view/ViewGroup;" => {
                 &["Landroid/view/ViewParent;", "Landroid/view/ViewManager;"]
             }
@@ -17593,6 +17603,12 @@ impl<'a> Vm<'a> {
                         if done != 0 {
                             return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
                         }
+                        if self.heap.get(id).is_some_and(|o| o.class == SCHEDULED_TASK) {
+                            self.delayed_workers.retain(|&(_, fid)| fid != id);
+                            self.pending_runnables
+                                .retain(|r| !r.same_ref(&Value::Obj(id)));
+                            self.record_call(format!("hook ScheduledFuture.cancel(obj#{id})"));
+                        }
                         if let Some(obj) = self.heap.get_mut(id) {
                             obj.fields
                                 .insert((cls.to_owned(), "done".into()), Value::Int(1));
@@ -17642,6 +17658,21 @@ impl<'a> Vm<'a> {
                             return Ok(Some(CallOutcome::Thrown(exc)));
                         }
                         if done == 0 {
+                            // Ordinary FutureTask.get runs inline. Never shortcut a scheduled delay.
+                            if self.heap.get(id).is_some_and(|o| o.class == SCHEDULED_TASK) {
+                                if sig.name == "get" {
+                                    self.stop_at(
+                                        caller_class,
+                                        caller_method,
+                                        caller_pc,
+                                        "unsupported blocking ScheduledFuture.get",
+                                    );
+                                    return Ok(Some(CallOutcome::Stopped));
+                                }
+                                if self.delayed_workers.iter().any(|&(_, fid)| fid == id) {
+                                    return Ok(Some(CallOutcome::Returned(None)));
+                                }
+                            }
                             if let Value::Obj(cb_id) = callable {
                                 let cb_cls = self.heap.get(cb_id).map_or_else(
                                     || "Ljava/util/concurrent/Callable;".into(),
@@ -30554,6 +30585,12 @@ impl<'a> Vm<'a> {
                         )?;
                         return Ok(CallOutcome::Thrown(exc));
                     }
+                    if sig.name == "schedule"
+                        && sig.proto
+                            == "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"
+                    {
+                        return self.schedule_worker(args);
+                    }
                     let sfid = self.alloc("Ljava/util/concurrent/ScheduledFuture;")?;
                     return Ok(CallOutcome::Returned(Some(Value::Obj(sfid))));
                 }
@@ -33558,11 +33595,55 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    // https://developer.android.com/reference/java/util/concurrent/ScheduledExecutorService#schedule(java.lang.Runnable,long,java.util.concurrent.TimeUnit)
+    fn schedule_worker(&mut self, args: &[Value]) -> Result<CallOutcome, ProbeError> {
+        let (Some(Value::Obj(task)), Some(Value::Obj(unit))) = (args.get(1), args.get(4)) else {
+            return Ok(CallOutcome::Thrown(self.alloc_exception(
+                "Ljava/lang/NullPointerException;",
+                "schedule null command or unit",
+            )?));
+        };
+        let key = ("Ljava/util/concurrent/TimeUnit;".to_owned(), "nanos".into());
+        let Some(Value::Wide(nanos)) = self.heap.get(*unit).and_then(|o| o.fields.get(&key)) else {
+            return err("invalid schedule TimeUnit");
+        };
+        // Round up sub-millisecond delays and saturate before adding to the VM clock.
+        let delay = (arg_wide(args, 2) as i64).max(0) as u128;
+        let ms = (delay * u128::from(*nanos)).div_ceil(1_000_000);
+        let due = self.idle_ms.saturating_add(ms.min(u64::MAX as u128) as u64);
+        if self.delayed_workers.len() >= MAX_COLLECTION_ITEMS {
+            return Ok(CallOutcome::Thrown(self.alloc_exception(
+                "Ljava/util/concurrent/RejectedExecutionException;",
+                "scheduled worker queue full",
+            )?));
+        }
+        let fid = self.alloc(SCHEDULED_TASK)?;
+        let task_key = (
+            "Ljava/util/concurrent/FutureTask;".into(),
+            "runnable".into(),
+        );
+        self.heap[fid].fields.insert(task_key, Value::Obj(*task));
+        let index = self.delayed_workers.partition_point(|&(at, _)| at <= due);
+        self.delayed_workers.insert(index, (due, fid));
+        self.record_call(format!(
+            "hook ScheduledExecutorService.schedule -> obj#{fid} due={due}"
+        ));
+        Ok(CallOutcome::Returned(Some(Value::Obj(fid))))
+    }
+
     fn tick_ui(&mut self, elapsed_ms: u64) -> Result<bool, ProbeError> {
         if self.stop.is_some() {
             return Ok(false);
         }
         self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
+        // The worker pump pops from the end. Leave overflow queued for a later tick.
+        let ready = self
+            .delayed_workers
+            .partition_point(|&(at, _)| at <= self.idle_ms);
+        let count = ready.min(MAX_COLLECTION_ITEMS.saturating_sub(self.pending_runnables.len()));
+        for (_, fid) in self.delayed_workers.drain(..count).rev() {
+            self.pending_runnables.push(Value::Obj(fid));
+        }
         if !self.ui_ready()
             && self.pending_runnables.is_empty()
             && (!self.probe_idle_threads || self.pending_threads.is_empty())
@@ -38724,11 +38805,10 @@ mod tests {
         assert!(vm.active_guest_threads.is_empty() && !vm.in_park_pump);
     }
 
-    #[test]
-    fn idle_ui_pumps_bounded_executor_callbacks() {
+    fn runnable_task_dex() -> Vec<u8> {
         let mut b = DexBuilder::new();
         let mid = b.method_id("LTask;", "run", "V", &[]);
-        let dex = b.build(&[DexClassSpec {
+        b.build(&[DexClassSpec {
             desc: "LTask;",
             super_desc: "Ljava/lang/Object;",
             direct_methods: vec![],
@@ -38738,7 +38818,85 @@ mod tests {
                 ins: 1,
                 insns: &[0x000e],
             }],
-        }]);
+        }])
+    }
+
+    #[test]
+    fn scheduled_workers_run_once_on_ticks_and_cancel_by_future() {
+        let dex = runnable_task_dex();
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let task = Value::Obj(vm.alloc("LTask;").unwrap());
+        let pool = vm
+            .alloc("Ljava/util/concurrent/ScheduledThreadPoolExecutor;")
+            .unwrap();
+        vm.executors.insert(pool, false);
+        let schedule = |vm: &mut Vm<'_>, delay: i64| {
+            let sig = MethodSig {
+                class: "Ljava/util/concurrent/ScheduledExecutorService;".into(),
+                name: "schedule".into(),
+                proto: "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;".into(),
+            };
+            let key = (
+                "Ljava/util/concurrent/TimeUnit;".into(),
+                "MICROSECONDS".into(),
+            );
+            let args = [
+                Value::Obj(pool),
+                task.clone(),
+                Value::Int(delay as i32),
+                Value::Int((delay >> 32) as i32),
+                vm.statics[&key].clone(),
+            ];
+            vm.invoke("LTask;", "test", 0, 0x72, &sig, &args, 0)
+                .unwrap()
+        };
+        let cancel = |vm: &mut Vm<'_>, future: Value| {
+            let sig = MethodSig {
+                class: "Ljava/util/concurrent/ScheduledFuture;".into(),
+                name: "cancel".into(),
+                proto: "(Z)Z".into(),
+            };
+            let args = [future, Value::Int(0)];
+            let result = vm
+                .invoke("LTask;", "test", 0, 0x72, &sig, &args, 0)
+                .unwrap();
+            matches!(result, CallOutcome::Returned(Some(Value::Int(1))))
+        };
+        let CallOutcome::Returned(Some(first)) = schedule(&mut vm, 1001) else {
+            panic!()
+        };
+        let CallOutcome::Returned(Some(second)) = schedule(&mut vm, 1001) else {
+            panic!()
+        };
+        assert!(cancel(&mut vm, second.clone()));
+        assert!(!cancel(&mut vm, second));
+        assert!(!vm.tick_ui(1).unwrap());
+        assert!(vm.tick_ui(1).unwrap());
+        assert_eq!(vm.steps, 1);
+        assert!(!cancel(&mut vm, first));
+        assert!(!vm.tick_ui(100).unwrap());
+
+        // Hold the pump to observe promotion and cancel before worker dispatch.
+        let CallOutcome::Returned(Some(now)) = schedule(&mut vm, -1) else {
+            panic!()
+        };
+        vm.in_park_pump = true;
+        assert!(vm.tick_ui(0).unwrap());
+        vm.in_park_pump = false;
+        assert_eq!(vm.pending_runnables, [now.clone()]);
+        assert!(cancel(&mut vm, now));
+        assert!(!vm.tick_ui(0).unwrap());
+        assert_eq!(vm.steps, 1);
+        assert!(vm.stop.is_none());
+        vm.delayed_workers
+            .resize(MAX_COLLECTION_ITEMS, (u64::MAX, 0));
+        assert!(matches!(schedule(&mut vm, 0), CallOutcome::Thrown(_)));
+    }
+
+    #[test]
+    fn idle_ui_pumps_bounded_executor_callbacks() {
+        let dex = runnable_task_dex();
         let images = [DexImage::parse(1, &dex).unwrap()];
         let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
         let task = Value::Obj(vm.alloc("LTask;").unwrap());
