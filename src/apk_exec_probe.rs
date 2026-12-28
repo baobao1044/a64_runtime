@@ -13,6 +13,7 @@ use std::fmt;
 mod annotations;
 mod generic;
 mod handler;
+mod storage_settings;
 mod proxy;
 mod styled;
 
@@ -134,6 +135,7 @@ pub struct ProbeReport {
     pub executed_steps: u64,
     pub calls: Vec<String>,
     pub ui_text: Option<String>,
+    pub storage_prompt: bool,
     pub ui_tree: Option<axml_layout::InflatedNode>,
     pub id_names: HashMap<u32, String>,
     pub layout_id: Option<u32>,
@@ -1685,6 +1687,8 @@ struct Vm<'a> {
     id_map: HashMap<u32, usize>,
     layout_id: Option<u32>,
     activity_obj: Option<usize>,
+    storage_prompt: bool,
+    storage_granted: bool,
     application_obj: Option<usize>,
     loaded_jni_libs: std::collections::HashSet<String>,
     jni_bridges: Vec<crate::bionic_jni_bridge::BionicJniBridge>,
@@ -1957,6 +1961,8 @@ impl<'a> Vm<'a> {
             id_map: HashMap::new(),
             layout_id: None,
             activity_obj: None,
+            storage_prompt: false,
+            storage_granted: false,
             application_obj: None,
             loaded_jni_libs: std::collections::HashSet::new(),
             jni_bridges: Vec::new(),
@@ -17918,7 +17924,8 @@ impl<'a> Vm<'a> {
                 "isExternalStorageManager",
                 "()Z" | "(Ljava/io/File;)Z",
             )
-            | ("Landroid/os/Environment;", "isExternalStorageRemovable", "()Z") => {
+            => return Ok(Some(CallOutcome::Returned(Some(Value::Int(self.storage_granted.into()))))),
+            ("Landroid/os/Environment;", "isExternalStorageRemovable", "()Z") => {
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
             }
             ("Landroid/os/Environment;", "isExternalStorageEmulated", "()Z") => {
@@ -18295,6 +18302,10 @@ impl<'a> Vm<'a> {
                 "startActivity",
                 "(Landroid/content/Intent;)V" | "(Landroid/content/Intent;Landroid/os/Bundle;)V",
             ) => {
+                if self.storage_settings_request(args) {
+                    self.storage_prompt = true;
+                    self.record_call("settings: virtual storage access requested".into());
+                }
                 self.record_call("hook Context.startActivity() [sandboxed]".into());
                 return Ok(Some(CallOutcome::Returned(None)));
             }
@@ -33383,6 +33394,7 @@ impl<'a> Vm<'a> {
             executed_steps: self.steps,
             calls: self.snapshot_calls(),
             ui_text: self.ui_text.clone(),
+            storage_prompt: self.storage_prompt,
             ui_tree: self.ui_tree.clone(),
             id_names,
             layout_id: self.layout_id,
@@ -33556,8 +33568,7 @@ impl<'a> Vm<'a> {
     // Cold launch has no saved state. Both initial and subsequent activities
     // must complete the support library's post callbacks before the UI pump.
     fn resume_created_activity(&mut self, class: &str, id: usize) -> Result<(), ProbeError> {
-        let finishing = ("Landroid/app/Activity;".to_owned(), "finishing".to_owned());
-        for phase in [
+        self.activity_phases(class, id, &[
             "onActivityPostCreated",
             "onStart",
             "onActivityPostStarted",
@@ -33565,7 +33576,12 @@ impl<'a> Vm<'a> {
             "onResume",
             "onPostResume",
             "onActivityPostResumed",
-        ] {
+        ])
+    }
+
+    fn activity_phases(&mut self, class: &str, id: usize, phases: &[&str]) -> Result<(), ProbeError> {
+        let finishing = ("Landroid/app/Activity;".to_owned(), "finishing".to_owned());
+        for &phase in phases {
             if self.stop.is_some()
                 || self.heap[id]
                     .fields
@@ -33777,6 +33793,9 @@ impl<'a> Vm<'a> {
         res_id: Option<u32>,
         step_fuel: u64,
     ) -> Result<bool, ProbeError> {
+        if self.storage_prompt {
+            return self.storage_choice(view_obj, step_fuel);
+        }
         let start_oid = view_obj
             .filter(|&id| id < self.heap.len())
             .or_else(|| res_id.and_then(|rid| self.id_map.get(&rid).copied()));
@@ -33873,6 +33892,9 @@ impl<'a> Vm<'a> {
         submit: bool,
         step_fuel: u64,
     ) -> Result<bool, ProbeError> {
+        if self.storage_prompt {
+            return Ok(false);
+        }
         let target = view_obj
             .filter(|&id| id < self.heap.len())
             .or_else(|| res_id.and_then(|rid| self.id_map.get(&rid).copied()))
@@ -34831,6 +34853,12 @@ fn push_inflated_ui_boxes(
 }
 
 pub fn build_probe_ui_scene(report: &ProbeReport, width: u32, height: u32) -> ProbeUiScene {
+    build_scene(report, width, height, false)
+}
+
+// Static snapshots describe the app view tree. Only the interactive controller
+// has a session able to consume a system settings choice.
+fn build_scene(report: &ProbeReport, width: u32, height: u32, interactive: bool) -> ProbeUiScene {
     use crate::guest_gles_bridge::UiBox;
     let w = width as i32;
     let h = height as i32;
@@ -34866,7 +34894,9 @@ pub fn build_probe_ui_scene(report: &ProbeReport, width: u32, height: u32) -> Pr
         editable: false,
         is_leaf: false,
     });
-    if let Some(tree) = &report.ui_tree {
+    if interactive && report.storage_prompt {
+        storage_settings::settings_rows(w, &mut boxes, &mut targets);
+    } else if let Some(tree) = &report.ui_tree {
         push_inflated_ui_boxes(
             tree,
             &report.id_names,
@@ -34990,7 +35020,7 @@ impl ApkUiController {
 
     pub fn boot(archive: Vec<u8>, fuel: u64, width: u32, height: u32) -> Result<Self, ProbeError> {
         let session = ProbeSession::boot(archive, fuel)?;
-        let scene = build_probe_ui_scene(session.report(), width, height);
+        let scene = build_scene(session.report(), width, height, true);
         let mut ctrl = Self {
             session,
             width,
@@ -35070,7 +35100,7 @@ impl ApkUiController {
         });
         self.width = width;
         self.height = height;
-        self.scene = build_probe_ui_scene(self.session.report(), width, height);
+        self.scene = build_scene(self.session.report(), width, height, true);
         if let Some((vo, rid, _, hint_lbl)) = self.focused_edit.clone() {
             if let Some(matched) = self.find_matching_box(vo, rid) {
                 if let Some(fe) = self.focused_edit.as_mut() {
@@ -35322,7 +35352,7 @@ impl ApkUiController {
                 )?;
                 if dispatched {
                     self.scene =
-                        build_probe_ui_scene(self.session.report(), self.width, self.height);
+                        build_scene(self.session.report(), self.width, self.height, true);
                     self.selected_box = self
                         .find_matching_box(target.view_obj, target.res_id)
                         .or_else(|| self.find_focused_box());
@@ -35406,7 +35436,7 @@ impl ApkUiController {
                 )?;
                 if dispatched {
                     self.scene =
-                        build_probe_ui_scene(self.session.report(), self.width, self.height);
+                        build_scene(self.session.report(), self.width, self.height, true);
                     let f_idx = self.find_focused_box();
                     self.selected_box = f_idx;
                     if let Some(idx) = f_idx {

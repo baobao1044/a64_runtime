@@ -568,6 +568,10 @@ pub fn declares_internet_permission(bytes: &[u8]) -> Result<bool, ManifestError>
     Ok(inspect_document(bytes, Inspect::Internet)?.internet)
 }
 
+pub(crate) fn declares_manage_storage(bytes: &[u8]) -> Result<bool, ManifestError> {
+    Ok(inspect_document(bytes, Inspect::ManageStorage)?.manage_storage)
+}
+
 /// Read a typed android:label reference from the sole direct, unqualified
 /// application element in binary XML. Requires the mapped framework attribute
 /// ID and an unambiguous static reference (no raw text, attribute lookup,
@@ -615,6 +619,7 @@ enum Inspect {
     Launcher,
     Identity,
     Internet,
+    ManageStorage,
     ApplicationLabel,
     ApplicationName,
     PrivateServices,
@@ -626,6 +631,7 @@ struct Document {
     identity: PackageIdentity,
     launcher: Option<String>,
     internet: bool,
+    manage_storage: bool,
     label_reference: Option<u32>,
     application_name: Option<String>,
     private_services: Vec<PrivateService>,
@@ -656,6 +662,7 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
     let mut version_code = None;
     let mut launcher: Option<String> = None;
     let mut internet = false;
+    let mut manage_storage = false;
     let mut application = false;
     let mut label_reference = None;
     let mut application_name = None;
@@ -744,7 +751,7 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                         ..
                     }]
                 );
-                let declaration = inspect == Inspect::Internet
+                let declaration = matches!(inspect, Inspect::Internet | Inspect::ManageStorage)
                     && tag == Some("uses-permission")
                     && direct_manifest_child;
                 let label_application = inspect == Inspect::ApplicationLabel
@@ -859,7 +866,15 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
                     let name = a
                         .name
                         .ok_or(ManifestError("uses-permission lacks literal android:name"))?;
-                    if name == INTERNET {
+                    if inspect == Inspect::ManageStorage
+                        && name == "android.permission.MANAGE_EXTERNAL_STORAGE"
+                    {
+                        if manage_storage {
+                            return bad("duplicate storage permission");
+                        }
+                        manage_storage = true;
+                    }
+                    if inspect == Inspect::Internet && name == INTERNET {
                         if internet {
                             return bad("duplicate INTERNET permission declaration");
                         }
@@ -1051,6 +1066,7 @@ fn inspect_document(bytes: &[u8], inspect: Inspect) -> R<Document> {
         },
         launcher,
         internet,
+        manage_storage,
         label_reference,
         application_name,
         private_services,
@@ -1804,6 +1820,17 @@ mod tests {
         chunks[0] = utf16_pool(&pool);
         chunks.splice(insert..insert, [start, end]);
         (pool, chunks, insert)
+    }
+
+    #[test]
+    fn manage_storage_requires_its_own_manifest_permission() {
+        let (mut pool, mut chunks, _) = internet_fixture();
+        assert_eq!(declares_manage_storage(&doc(&chunks)), Ok(false));
+        *pool.iter_mut().find(|s| *s == INTERNET).unwrap() =
+            "android.permission.MANAGE_EXTERNAL_STORAGE".into();
+        chunks[0] = utf16_pool(&pool);
+        assert_eq!(declares_manage_storage(&doc(&chunks)), Ok(true));
+        assert_eq!(declares_internet_permission(&doc(&chunks)), Ok(false));
     }
 
     #[test]
