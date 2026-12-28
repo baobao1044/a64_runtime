@@ -12,6 +12,7 @@ use std::fmt;
 
 mod annotations;
 mod generic;
+mod handler;
 mod proxy;
 mod styled;
 
@@ -12168,7 +12169,7 @@ impl<'a> Vm<'a> {
             // https://developer.android.com/reference/android/os/Handler#hasCallbacks(java.lang.Runnable)
             ("Landroid/os/Handler;", "hasCallbacks", "(Ljava/lang/Runnable;)Z") => {
                 let queued = matches!(args, [owner, task] if self.ui_runnables.iter().any(|item| {
-                    item.owner.same_ref(owner) && item.task.same_ref(task)
+                    item.owner.same_ref(owner) && item.task.is_callback(task)
                 }));
                 return Ok(Some(CallOutcome::Returned(Some(Value::Int(queued.into())))));
             }
@@ -12178,29 +12179,30 @@ impl<'a> Vm<'a> {
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/os/Handler;", "removeCallbacksAndMessages", "(Ljava/lang/Object;)V")
-            | ("Landroid/os/Handler;", "removeMessages", "(I)V") => {
-                if sig.name == "removeCallbacksAndMessages"
-                    && args.get(1).is_none_or(Value::is_null_ref)
-                {
+            ("Landroid/os/Handler;", "removeCallbacksAndMessages", "(Ljava/lang/Object;)V") => {
+                if args.get(1).is_none_or(Value::is_null_ref) {
                     self.cancel_ui(args.first(), None);
                 }
                 return Ok(Some(CallOutcome::Returned(None)));
             }
-            ("Landroid/os/Handler;", "hasMessages", "(I)Z") => {
-                return Ok(Some(CallOutcome::Returned(Some(Value::Int(0)))));
-            }
-            (
+            ("Landroid/os/Handler;", "hasMessages", "(I)Z")
+            | ("Landroid/os/Handler;", "removeMessages", "(I)V")
+            | ("Landroid/os/Handler;", "sendEmptyMessage", "(I)Z")
+            | (
                 "Landroid/os/Handler;",
-                "sendEmptyMessage"
-                | "sendEmptyMessageDelayed"
-                | "sendEmptyMessageAtTime"
-                | "sendMessage"
-                | "sendMessageDelayed"
-                | "sendMessageAtFrontOfQueue",
-                _,
-            ) => {
-                return Ok(Some(CallOutcome::Returned(Some(Value::Int(1)))));
+                "sendEmptyMessageDelayed" | "sendEmptyMessageAtTime",
+                "(IJ)Z",
+            )
+            | (
+                "Landroid/os/Handler;",
+                "sendMessage" | "sendMessageAtFrontOfQueue",
+                "(Landroid/os/Message;)Z",
+            )
+            | ("Landroid/os/Handler;", "sendMessageDelayed", "(Landroid/os/Message;J)Z") => {
+                return self.handler_message(&sig.name, args).map(Some);
+            }
+            ("Landroid/os/Handler;", "handleMessage", "(Landroid/os/Message;)V") => {
+                return Ok(Some(CallOutcome::Returned(None)));
             }
             ("Landroid/os/Handler;", "obtainMessage", _)
             | ("Landroid/os/Message;", "obtain", _) => {
@@ -33456,7 +33458,20 @@ impl<'a> Vm<'a> {
 
     // https://developer.android.com/reference/android/os/Handler#postDelayed(java.lang.Runnable,long)
     fn queue_ui(&mut self, owner: Option<&Value>, task: Value, delay: u64, front: bool) -> bool {
-        if self.ui_runnables.len() >= MAX_COLLECTION_ITEMS || task.is_null_ref() {
+        if task.is_null_ref() {
+            return false;
+        }
+        self.queue_ui_action(owner, handler::UiAction::Runnable(task), delay, front)
+    }
+
+    fn queue_ui_action(
+        &mut self,
+        owner: Option<&Value>,
+        task: handler::UiAction,
+        delay: u64,
+        front: bool,
+    ) -> bool {
+        if self.ui_runnables.len() >= MAX_COLLECTION_ITEMS {
             return false;
         }
         // Convert relative delays (or postAtTime's remaining delay) once.
@@ -33481,7 +33496,7 @@ impl<'a> Vm<'a> {
     fn cancel_ui(&mut self, owner: Option<&Value>, task: Option<&Value>) {
         self.ui_runnables.retain(|item| {
             !owner.is_some_and(|o| item.owner.same_ref(o))
-                || task.is_some_and(|r| !item.task.same_ref(r))
+                || task.is_some_and(|r| !item.task.is_callback(r))
         });
     }
 
@@ -33700,8 +33715,9 @@ impl<'a> Vm<'a> {
             if !self.ui_ready() {
                 break;
             }
-            let r = self.ui_runnables.remove(0).task;
-            match self.invoke("<ui-loop>", "pump", 0, 0x72, &rsig, &[r], 0)? {
+            let item = self.ui_runnables.remove(0);
+            let (method, outcome) = self.dispatch_ui_action(item, &rsig)?;
+            match outcome {
                 CallOutcome::Returned(_) => {}
                 CallOutcome::Thrown(exc) => {
                     let desc = self
@@ -33709,7 +33725,7 @@ impl<'a> Vm<'a> {
                         .unwrap_or_else(|| "exception".into());
                     self.stop_at(
                         "<ui-loop>",
-                        "Runnable.run()V",
+                        method,
                         0,
                         format!("unhandled exception {desc}"),
                     );
@@ -34005,7 +34021,7 @@ impl<'a> Vm<'a> {
 
 struct UiTask {
     owner: Value,
-    task: Value,
+    task: handler::UiAction,
     due: u64,
 }
 
@@ -38803,6 +38819,73 @@ mod tests {
             CallOutcome::Stopped
         ));
         assert!(vm.active_guest_threads.is_empty() && !vm.in_park_pump);
+    }
+
+    #[test]
+    fn handler_delivers_guest_messages_on_bounded_ui_turns() {
+        let handler = "Landroid/os/Handler;";
+        let msg = "Landroid/os/Message;";
+        let mut b = DexBuilder::new();
+        let mid = b.method_id("LInbox;", "handleMessage", "V", &[msg]);
+        let seen = b.field_id("LInbox;", "seen", msg, false);
+        let dex = b.build(&[DexClassSpec {
+            desc: "LInbox;",
+            super_desc: handler,
+            direct_methods: vec![],
+            virtual_methods: vec![DexMethodSpec {
+                mid,
+                registers: 2,
+                ins: 2,
+                insns: &[0x015b, seen, 0x000e], // this.seen = message
+            }],
+        }]);
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let id = vm.alloc("LInbox;").unwrap();
+        let seen = ("LInbox;".into(), "seen".into());
+        let call = |vm: &mut Vm<'_>, name: &str, proto: &str, args: &[Value]| {
+            let sig = MethodSig {
+                class: handler.into(),
+                name: name.into(),
+                proto: proto.into(),
+            };
+            vm.invoke("LInbox;", "test", 0, 0x6e, &sig, args, 0)
+                .unwrap()
+        };
+        let delayed = [Value::Obj(id), Value::Int(42), Value::Int(5), Value::Int(0)];
+        assert!(matches!(
+            call(&mut vm, "sendEmptyMessageDelayed", "(IJ)Z", &delayed),
+            CallOutcome::Returned(Some(Value::Int(1)))
+        ));
+        let supplied = vm.alloc(msg).unwrap();
+        let args = [Value::Obj(id), Value::Obj(supplied)];
+        call(&mut vm, "sendMessage", "(Landroid/os/Message;)Z", &args);
+        assert_eq!(vm.steps, 0);
+        assert!(vm.tick_ui(0).unwrap());
+        assert_eq!(vm.heap[id].fields[&seen], Value::Obj(supplied));
+        assert!(!vm.tick_ui(4).unwrap());
+        assert!(vm.tick_ui(1).unwrap());
+        assert!(vm.stop.is_none(), "{:?}", vm.stop);
+        let Value::Obj(received) = vm.heap[id].fields[&seen] else {
+            panic!("expected Message");
+        };
+        assert_eq!(
+            vm.heap[received].fields[&(msg.into(), "what".into())],
+            Value::Int(42)
+        );
+
+        let args = &delayed[..2];
+        for _ in 0..MAX_COLLECTION_ITEMS {
+            vm.handler_message("sendEmptyMessage", args).unwrap();
+        }
+        assert!(matches!(
+            call(&mut vm, "sendEmptyMessage", "(I)Z", args),
+            CallOutcome::Returned(Some(Value::Int(0)))
+        ));
+        assert!(vm.tick_ui(0).unwrap());
+        assert_eq!(vm.ui_runnables.len(), MAX_COLLECTION_ITEMS - 32);
+        call(&mut vm, "removeMessages", "(I)V", args);
+        assert!(vm.ui_runnables.is_empty() && vm.stop.is_none());
     }
 
     fn runnable_task_dex() -> Vec<u8> {
