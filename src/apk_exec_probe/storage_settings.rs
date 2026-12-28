@@ -48,7 +48,10 @@ impl Vm<'_> {
         };
         self.storage_prompt = false;
         self.storage_granted = button == Some(ALLOW);
-        self.prepare_interactive_turn(fuel);
+        // Returning from Settings continues startup. A click must not discard
+        // the remaining launch budget while idle workers are still queued.
+        let remaining = self.fuel.saturating_sub(self.steps);
+        self.prepare_interactive_turn(remaining.max(fuel));
         let class = self.heap[id].class.clone();
         self.activity_phases(
             &class,
@@ -75,6 +78,7 @@ fn storage_access_is_modal_and_session_local() {
         assert!(!vm.dispatch_live_click(Some(id), None, 100).unwrap());
         assert!(vm.storage_prompt);
         assert!(vm.dispatch_live_click(Some(button), None, 100).unwrap());
+        assert_eq!(vm.fuel, 4096);
         assert_eq!(vm.storage_granted, granted);
         assert!(!vm.storage_prompt);
         assert!(!vm.storage_choice(Some(ALLOW), 100).unwrap());
