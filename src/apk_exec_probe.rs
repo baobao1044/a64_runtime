@@ -33454,6 +33454,110 @@ impl<'a> Vm<'a> {
             .is_some_and(|item| item.due <= self.idle_ms)
     }
 
+    fn notify_post_activity(&mut self, id: usize, event: &str) -> Result<(), ProbeError> {
+        // Snapshot per event: registrations may change inside guest callbacks.
+        let callbacks: Vec<_> = self
+            .application_obj
+            .into_iter()
+            .chain([id])
+            .filter_map(|owner| self.lists.get(&owner))
+            .flatten()
+            .cloned()
+            .collect();
+        let created = event == "onActivityPostCreated";
+        let proto = if created {
+            "(Landroid/app/Activity;Landroid/os/Bundle;)V"
+        } else {
+            "(Landroid/app/Activity;)V"
+        };
+        for cb in callbacks {
+            let Some(owner) = self.value_class_desc(&cb) else {
+                continue;
+            };
+            if self.resolve_virtual(&owner, event, proto)?.is_none() {
+                continue;
+            }
+            let sig = MethodSig {
+                class: "Landroid/app/Application$ActivityLifecycleCallbacks;".into(),
+                name: event.into(),
+                proto: proto.into(),
+            };
+            let mut args = vec![cb, Value::Obj(id)];
+            if created {
+                args.push(Value::Null);
+            }
+            match self.invoke(&owner, "<entry>", 0, 0x72, &sig, &args, 0)? {
+                CallOutcome::Returned(_) => {}
+                CallOutcome::Stopped => break,
+                CallOutcome::Thrown(exc) => {
+                    let desc = self
+                        .value_class_desc(&exc)
+                        .unwrap_or_else(|| "exception".into());
+                    self.stop_at(&owner, event, 0, format!("unhandled exception {desc}"));
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Cold launch has no saved state. Both initial and subsequent activities
+    // must complete the support library's post callbacks before the UI pump.
+    fn resume_created_activity(&mut self, class: &str, id: usize) -> Result<(), ProbeError> {
+        let finishing = ("Landroid/app/Activity;".to_owned(), "finishing".to_owned());
+        for phase in [
+            "onActivityPostCreated",
+            "onStart",
+            "onActivityPostStarted",
+            "onPostCreate",
+            "onResume",
+            "onPostResume",
+            "onActivityPostResumed",
+        ] {
+            if self.stop.is_some()
+                || self.heap[id]
+                    .fields
+                    .get(&finishing)
+                    .is_some_and(|v| v.as_i32() != 0)
+            {
+                break;
+            }
+            let mut args = vec![Value::Obj(id)];
+            if phase.starts_with("onActivity") {
+                self.notify_post_activity(id, phase)?;
+                continue;
+            }
+            let proto = if phase == "onPostCreate" {
+                args.push(Value::Null);
+                "(Landroid/os/Bundle;)V"
+            } else {
+                "()V"
+            };
+            if self.resolve_virtual(class, phase, proto)?.is_none() {
+                continue;
+            }
+            let sig = MethodSig {
+                class: class.into(),
+                name: phase.into(),
+                proto: proto.into(),
+            };
+            if let CallOutcome::Thrown(exc) =
+                self.invoke(class, "<entry>", 0, 0x6e, &sig, &args, 0)?
+            {
+                let desc = self
+                    .value_class_desc(&exc)
+                    .unwrap_or_else(|| "exception".into());
+                self.stop_at(
+                    class,
+                    &format!("{phase}{proto}"),
+                    0,
+                    format!("unhandled exception {desc}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn tick_ui(&mut self, elapsed_ms: u64) -> Result<bool, ProbeError> {
         if self.stop.is_some() {
             return Ok(false);
@@ -37255,46 +37359,7 @@ fn boot_vm_lifecycle_ext<'a>(
         };
         match create_out {
             CallOutcome::Returned(_) => {
-                for phase in ["onStart", "onResume"] {
-                    let finishing = vm
-                        .heap
-                        .get(act_obj)
-                        .and_then(|o| {
-                            o.fields
-                                .get(&("Landroid/app/Activity;".to_owned(), "finishing".into()))
-                        })
-                        .map_or(0, Value::as_i32)
-                        != 0;
-                    if vm.stop.is_some() || finishing {
-                        break;
-                    }
-                    if vm.resolve_virtual(&launcher_desc, phase, "()V")?.is_some() {
-                        let sig = MethodSig {
-                            class: launcher_desc.clone(),
-                            name: phase.into(),
-                            proto: "()V".into(),
-                        };
-                        if let CallOutcome::Thrown(exc) = vm.invoke(
-                            &launcher_desc,
-                            "<entry>",
-                            0,
-                            0x6e,
-                            &sig,
-                            &[Value::Obj(act_obj)],
-                            0,
-                        )? {
-                            let desc = vm
-                                .value_class_desc(&exc)
-                                .unwrap_or_else(|| "exception".into());
-                            vm.stop_at(
-                                &launcher_desc,
-                                &format!("{phase}()V"),
-                                0,
-                                format!("unhandled exception {desc}"),
-                            );
-                        }
-                    }
-                }
+                vm.resume_created_activity(&launcher_desc, act_obj)?;
                 if vm.stop.is_none() {
                     vm.pump_ui_runnables()?;
                 }
@@ -37562,46 +37627,7 @@ fn boot_vm_lifecycle<'a>(
                             format!("unhandled exception {desc}"),
                         );
                     }
-                    for phase in ["onStart", "onResume"] {
-                        let finishing = vm
-                            .heap
-                            .get(act_obj)
-                            .and_then(|o| {
-                                o.fields
-                                    .get(&("Landroid/app/Activity;".to_owned(), "finishing".into()))
-                            })
-                            .map_or(0, Value::as_i32)
-                            != 0;
-                        if vm.stop.is_some() || finishing {
-                            break;
-                        }
-                        if vm.resolve_virtual(&launcher_desc, phase, "()V")?.is_some() {
-                            let phase_sig = MethodSig {
-                                class: launcher_desc.clone(),
-                                name: phase.into(),
-                                proto: "()V".into(),
-                            };
-                            if let CallOutcome::Thrown(exc) = vm.invoke(
-                                &launcher_desc,
-                                "<entry>",
-                                0,
-                                0x6e,
-                                &phase_sig,
-                                &[Value::Obj(act_obj)],
-                                0,
-                            )? {
-                                let desc = vm
-                                    .value_class_desc(&exc)
-                                    .unwrap_or_else(|| "exception".into());
-                                vm.stop_at(
-                                    &launcher_desc,
-                                    &format!("{phase}()V"),
-                                    0,
-                                    format!("unhandled exception {desc}"),
-                                );
-                            }
-                        }
-                    }
+                    vm.resume_created_activity(&launcher_desc, act_obj)?;
                     if vm.stop.is_none() {
                         vm.pump_ui_runnables()?;
                     }
@@ -40591,6 +40617,8 @@ mod tests {
             &["Landroid/os/Bundle;"],
         );
         let main_os = db.method_id("Lcom/example/Main;", "onStart", "V", &[]);
+        let post_create = db.method_id("Lcom/example/Main;", "onPostCreate", "V", &["Landroid/os/Bundle;"]);
+        let post_resume = db.method_id("Lcom/example/Main;", "onPostResume", "V", &[]);
         let main_or = db.method_id("Lcom/example/Main;", "onResume", "V", &[]);
         let main_btc = db.method_id(
             "Lcom/example/Main;",
@@ -40701,6 +40729,18 @@ mod tests {
                         0x011a, s_started, 0x206e, set_text, 0x0010, 0x000e,
                     ],
                 },
+                DexMethodSpec {
+                    mid: post_create,
+                    registers: 2,
+                    ins: 2,
+                    insns: &[0x000e],
+                },
+                DexMethodSpec {
+                    mid: post_resume,
+                    registers: 1,
+                    ins: 1,
+                    insns: &[0x000e],
+                },
                 // onResume(v2=this)
                 DexMethodSpec {
                     mid: main_or,
@@ -40803,6 +40843,11 @@ mod tests {
 
         let mut ui = ApkUiController::boot(apk, 32_768, 512, 384).unwrap();
         assert!(ui.report().stop.is_none(), "stop={:?}", ui.report().stop);
+        let calls = ui.report().calls.join("\n");
+        let mut tail = calls.as_str();
+        for phase in ["onStart", "onPostCreate", "onResume", "onPostResume"] {
+            tail = tail.split_once(&format!("Main;->{phase}(")).unwrap_or_else(|| panic!("missing {phase}: {calls}")).1;
+        }
         // Lifecycle reached onResume, and GONE alert_banner is hidden!
         assert_eq!(ui.report().ui_text.as_deref(), Some("GO\nRESUMED"));
         let labels: Vec<&str> = ui.scene().boxes.iter().map(|b| b.label.as_str()).collect();
