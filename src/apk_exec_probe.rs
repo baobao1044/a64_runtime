@@ -25652,6 +25652,14 @@ impl<'a> Vm<'a> {
                 )))));
             }
             ("Ljava/lang/Comparable;", "compareTo", "(Ljava/lang/Object;)I") => {
+                // A guest bridge method defines natural order. Let invoke-interface
+                // resolve it instead of comparing the receiver's display string.
+                if let Some(Value::Obj(id)) = args.first()
+                    && let Some(obj) = self.heap.get(*id)
+                    && self.resolve_virtual(&obj.class.clone(), "compareTo", &sig.proto)?.is_some()
+                {
+                    return Ok(None);
+                }
                 let (a, b) = (args.first(), args.get(1));
                 let cmp = match (a, b) {
                     (Some(Value::Str(sa)), Some(Value::Str(sb))) => match sa.cmp(sb) {
@@ -38780,6 +38788,39 @@ mod tests {
         assert!(!vm.tick_ui(1000).unwrap());
         assert_eq!(millis(&mut vm, "uptimeMillis"), uptime + 1000);
         assert_eq!(millis(&mut vm, "currentThreadTimeMillis"), cpu);
+    }
+
+    #[test]
+    fn guest_natural_sort_uses_comparable_bridge() {
+        let mut b = DexBuilder::new();
+        let mid = b.method_id("LKey;", "compareTo", "I", &["Ljava/lang/Object;"]);
+        let key = b.field_id("LKey;", "key", "I", false);
+        let dex = b.build(&[DexClassSpec {
+            desc: "LKey;",
+            super_desc: "Ljava/lang/Object;",
+            direct_methods: vec![],
+            virtual_methods: vec![DexMethodSpec {
+                mid,
+                registers: 2,
+                ins: 2,
+                insns: &[
+                    0x0052, key, 0x1152, key, // load both keys
+                    0x10b1, 0x000f, // sub-int/2addr v0, v1; return v0
+                ],
+            }],
+        }]);
+        let images = [DexImage::parse(1, &dex).unwrap()];
+        let mut vm = Vm::new(String::new(), &[], &images, None, 4096).unwrap();
+        let mut items = [3, 1, 2].map(|v| {
+            let id = vm.alloc("LKey;").unwrap();
+            vm.heap[id].fields.insert(("LKey;".into(), "key".into()), Value::Int(v));
+            Value::Obj(id)
+        });
+        let original = items.clone();
+        assert!(vm.sort_object_values(&mut items, None, "LKey;", "test", 0, 0).unwrap().is_none());
+        for (v, i) in items.iter().zip([1, 2, 0]) {
+            assert!(v.same_ref(&original[i]));
+        }
     }
 
     #[test]
